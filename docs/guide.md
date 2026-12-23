@@ -64,7 +64,7 @@ The lists below cover a first desktop build with a compatible library. They incl
 sudo pacman -S --needed base-devel unzip pkgconf lua jsoncpp lz4 zstd libsodium \
   sdl3 sdl3_ttf fontconfig libpng poppler-glib cairo \
   wayland wayland-protocols libxkbcommon pixman mesa libdrm \
-  xorg-server-xvfb libx11 libxdamage libxtst libxrandr libxext
+  xorg-server-xvfb xorg-xkbcomp libx11 libxdamage libxtst libxrandr libxext
 ```
 
 </details>
@@ -78,7 +78,7 @@ sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
   libfontconfig-dev libpng-dev libpoppler-glib-dev libcairo2-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev \
   libgbm-dev libegl-dev libgles2-mesa-dev libdrm-dev \
-  xvfb libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev
+  xvfb x11-xkb-utils libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev
 ```
 
 </details>
@@ -91,7 +91,7 @@ sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
 - **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `poppler-glib` and `cairo`. Install `fontconfig` for automatic font fallback.
 - **Optional bridges**:
   - `n2t-wl` (Wayland): `wayland`, `wayland-protocols`, `libxkbcommon`, `pixman` (+ `mesa`/`libdrm` for DMA-BUF).
-  - `n2t-x11` (X11): `xorg-server-xvfb`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.
+  - `n2t-x11` (X11): `xorg-server-xvfb`, `xorg-xkbcomp`, `libxkbcommon`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.
 
 Run `make check-program-deps` to verify prerequisites before compiling from source.
 
@@ -185,6 +185,10 @@ build/n2t wl --width 1280 --height 720 -- chromium --ozone-platform=wayland
 The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1` in software mode. For X11-only apps, use `n2t x11` or set `backend = "x11"` in a favorite.
 
 The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. Stopping the session terminates the child process group.
+
+**Keyboard layout.** The SDL viewer sends its active layout when it gains focus, when the desktop changes the focused app and when SDL reports a layout change. Both bridges keep physical key positions for shortcuts and games. The X11 bridge uses `xkbcomp` on its private Xvfb display. Older peers keep their existing keyboard behavior. If an update fails, the bridge keeps the last working map.
+
+The layout covers printable keys, Shift, right Alt (AltGr) and Shift+AltGr. SDL must expose those levels. Dead keys, compose sequences, IMEs, custom modifier assignments and additional levels may differ from the viewer. Each private display uses the last layout supplied by an authorized writer.
 
 **Automatic local GPU delivery.** On Linux, the managed desktop tries GPU delivery for the standard Wayland bridge and a compatible local SDL viewer. It respects an explicit SDL renderer. Use `N2T_GPU_LINK=0 n2t wl -- ...` to force raster in a fresh viewer. Set the override before starting the server as well to disable GPU grants. An existing server keeps its startup environment. Save work before stopping a server because stopping it ends its apps. Standalone peers still require `N2T_GPU_LINK=1` at both ends. Treat configured development plugin directories as trusted.
 

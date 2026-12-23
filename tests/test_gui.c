@@ -1578,6 +1578,16 @@ static void test_callbacks(void)
     test_probe(a, peer);
     test_dispatch_shm(a, peer, ROOT, 8, false);
     test_restore_write(a, peer);
+    keyboard_focus = a->window;
+    viewer_caps = N2T_CAP_KEYMAP;
+    CHECK(SDL_AppEvent(a, &(SDL_Event){.type = SDL_EVENT_KEYMAP_CHANGED}) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0));
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_KEYMAP);
+    n2t_keymap map;
+    CHECK(n2t_decode_keymap(&map, data.data, data.len) == (int)data.len && n2t_valid_keymap(map.levels));
+    CHECK(n2t_layout_get(map.levels.data) == SDL_GetKeyFromScancode(SDL_SCANCODE_A, 0, false));
+    viewer_caps = 0;
+    keyboard_focus = NULL;
     test_clipboard_wire(a, peer);
     int title_fd = test_titles(a);
     a->origin = n2t_origin_parse("unix://", false);

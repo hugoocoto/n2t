@@ -559,6 +559,7 @@ static void test_opcode_names(void)
     OP(0x0308, CLIPBOARD_GET);
     OP(0x0309, CLIPBOARD_DATA);
     OP(0x030a, VISIBILITY_EVENT);
+    OP(0x030b, KEYMAP);
     OP(0x0401, COMPOSE_EMBED);
     OP(0x0402, COMPOSE_REMOVE);
     OP(0x0403, SHARE_POLICY);

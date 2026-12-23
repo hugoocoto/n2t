@@ -121,6 +121,7 @@ const char *n2t_opcode_name(uint16_t opcode)
     case N2T_OP_GPU_RETIRED: return "GPU_RETIRED";
     case N2T_OP_H264_FRAME: return "H264_FRAME";
     case N2T_OP_H264_FAILED: return "H264_FAILED";
+    case N2T_OP_KEYMAP: return "KEYMAP";
     case N2T_OP_KEY_EVENT: return "KEY_EVENT";
     case N2T_OP_TEXT_INPUT: return "TEXT_INPUT";
     case N2T_OP_POINTER_EVENT: return "POINTER_EVENT";
@@ -1768,6 +1769,40 @@ int n2t_decode_h264_failed(n2t_h264_failed *msg, const uint8_t *buf, size_t len)
     pos += 4;
     tmp.height = get_u32(buf + pos);
     pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_keymap(uint8_t *buf, size_t len, const n2t_keymap *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 4;
+    if (msg->levels.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->levels.len && !msg->levels.data) return -EINVAL;
+    total += msg->levels.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->levels.len);
+    pos += 4;
+    if (msg->levels.len) memcpy(buf + pos, msg->levels.data, msg->levels.len);
+    pos += msg->levels.len;
+    return (int)pos;
+}
+
+int n2t_decode_keymap(n2t_keymap *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    n2t_keymap tmp = {0};
+    size_t total = 4;
+    size_t pos = 0;
+    tmp.levels.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.levels.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.levels.len;
+    if (total > len) return -ENOBUFS;
+    tmp.levels.data = (buf + pos);
+    pos += tmp.levels.len;
     *msg = tmp;
     return (int)pos;
 }

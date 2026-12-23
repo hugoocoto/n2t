@@ -1,4 +1,5 @@
 #include "n2t_wasm_ws.h"
+#include "n2t_keymap.h"
 #include <errno.h>
 
 int n2t_wasm_ws_message(n2t_frame_reader *rx, const uint8_t *data, size_t len)
@@ -235,6 +236,11 @@ int n2t_client_frame_ack(n2t_client *c, uint32_t id, uint64_t seq, uint32_t limi
 {
     n2t_frame_ack m = {seq, limit};
     SEND(FRAME_ACK, frame_ack, &m);
+}
+int n2t_client_send_keymap(n2t_client *c, uint32_t id, const n2t_keymap *map)
+{
+    uint8_t buf[4 + N2T_LAYOUT_BYTES];
+    return queue(c, N2T_OP_KEYMAP, id, buf, n2t_encode_keymap(buf, sizeof buf, map));
 }
 int n2t_client_send_key(n2t_client *c, uint32_t id, const n2t_key_event *key)
 {

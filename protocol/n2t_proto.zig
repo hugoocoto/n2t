@@ -54,6 +54,7 @@ pub const Cap = enum(u64) {
     SCROLL_GESTURES = 67108864,
     H264 = 134217728,
     RGB8_REPLAY = 268435456,
+    KEYMAP = 536870912,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -215,6 +216,7 @@ pub const Opcode = enum(u16) {
     GPU_RETIRED = 522,
     H264_FRAME = 523,
     H264_FAILED = 524,
+    KEYMAP = 779,
     KEY_EVENT = 769,
     TEXT_INPUT = 770,
     POINTER_EVENT = 771,
@@ -575,6 +577,11 @@ pub const H264Failed = struct {
     width: u32,
     height: u32,
     pub const opcode = Opcode.H264_FAILED;
+};
+
+pub const Keymap = struct {
+    levels: []const u8,
+    pub const opcode = Opcode.KEYMAP;
 };
 
 pub const KeyEvent = struct {
@@ -1201,6 +1208,7 @@ test "wire round trips" {
     try roundTrip(GpuRetired{ .link_id = 1 });
     try roundTrip(H264Frame{ .sequence = 1, .base_sequence = 1, .width = 1, .height = 1, .packet = "test" });
     try roundTrip(H264Failed{ .sequence = 1, .width = 1, .height = 1 });
+    try roundTrip(Keymap{ .levels = "test" });
     try roundTrip(KeyEvent{ .hid_usage = 1, .modifiers = 1, .action = 1 });
     try roundTrip(TextInput{ .text = "test" });
     try roundTrip(PointerEvent{ .x = 1.5, .y = 1.5, .button = 1, .action = 1, .modifiers = 1 });

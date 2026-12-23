@@ -1,5 +1,5 @@
 ifndef X11_PKGS
-X11_PKGS := x11 xdamage xtst xrandr xext
+X11_PKGS := x11 xdamage xtst xrandr xext xkbcommon
 ifneq ($(shell $(PKG_CONFIG) --exists $(X11_PKGS) && which Xvfb 2>/dev/null),)
 $(OBJ_DIR)/plugins/x11/main.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags $(X11_PKGS))
 $(BUILD_DIR)/n2t-x11: $(call objects,plugins/x11/main.c)

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "../keymap.h"
 #include "n2t_log.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
@@ -242,6 +243,7 @@ static int windows(uint32_t w, uint32_t h) {
 
 static unsigned mods;
 static void modifiers(unsigned mask) {
+    if (right_alt && altgr) mask &= ~N2T_MODIFIER_ALT;
     static const KeySym keys[] = {XK_Shift_L, XK_Control_L, XK_Alt_L, XK_Super_L};
     for (int i = 0; i < 4; i++)
         if ((mods ^ mask) & (1 << i))
@@ -249,7 +251,42 @@ static void modifiers(unsigned mask) {
     mods = mask;
 }
 
+static struct xkb_keymap *keymap;
 static KeySym typed;
+
+static void install_keymap(n2t_bytes levels) {
+    bool third;
+    char *source = layout_source(levels, &third);
+    if (!source) return;
+    struct xkb_keymap *next = compile_keymap(source);
+    FILE *file = next ? tmpfile() : NULL;
+    if (file && fputs(source, file) >= 0 && !fseek(file, 0, SEEK_SET)) {
+        XSync(dpy, False);
+        pid_t pid = fork();
+        if (!pid) {
+            if (dup2(fileno(file), STDIN_FILENO) >= 0)
+                execlp("xkbcomp", "xkbcomp", "-w", "0", "-", DisplayString(dpy), (char *)NULL);
+            _exit(127);
+        }
+        int status;
+        if (pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status)) {
+            xkb_keymap_unref(keymap);
+            keymap = next;
+            next = NULL;
+            memcpy(layout, levels.data, sizeof layout);
+            if (right_alt && altgr != third) {
+                XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), third, 0);
+                modifiers(third ? mods & ~N2T_MODIFIER_ALT : mods);
+            }
+            altgr = third;
+            typed = NoSymbol;
+        }
+    }
+    if (file) fclose(file);
+    xkb_keymap_unref(next);
+    free(source);
+}
+
 static void key(n2t_key_event k) {
     static const KeySym keys[] = {
         [40] = XK_Return, XK_Escape, XK_BackSpace, XK_Tab, XK_space, XK_minus, XK_equal, XK_bracketleft,
@@ -260,6 +297,23 @@ static void key(n2t_key_event k) {
         XK_KP_4, XK_KP_5, XK_KP_6, XK_KP_7, XK_KP_8, XK_KP_9, XK_KP_0, XK_KP_Decimal, XK_less, XK_Menu};
     unsigned id = k.hid_usage & 65535, page = k.hid_usage >> 16;
     if (page && page != 7) return;
+    if (keymap && id < 232 && hid_names[id]) {
+        if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
+        bool level3 = altgr && right_alt;
+        modifiers(k.modifiers);
+        typed = NoSymbol;
+        if (id >= 224 && !(id == 230 && altgr)) return;
+        xkb_keycode_t code = xkb_keymap_key_by_name(keymap, hid_names[id]);
+        if (code > 255) return;
+        if (k.action) {
+            const xkb_keysym_t *syms;
+            unsigned level = (mods & 1) + 2 * level3;
+            if (xkb_keymap_key_get_syms_by_level(keymap, code, 0, level, &syms) == 1)
+                typed = *syms;
+        }
+        if (k.action != N2T_KEY_ACTION_REPEAT) XTestFakeKeyEvent(dpy, code, !!k.action, 0);
+        return;
+    }
     modifiers(k.modifiers);
     KeySym sym = NoSymbol;
     if (id >= 4 && id <= 29) sym = XK_a + id - 4;
@@ -273,22 +327,41 @@ static void key(n2t_key_event k) {
 
 static void text(n2t_string s) {
     unsigned saved = mods;
+    bool third = altgr && right_alt;
+    KeyCode ralt = altgr ? xkb_keymap_key_by_name(keymap, "RALT") : 0;
     mbstate_t state = {0};
     while (s.len) {
         wchar_t c;
         size_t n = mbrtowc(&c, s.data, s.len, &state);
         if (!n || n > s.len) break;
         KeySym sym = c == '\n' ? XK_Return : c == '\t' ? XK_Tab : c < 256 ? c : 0x1000000 | c;
-        if (n == s.len && sym == typed) break;
+        if (n == s.len && (sym == typed || xkb_keysym_to_utf32(typed) == (uint32_t)c ||
+            (keymap && typed && xkb_keysym_to_lower(typed) == xkb_keysym_to_lower(xkb_utf32_to_keysym(c)))))
+            break;
         typed = NoSymbol;
-        KeyCode code = XKeysymToKeycode(dpy, sym);
+        KeyCode code = 0;
+        unsigned level = 0;
+        for (unsigned i = 0; keymap && i < N2T_LAYOUT_KEYS * 4; i++) {
+            if (n2t_layout_get(layout + i * 4) != (uint32_t)c) continue;
+            code = xkb_keymap_key_by_name(keymap, hid_names[n2t_layout_hid(i / 4)]);
+            level = i % 4;
+            break;
+        }
+        if (!code) {
+            code = XKeysymToKeycode(dpy, sym);
+            level = code && code != 8 && XkbKeycodeToKeysym(dpy, code, 0, 0) != sym;
+        }
         if (!code && c >= 128) {
             // Reserve Xvfb's unused first keycode for symbols outside its layout.
             code = 8;
             XChangeKeyboardMapping(dpy, code, 1, &sym, 1);
         }
         if (code) {
-            modifiers(code != 8 && XkbKeycodeToKeysym(dpy, code, 0, 0) != sym);
+            modifiers(level & N2T_MODIFIER_SHIFT);
+            if (third != (level >= 2)) {
+                third = level >= 2;
+                XTestFakeKeyEvent(dpy, ralt, third, 0);
+            }
             XTestFakeKeyEvent(dpy, code, True, 0);
             XTestFakeKeyEvent(dpy, code, False, 0);
         }
@@ -296,6 +369,7 @@ static void text(n2t_string s) {
         s.len -= n;
     }
     typed = NoSymbol;
+    if (third != (altgr && right_alt)) XTestFakeKeyEvent(dpy, ralt, right_alt, 0);
     modifiers(saved);
 }
 
@@ -357,6 +431,7 @@ static int receive(int timeout) {
         action;                                                                                                   \
     }
         EVENT(TEXT_INPUT, text_input, text(m.text))
+        EVENT(KEYMAP, keymap, install_keymap(m.levels))
         EVENT(KEY_EVENT, key_event, key(m))
         EVENT(POINTER_EVENT, pointer_event, send_pointer(m))
         EVENT(SCROLL_EVENT, scroll_event, {
@@ -366,7 +441,16 @@ static int receive(int timeout) {
             wheel(m.dx, &wheel_acc_x, 7, 6);
             modifiers(phys_mods);
         })
-        EVENT(FOCUS_EVENT, focus_event, focused = m.focused != 0)
+        EVENT(FOCUS_EVENT, focus_event, {
+            focused = m.focused != 0;
+            if (!focused) {
+                if (right_alt && altgr)
+                    XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), False, 0);
+                right_alt = false;
+                modifiers(0);
+                typed = NoSymbol;
+            }
+        })
         EVENT(VISIBILITY_EVENT, visibility_event, {
             if (hidden && m.visible) refresh = full = dirty = true;
             hidden = throttle && !m.visible;
@@ -425,6 +509,7 @@ static int loop(int signals) {
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
+            if (e.type == MappingNotify) XRefreshKeyboardMapping(&e.xmapping);
             if (e.type == damage_event + XDamageNotify) dirty = true;
             if ((e.type == MapNotify && !e.xmap.override_redirect) ||
                 (e.type == UnmapNotify && e.xunmap.window == active)) rc = windows(width, height);
@@ -573,7 +658,7 @@ static int background_fps(const char *value) {
 int main(int argc, char **argv) {
     const char *background = getenv("N2T_BACKGROUND_FPS");
     const char *url = "unix://";
-    uint64_t caps = N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
+    uint64_t caps = N2T_CAP_KEYMAP | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
                     N2T_CAP_SHM | N2T_CAP_LZ4 | N2T_CAP_ZSTD;
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
@@ -621,6 +706,7 @@ int main(int argc, char **argv) {
     if (!rc) rc = run(argv + i);
     if (dpy) {
         drop_image();
+        xkb_keymap_unref(keymap);
         XCloseDisplay(dpy);
     }
     if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 1000);

@@ -3,6 +3,7 @@
 #include <SDL3/SDL_main.h>
 
 #include "n2t_client.h"
+#include "n2t_keymap.h"
 #ifdef __linux__
 #include "n2t_video.h"
 #include <poll.h>
@@ -465,10 +466,37 @@ static bool writable(app *a)
     return a->root && !a->origin.read_only;
 }
 
+static int sync_keymap(app *a)
+{
+    if (!a->client || a->origin.read_only || !(n2t_client_get_info(a->client)->caps & N2T_CAP_KEYMAP) ||
+        (a->desktop ? !a->desktop_focused || !a->desktop_has_layers : !a->root)) return 0;
+
+    static const SDL_Keymod mods[] = {0, SDL_KMOD_SHIFT, SDL_KMOD_MODE, SDL_KMOD_MODE | SDL_KMOD_SHIFT};
+    uint8_t levels[N2T_LAYOUT_BYTES] = {0};
+    for (unsigned i = 0; i < N2T_LAYOUT_KEYS; i++) {
+        for (unsigned j = 0; j < 4; j++) {
+            SDL_Keycode c = SDL_GetKeyFromScancode(n2t_layout_hid(i), mods[j], false);
+            if (n2t_layout_scalar(c)) {
+                uint32_t le = SDL_Swap32LE(c);
+                memcpy(levels + 16 * i + 4 * j, &le, 4);
+            }
+        }
+    }
+    n2t_keymap map = {{levels, sizeof levels}};
+    if (!n2t_valid_keymap(map.levels)) return 0;
+    if (!a->desktop) return n2t_client_send_keymap(a->client, a->root, &map);
+    uint8_t body[4 + sizeof levels];
+    int n = n2t_encode_keymap(body, sizeof body, &map);
+    if (n < 0) return n;
+    n2t_desktop_input input = {a->revision, a->input_epoch, N2T_OP_KEYMAP, {body, n}};
+    return n2t_client_desktop_input(a->client, &input);
+}
+
 static int sync_viewer(app *a)
 {
     bool focused = (SDL_GetWindowFlags(a->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
     int rc = n2t_client_send_focus(a->client, a->root, focused);
+    if (!rc && focused) rc = sync_keymap(a);
     int w, h;
     if (!rc && a->cfg.resize_policy != N2T_RESIZE_POLICY_FIXED_SCALED &&
         SDL_GetRenderOutputSize(a->sdl, &w, &h) && w > 0 && h > n2t_gui_origin_height(&a->origin))
@@ -546,6 +574,8 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         if (!a->desktop || !a->focus_pending || m.nonce != a->focus_nonce) return 0;
         a->focus_pending = false;
         a->desktop_focused = true;
+        int layout_rc = sync_keymap(a);
+        if (layout_rc) return layout_rc;
         return a->clipboard.host_changed ? sync_clipboard(a) : 0;
     }
     if (h.opcode == N2T_OP_H264_FRAME) {
@@ -604,9 +634,14 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
                 a->pending_move = false;
                 if (a->input_epoch) SDL_ClearComposition(a->window);
             }
+            bool layout_changed = a->input_epoch != m.input_epoch || !a->desktop_has_layers;
             a->revision = m.revision;
             a->input_epoch = m.input_epoch;
             a->desktop_has_layers = m.layers.len != 0;
+            if (layout_changed) {
+                int layout_rc = sync_keymap(a);
+                if (layout_rc) return layout_rc;
+            }
             a->dirty = true;
             return a->clipboard.host_changed ? sync_clipboard(a) : 0;
         }
@@ -952,6 +987,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
             clear_hover(a);
         }
         int rc = n2t_client_send_focus(c, id, e->focus.focused);
+        if (!rc && e->focus.focused) rc = sync_keymap(a);
         if (!rc && e->focus.focused && !a->clipboard.host_changed) {
             rc = n2t_client_clipboard_get(c, id, mime);
             if (!rc) {
@@ -1022,6 +1058,10 @@ static int sync_clipboard(app *a)
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 {
     app *a = appstate;
+    if (event->type == SDL_EVENT_KEYMAP_CHANGED && a->ready && SDL_GetKeyboardFocus() == a->window) {
+        int rc = sync_keymap(a);
+        return rc ? failure("keymap", rc) : SDL_APP_CONTINUE;
+    }
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return SDL_APP_SUCCESS;
     if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         a->pinching = false;
@@ -1162,7 +1202,7 @@ static int handshake(app *a)
 {
     n2t_gui_config *cfg = &a->cfg;
     enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES;
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP;
 #ifdef N2T_GUI_GPU_LINK
     if (a->gpu) caps |= N2T_CAP_GPU_LINK;
 #endif
@@ -1393,7 +1433,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     a->dirty = true;
 #ifdef __EMSCRIPTEN__
     enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES;
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP;
     int rc = n2t_wasm_ws_open(&a->client, cfg->connect_uri, role, caps);
     if (rc) return failure("connection setup", rc);
 #endif

@@ -17,6 +17,7 @@
     "Target global means zero. Other targets are nonzero IDs in the indicated namespace.",
     "HELLO and HELLO_ACK start with magic interpreted as a little-endian u32. Match major and negotiate the lower minor and capability intersection. HELLO requests a role and HELLO_ACK returns the negotiated role and assigned client_id.",
     "VISIBILITY is negotiated only by plugins. The server sends VISIBILITY_EVENT to the owner on creation and changes. visible is 1 when any live view presents the surface, including a preview, otherwise 0. Defer initial hidden status for a managed root until its first commit. FOCUS_EVENT remains an independent boolean, initially false.",
+    "With KEYMAP, a writer can send KEYMAP directly or as desktop input to a supporting owner. For HID usages 4..39, 44..49, 51..56 and 100 in order, send four little-endian u32 printable Unicode scalars (base, Shift, AltGr, Shift+AltGr), zero for missing levels. Right Alt selects AltGr when present.",
     "With SCROLL_GESTURES, SCROLL_EVENT and desktop_scroll modifiers may also contain scroll flags. STOP_X and STOP_Y require FINGER. A pinch requires CTRL, exactly one phase, no finger or stop flags and zero dx. Begin and end have zero dy. Update dy is log(scale ratio)/log(1.15). Strip scroll flags and omit empty gesture frames for legacy recipients.",
     "With POINTER_SOURCE negotiated by the surface owner, the server sends CURSOR_PRESENCE immediately before each forwarded POINTER_EVENT, with the same target and post-routing coordinates. client_id identifies the sending viewer. visible is zero for LEAVE and one otherwise. The server may also send standalone invisible presence to cancel that viewer's pointer stream. Owners advertising POINTER_SOURCE must accept a payload of at least 21 bytes. Viewers do not need to negotiate POINTER_SOURCE.",
     "The server allocates nonzero client, session and surface IDs unique among live objects in each namespace. SESSION_CREATE and SURFACE_CREATE requests use zero for the new ID. The server replies with the same opcode and assigned ID in request order.",
@@ -41,7 +42,7 @@
   "enums": {
     "client_role": {"PLUGIN":1,"VIEWER":2,"SPECTATOR":3,"ADMIN":4},
     "flag": {"COMPRESSED_LZ4":1,"COMPRESSED_ZSTD":2,"HAS_FD":4,"END_OF_FRAME":8,"ZSTD_PREFIX":16},
-    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456},
+    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456,"KEYMAP":536870912},
     "pixel_format": {"RGBA8":1,"BGRA8":2,"RGB8":3},
     "resize_policy": {"ACTIVE_CLIENT":0,"MIN":1,"FIXED_SCALED":2},
     "key_action": {"RELEASE":0,"PRESS":1,"REPEAT":2},
@@ -108,6 +109,7 @@
       {"opcode":"0x020c","name":"H264_FAILED","target":"surface","fields":[["sequence","u64"],["width","u32"],["height","u32"]]}
     ],
     "events": [
+      {"opcode":"0x030b","name":"KEYMAP","target":"surface","fields":[["levels","bytes"]]},
       {"opcode":"0x0301","name":"KEY_EVENT","target":"surface","fields":[["hid_usage","u32"],["modifiers","u16","modifier"],["action","u8","key_action"]]},
       {"opcode":"0x0302","name":"TEXT_INPUT","target":"surface","fields":[["text","string"]]},
       {"opcode":"0x0303","name":"POINTER_EVENT","target":"surface","fields":[["x","f32"],["y","f32"],["button","u16"],["action","u8","pointer_action"],["modifiers","u16","modifier"]]},

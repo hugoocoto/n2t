@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "n2t_keymap.h"
 #include "capture_probe.h"
 #include "gestures-client.h"
 #include "xdg-shell-client.h"
@@ -69,7 +70,8 @@ static struct wl_data_offer *offer;
 static struct wl_surface *surface;
 static unsigned version = 2, seat_version = 5;
 static bool suspended, capabilities, repositioned;
-static bool configured, resized, key, button, motion, frame, entered, keymap;
+static bool configured, resized, key, button, motion, frame, entered;
+static unsigned keymap;
 static uint32_t frame_time;
 static unsigned frame_count;
 static struct wl_callback *ordered[2];
@@ -157,7 +159,7 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
             assert(a[0].u == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && a[2].u > 100);
             assert(pread(a[1].h, prefix, 10, 0) == 10 && !memcmp(prefix, "xkb_keymap", 10));
             close(a[1].h);
-            keymap = true;
+            keymap++;
         } else if (!strcmp(name, "enter")) entered = (void *)a[1].o == surface;
         else if (!strcmp(name, "key")) key = entered && a[2].u == 30 && a[3].u == 1;
         else if (button && expected && !strcmp(name, "modifiers")) expect_event(a[1].u ? " ctrl" : " clear");
@@ -435,6 +437,7 @@ static int app(const char *mode) {
         }
     }
     while (!(frame && key)) assert(wl_display_dispatch(d) >= 0);
+    if (!strcmp(mode, "shm")) assert(keymap == 2);
     if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
         assert(repaint(d, buffer, pixels, 0xff0000) < 16);
         hold_copy = true;
@@ -731,7 +734,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         usleep(10000);
         viewer = n2t_client_connect_unix(path);
     }
-    assert(viewer && !n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_RASTER_TILE | N2T_CAP_SCROLL_GESTURES, "wl-test"));
+    assert(viewer && !n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_KEYMAP | N2T_CAP_RASTER_TILE | N2T_CAP_SCROLL_GESTURES, "wl-test"));
     if (small) assert(n2t_client_get_info(viewer)->max_payload_len == 64);
     assert(!n2t_client_session_create(viewer, "test"));
     n2t_bytes b = next(N2T_OP_SESSION_CREATE);
@@ -861,6 +864,10 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         assert(!prlimit(plugin, RLIMIT_FSIZE, &(struct rlimit){limit, limit}, NULL));
     }
     assert(!n2t_client_send_focus(viewer, id, true));
+    if (!strcmp(mode, "shm")) {
+        uint8_t levels[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@'};
+        assert(!n2t_client_send_keymap(viewer, id, &(n2t_keymap){{levels, sizeof levels}}));
+    }
     assert(!n2t_client_clipboard_set(viewer, id, mime, (n2t_bytes){(uint8_t *)"in", 2}));
     assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
     if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {

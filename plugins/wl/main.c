@@ -22,7 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
-#include <xkbcommon/xkbcommon.h>
+#include "../keymap.h"
 
 #define HAVE_SHM_BUFFER_REF (WAYLAND_VERSION_MAJOR > 1 || WAYLAND_VERSION_MINOR >= 24)
 
@@ -63,7 +63,7 @@ static uint32_t session, target;
 static int width = 960, height = 640, codec, failure, bg_fps = 2;
 static bool use_shm, busy, quit, software, focused = true, throttle = true, hidden;
 static bool input_pending, early_frame;
-static uint32_t last_mods;
+static uint32_t last_mods, last_keys;
 static n2t_wl_dmabuf *gpu;
 static uint64_t sequence;
 static pixman_image_t *canvas;
@@ -182,6 +182,11 @@ static void activate(Surface *s) {
 static uint32_t xkb_mods(uint32_t n2t_mods) {
     static const char *const mods[] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO};
     uint32_t mask = 0;
+    if (right_alt && altgr) {
+        unsigned bit = xkb_keymap_mod_get_index(keymap, "Mod5");
+        if (bit < 32) mask = 1u << bit;
+        n2t_mods &= ~N2T_MODIFIER_ALT;
+    }
     for (int i = 0; i < 4; i++) {
         unsigned bit = xkb_keymap_mod_get_index(keymap, mods[i]);
         if (bit < 32 && (n2t_mods & (1u << i))) mask |= 1u << bit;
@@ -190,27 +195,16 @@ static uint32_t xkb_mods(uint32_t n2t_mods) {
 }
 
 static void key(n2t_key_event k) {
-    /* USB keyboard page in physical XKB key names, independent of layout. */
-    static const char *names[] = {
-        [4] = "AC01", "AB05", "AB03", "AC03", "AD03", "AC04", "AC05", "AC06", "AD08", "AC07", "AC08",
-        "AC09",       "AB07", "AB06", "AD09", "AD10", "AD01", "AD04", "AC02", "AD05", "AD07", "AB04",
-        "AD02",       "AB02", "AD06", "AB01", "AE01", "AE02", "AE03", "AE04", "AE05", "AE06", "AE07",
-        "AE08",       "AE09", "AE10", "RTRN", "ESC",  "BKSP", "TAB",  "SPCE", "AE11", "AE12", "AD11",
-        "AD12",       "BKSL", "BKSL", "AC10", "AC11", "TLDE", "AB08", "AB09", "AB10", "CAPS", "FK01",
-        "FK02",       "FK03", "FK04", "FK05", "FK06", "FK07", "FK08", "FK09", "FK10", "FK11", "FK12",
-        "PRSC",       "SCLK", "PAUS", "INS",  "HOME", "PGUP", "DELE", "END",  "PGDN", "RGHT", "LEFT",
-        "DOWN",       "UP",   "NMLK", "KPDV", "KPMU", "KPSU", "KPAD", "KPEN", "KP1",  "KP2",  "KP3",
-        "KP4",        "KP5",  "KP6",  "KP7",  "KP8",  "KP9",  "KP0",  "KPDL", "LSGT", "MENU", [224] = "LCTL",
-        "LFSH",       "LALT", "LWIN", "RCTL", "RTSH", "RALT", "RWIN"};
     unsigned id = k.hid_usage & 65535, page = k.hid_usage >> 16;
-    if ((page && page != 7) || id >= 232 || !names[id] || k.action == N2T_KEY_ACTION_REPEAT) return;
-    xkb_keycode_t code = xkb_keymap_key_by_name(keymap, names[id]);
+    if ((page && page != 7) || id >= 232 || !hid_names[id] || k.action == N2T_KEY_ACTION_REPEAT) return;
+    xkb_keycode_t code = xkb_keymap_key_by_name(keymap, hid_names[id]);
     if (code == XKB_KEYCODE_INVALID || code < 8) return;
-    uint32_t mask = xkb_mods(k.modifiers);
-    last_mods = mask;
+    if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
+    last_keys = k.modifiers;
+    last_mods = xkb_mods(last_keys);
     Resource *r;
     wl_resource_for_each(r, &keyboards) if (owns(r, focus)) {
-        wl_keyboard_send_modifiers(r, serial(), mask, 0, 0, 0);
+        wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
         queue_input();
         wl_keyboard_send_key(r, serial(), now(), code - 8, k.action);
         if (focused) input_pending = true;
@@ -1279,6 +1273,32 @@ oom:
 #define DECODE(type)                                                                                              \
     n2t_##type m;                                                                                                 \
     if (n2t_decode_##type(&m, p, len) != (int)len) return -EPROTO
+static int install_keymap(const char *source, bool third) {
+    struct xkb_keymap *next = compile_keymap(source);
+    if (!next) return -EINVAL;
+    char *text = xkb_keymap_get_as_string(next, XKB_KEYMAP_FORMAT_TEXT_V1);
+    n2t_shm file = {.fd = -1};
+    int rc = text ? n2t_shm_create(strlen(text) + 1, &file) : -ENOMEM;
+    if (!rc && (rc = write_shm(file.fd, text, file.size, 0))) n2t_shm_destroy(&file);
+    free(text);
+    if (rc) {
+        xkb_keymap_unref(next);
+        return rc;
+    }
+    if (keymap) n2t_shm_destroy(&keys);
+    xkb_keymap_unref(keymap);
+    keys = file;
+    keymap = next;
+    altgr = third;
+    last_mods = xkb_mods(last_keys);
+    Resource *r;
+    wl_resource_for_each(r, &keyboards) {
+        wl_keyboard_send_keymap(r, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
+        if (owns(r, focus)) wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
+    }
+    return 0;
+}
+
 static int receive(int timeout) {
     int rc = n2t_client_step(client, timeout);
     if (rc <= 0) return timeout && !rc ? -ETIMEDOUT : rc;
@@ -1332,6 +1352,12 @@ static int receive(int timeout) {
         DECODE(type);                                                                                             \
         action;                                                                                                   \
     }
+        EVENT(KEYMAP, keymap, {
+            bool third;
+            char *source = layout_source(m.levels, &third);
+            if (source && !install_keymap(source, third)) memcpy(layout, m.levels.data, sizeof layout);
+            free(source);
+        })
         EVENT(KEY_EVENT, key_event, key(m))
         EVENT(TEXT_INPUT, text_input, if (focused && m.text.len) input_pending = true)
         EVENT(POINTER_EVENT, pointer_event, pointer(m, NULL))
@@ -1339,6 +1365,8 @@ static int receive(int timeout) {
         EVENT(FOCUS_EVENT, focus_event, {
             focused = m.focused != 0;
             if (!focused) {
+                right_alt = false;
+                last_mods = last_keys = 0;
                 cancel_gestures();
                 cancel_copy();
                 input_pending = early_frame = false;
@@ -1536,16 +1564,7 @@ static int loop(int signals, pid_t pid) {
 }
 
 static int run(char **cmd) {
-    struct xkb_context *ctx = xkb_context_new(0);
-    if (!ctx) return -ENOMEM;
-    keymap = xkb_keymap_new_from_names(ctx, NULL, 0);
-    xkb_context_unref(ctx);
-    if (!keymap) return -EINVAL;
-    char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    if (!text) return -ENOMEM;
-    int rc = n2t_shm_create(strlen(text) + 1, &keys);
-    if (!rc) rc = write_shm(keys.fd, text, keys.size, 0);
-    free(text);
+    int rc = install_keymap(NULL, false);
     if (rc) return rc;
     display = wl_display_create();
     if (!display || wl_display_init_shm(display)) return -ENOMEM;
@@ -1630,7 +1649,7 @@ int main(int argc, char **argv) {
     trace_input = stages && !strcmp(stages, "1");
     const char *background = getenv("N2T_BACKGROUND_FPS");
     const char *url = "unix://";
-    uint64_t caps = N2T_CAP_SCROLL_GESTURES | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
+    uint64_t caps = N2T_CAP_KEYMAP | N2T_CAP_SCROLL_GESTURES | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
                     N2T_CAP_SHM | N2T_CAP_LZ4 | N2T_CAP_ZSTD;
     codec = -1;
     int i = 1;

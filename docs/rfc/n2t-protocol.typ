@@ -309,11 +309,23 @@ stop confirmation. An ACK does not certify physical display.
     mime:string data:bytes
  0x030a  VISIBILITY_EVENT  surface
     visible:u8
+ 0x030b  KEYMAP  surface
+    levels:bytes
 ```
 
 Viewer input targets a surface attachment. The server routes
 eligible input to the surface owner and reports effective
 focus and viewport changes with FOCUS_EVENT and RESIZE_EVENT.
+With KEYMAP negotiated, a writer MAY send the current layout
+on attachment, focus and layout changes. Route as keyboard input
+only to an owner negotiating KEYMAP. The 784 bytes contain four
+little-endian u32 values per USB keyboard usage in ascending order
+for 4 through 39, 44 through 49, 51 through 56 and 100. Levels
+are base, Shift, AltGr and Shift+AltGr. Right Alt selects AltGr
+when present. Zero denotes an absent symbol. Reject other lengths,
+maps without a base symbol, non-scalar values and C0, DEL or C1
+controls. An update replaces the previous layout for the display.
+
 KEY_EVENT.hid_usage is a u32 forwarded unchanged. The SDL
 viewer sends a bare usage. The reference terminal accepts both
 a bare usage and a usage with keyboard page 7 in the upper
@@ -746,7 +758,7 @@ An output may send control traffic, size, ACKs and DESKTOP_INPUT.
 It MUST NOT use direct lifecycle, clipboard, policy or input requests.
 Read-only outputs and spectators may report native window focus
 but cannot select app focus or inject input. Use the exact payload
-of KEY_EVENT, TEXT_INPUT, POINTER_EVENT, FOCUS_EVENT, TEXT_EDITING
+of KEY_EVENT, KEYMAP, TEXT_INPUT, POINTER_EVENT, FOCUS_EVENT, TEXT_EDITING
 or CLIPBOARD_SET as the body, with its opcode as kind. For
 SCROLL_EVENT prefix the payload with x:f32 and y:f32 in output
 pixels. Validate finite coordinates and deltas, modifiers, UTF-8
@@ -844,6 +856,7 @@ CAPABILITIES.
 0x4000000 SCROLL_GESTURES VIEWER, SPECTATOR or PLUGIN
 0x8000000 H264            VIEWER
 0x10000000 RGB8_REPLAY    VIEWER or SPECTATOR
+0x20000000 KEYMAP         VIEWER or PLUGIN
 ```
 
 At minor zero both peers MUST omit the seven management bits.

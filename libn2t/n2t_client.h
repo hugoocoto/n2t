@@ -125,6 +125,7 @@ int n2t_client_h264_failed(n2t_client *c, uint32_t surface, uint64_t seq, uint32
 int n2t_client_frame_commit(n2t_client *c, uint32_t surface, uint64_t seq);
 int n2t_client_frame_ack(n2t_client *c, uint32_t surface, uint64_t seq, uint32_t max_in_flight);
 
+int n2t_client_send_keymap(n2t_client *c, uint32_t id, const n2t_keymap *map);
 int n2t_client_send_key(n2t_client *c, uint32_t surface, const n2t_key_event *key);
 int n2t_client_send_text(n2t_client *c, uint32_t surface, const char *text);
 int n2t_client_send_pointer(n2t_client *c, uint32_t surface, const n2t_pointer_event *pointer);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_server.h"
+#include "n2t_keymap.h"
 #include "n2t_management_internal.h"
 #include "n2t_log.h"
 #include "n2t_compress.h"
@@ -2203,6 +2204,9 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
         }
         if (c->role != N2T_CLIENT_ROLE_ADMIN)
             supported |= N2T_CAP_SCROLL_GESTURES;
+        if ((c->role == N2T_CLIENT_ROLE_VIEWER || c->role == N2T_CLIENT_ROLE_PLUGIN) &&
+            s->cfg.max_payload_len >= N2T_LAYOUT_BYTES + 26)
+            supported |= N2T_CAP_KEYMAP;
         if (s->cfg.max_payload_len >= PRESENCE_MIN_BYTES)
             supported |= N2T_CAP_POINTER_SOURCE;
         if (c->kind == N2T_CONN_RAW &&
@@ -2279,6 +2283,7 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
         DECODE(capabilities);
         if (((c->caps & (N2T_CAP_DESKTOP_LAYOUT | N2T_CAP_DESKTOP_OUTPUT)) &&
              m.max_payload_len < 65536) ||
+            ((c->caps & N2T_CAP_KEYMAP) && m.max_payload_len < N2T_LAYOUT_BYTES + 4) ||
             ((c->caps & N2T_CAP_INPUT_CONTEXT) && m.max_payload_len < 14) || c->ready ||
             m.caps != c->caps || m.max_payload_len < 10 ||
             ((c->caps & N2T_MANAGEMENT_CAPS) && m.max_payload_len < 256) ||
@@ -3024,6 +3029,11 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
         int rc = n2t_attachment_resize(v->attachment, &m);
         return rc ? rc : resize(r, f, c->id, true);
     }
+    case N2T_OP_KEYMAP: {
+        DECODE(keymap);
+        if (!n2t_valid_keymap(m.levels)) return -EPROTO;
+        break;
+    }
     case N2T_OP_KEY_EVENT: {
         DECODE(key_event);
         if (m.action > N2T_KEY_ACTION_REPEAT || m.modifiers > 15)
@@ -3100,9 +3110,12 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
     default:
         return -EPROTO;
     }
+    if (op == N2T_OP_KEYMAP && (c->role != N2T_CLIENT_ROLE_VIEWER || !(c->caps & N2T_CAP_KEYMAP)))
+        return -EPROTO;
     if (!allowed || !n2t_sharing_can_send_input(sh, f->surface_id, c->id))
         return -EACCES;
     client *owner = lookup(c->server, f->owner_client_id);
+    if (op == N2T_OP_KEYMAP && (!owner || !(owner->caps & N2T_CAP_KEYMAP))) return 0;
     if (op == N2T_OP_SCROLL_EVENT) {
         owned *seat = shared_pointer(owner, r, f);
         if (seat) {
@@ -3590,7 +3603,7 @@ static bool surface_allowed(room *r, client *c, uint16_t op)
     if (op == N2T_OP_FRAME_ACK || op == N2T_OP_SURFACE_DETACH || op == N2T_OP_SURFACE_ATTACH)
         return true;
     return !c->auth->readonly && l->mode == N2T_VIEW_MODE_WRITER && l->confirmed &&
-           op >= N2T_OP_KEY_EVENT && op <= N2T_OP_CLIPBOARD_GET;
+           ((op >= N2T_OP_KEY_EVENT && op <= N2T_OP_CLIPBOARD_GET) || op == N2T_OP_KEYMAP);
 }
 
 /* Count the complete publication as one message, including during partial writes. */
@@ -5582,6 +5595,11 @@ static int desktop_input(client *v, n2t_desktop_input input)
         pointer.y = m.y;
         break;
     }
+    case N2T_OP_KEYMAP: {
+        DECODE(keymap);
+        if (!n2t_valid_keymap(m.levels)) return -EPROTO;
+        break;
+    }
     case N2T_OP_KEY_EVENT: {
         DECODE(key_event);
         if (m.action > N2T_KEY_ACTION_REPEAT || m.modifiers > 15)
@@ -5609,6 +5627,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
     default:
         return -EPROTO;
     }
+    if (op == N2T_OP_KEYMAP && !(v->caps & N2T_CAP_KEYMAP)) return -EPROTO;
     if (!d->focused)
         return op == N2T_OP_POINTER_EVENT || op == N2T_OP_SCROLL_EVENT ? 0 : -EACCES;
     if (input.input_epoch != d->epoch &&
@@ -5619,7 +5638,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
     }
     bool enter = op == N2T_OP_KEY_EVENT && key.hid_usage == HID_RETURN && !key.modifiers;
     /* Never submit a Return after dropping part of a command. */
-    if (d->bootstrap_generation && !enter && (op != N2T_OP_POINTER_EVENT || down)) {
+    if (d->bootstrap_generation && op != N2T_OP_KEYMAP && !enter && (op != N2T_OP_POINTER_EVENT || down)) {
         d->bootstrap_generation = 0;
         d->return_until = 0;
     }
@@ -5752,6 +5771,12 @@ static int desktop_input(client *v, n2t_desktop_input input)
             if (key.action == N2T_KEY_ACTION_RELEASE)
                 d->keys[i] = d->keys[--d->key_count];
         }
+    }
+    if (op == N2T_OP_KEYMAP) {
+        client *owner = lookup(v->server, s->surface->owner_client_id);
+        if (owner && (owner->caps & N2T_CAP_KEYMAP))
+            send_input(owner, op, t.surface, p, len);
+        return 0;
     }
     client *owner = input_owner(v, s, op);
     if (owner && (op != N2T_OP_TEXT_EDITING || (owner->caps & N2T_CAP_INPUT_CONTEXT)))
@@ -6003,7 +6028,7 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
         if (op == N2T_OP_CLIPBOARD_SET || op == N2T_OP_CLIPBOARD_GET)
             return clipboard(r, c, f, op, p, len);
         if (op == N2T_OP_FRAME_ACK || op == N2T_OP_SURFACE_DETACH ||
-            (op >= N2T_OP_KEY_EVENT && op <= N2T_OP_CLIPBOARD_GET)) {
+            (op >= N2T_OP_KEY_EVENT && op <= N2T_OP_CLIPBOARD_GET) || op == N2T_OP_KEYMAP) {
             view *v = find_view(c, f);
             return v ? events(r, c, v, op, p, len) : -EACCES;
         }

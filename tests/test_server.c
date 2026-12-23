@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_server.h"
+#include "n2t_keymap.h"
 #include "n2t_compress.h"
 #include "n2t_crypto.h"
 #include "n2t_frame.h"
@@ -1095,6 +1096,32 @@ static void expect_pointer_cancel(peer *owner, const peer *from, uint32_t id)
     quiet(owner);
 }
 
+static void test_keymap(void)
+{
+    uint8_t bytes[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@'};
+    for (int capable = 0; capable <= 1; capable++) {
+        peer owner = inject(N2T_CONN_RAW), v = inject(N2T_CONN_RAW);
+        handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, N2T_MAX_PAYLOAD_LEN,
+                       capable ? N2T_CAP_KEYMAP : 0);
+        SEND(&owner, SESSION_CREATE, 0, session_create, 0, {capable ? "new" : "old", 3});
+        n2t_session_create session;
+        READ(&owner, SESSION_CREATE, 0, session_create, session);
+        uint32_t room = session.session_id;
+        uint32_t id = create_surface(&owner, room, WIDTH, HEIGHT);
+        handshake_caps(&v, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN, N2T_CAP_KEYMAP);
+        SEND(&v, SESSION_ATTACH, room, session_attach, 0);
+        EXPECT(&v, SURFACE_CONFIGURE, id, surface_configure, WIDTH, HEIGHT, 1);
+        EXPECT(&v, SURFACE_TITLE, id, surface_title, STR(""));
+        SEND(&v, KEYMAP, id, keymap, {bytes, sizeof bytes});
+        if (capable) EXPECT(&owner, KEYMAP, id, keymap, {bytes, sizeof bytes});
+        SEND(&v, KEYMAP, id, keymap, {bytes, sizeof bytes - 1});
+        error_reply(&v, N2T_OP_KEYMAP, -EPROTO);
+        quiet(&owner);
+        disconnect_peer(&v);
+        disconnect_peer(&owner);
+    }
+}
+
 static void test_invalid_scroll(void)
 {
     peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
@@ -1589,7 +1616,7 @@ static void test_resize_focus(enum desktop_case scenario)
     handshake_caps(&direct, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
                    N2T_CAP_SCROLL_GESTURES);
     handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, N2T_MAX_PAYLOAD_LEN,
-                   N2T_CAP_SCROLL_GESTURES);
+                   N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP);
     uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
     uint32_t child = create_surface(&owner, room, 4, 4);
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 0, 0, 4, 4, 1);
@@ -1597,7 +1624,7 @@ static void test_resize_focus(enum desktop_case scenario)
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, popup, 4, 0, 4, 4, 2);
 
     peer output = desktop_peer((n2t_grant){.view_id = 1, .role = N2T_CLIENT_ROLE_VIEWER,
-        .writer = true, .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_SCROLL_GESTURES});
+        .writer = true, .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP});
     SEND(&output, DESKTOP_OUTPUT_SIZE, 0, desktop_output_size, 12, 12, 1);
     desktop_focus(&output, 1);
     reject_desktop_copy(&output); /* No focus target yet. */
@@ -1652,6 +1679,14 @@ static void test_resize_focus(enum desktop_case scenario)
     n = n2t_encode_clipboard_set(body, sizeof body,
         &(n2t_clipboard_set){STR("text/plain;charset=utf-8"), {host, 4}});
     CHECK(n > 0 && (size_t)n < sizeof body && e.input_epoch > 1);
+    uint8_t levels[N2T_LAYOUT_BYTES] = {'x'}, map[4 + sizeof levels];
+    CHECK(n2t_encode_keymap(map, sizeof map, &(n2t_keymap){{levels, sizeof levels}}) == (int)sizeof map);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch - 1,
+         N2T_OP_KEYMAP, {map, sizeof map});
+    quiet(&owner);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_KEYMAP, {map, sizeof map});
+    EXPECT(&owner, KEYMAP, child, keymap, {levels, sizeof levels});
     SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch - 1,
          N2T_OP_CLIPBOARD_SET, {body, n});
     SEND(&owner, CLIPBOARD_GET, child, clipboard_get, STR("text/plain;charset=utf-8"));
@@ -3171,6 +3206,7 @@ int main(int argc, char **argv)
         n2t_server_destroy(server);
     }
     puts("PASS sharing policy, resize votes and direct/desktop focus");
+    isolated(test_keymap);
     isolated(test_invalid_scroll);
     isolated(test_pointer_source);
     puts("PASS negotiated pointer source forwarding and cleanup");

@@ -62,6 +62,7 @@ enum n2t_cap {
     N2T_CAP_SCROLL_GESTURES = 67108864,
     N2T_CAP_H264 = 134217728,
     N2T_CAP_RGB8_REPLAY = 268435456,
+    N2T_CAP_KEYMAP = 536870912,
 };
 
 enum n2t_pixel_format {
@@ -223,6 +224,7 @@ enum n2t_opcode {
     N2T_OP_GPU_RETIRED = 0x020a,
     N2T_OP_H264_FRAME = 0x020b,
     N2T_OP_H264_FAILED = 0x020c,
+    N2T_OP_KEYMAP = 0x030b,
     N2T_OP_KEY_EVENT = 0x0301,
     N2T_OP_TEXT_INPUT = 0x0302,
     N2T_OP_POINTER_EVENT = 0x0303,
@@ -684,6 +686,13 @@ typedef struct n2t_h264_failed {
 } n2t_h264_failed;
 int n2t_encode_h264_failed(uint8_t *buf, size_t len, const n2t_h264_failed *msg);
 int n2t_decode_h264_failed(n2t_h264_failed *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_keymap {
+    n2t_bytes levels;
+} n2t_keymap;
+int n2t_encode_keymap(uint8_t *buf, size_t len, const n2t_keymap *msg);
+int n2t_decode_keymap(n2t_keymap *msg, const uint8_t *buf, size_t len);
 
 /* Target: surface */
 typedef struct n2t_key_event {

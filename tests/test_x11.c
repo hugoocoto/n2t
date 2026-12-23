@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "n2t_keymap.h"
 #include "capture_probe.h"
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -50,9 +51,11 @@ static int app(void) {
     Window dialog = XCreateSimpleWindow(d, DefaultRootWindow(d), 3, 4, 12, 10, 1, 0, 0);
     XSetTransientForHint(d, dialog, w);
     XSelectInput(d, dialog, FocusChangeMask);
+    bool mapped = false;
     bool unicode = false, maximized = false, resized = false, key = false, click = false, wheel = false, text = false;
+    unsigned q_count = 0;
     bool grown = false, moved = false, refitted = false, dialog_focused = false;
-    while (!(unicode && dialog_focused && refitted && resized && key && click && wheel && text)) {
+    while (!(q_count == 4 && mapped && unicode && dialog_focused && refitted && resized && key && click && wheel && text)) {
         XEvent e;
         XNextEvent(d, &e);
         if (e.type == MappingNotify) XRefreshKeyboardMapping(&e.xmapping);
@@ -82,6 +85,13 @@ static int app(void) {
             assert(XGetWindowAttributes(d, DefaultRootWindow(d), &a) && a.width == 48 && a.height == 32);
             dialog_focused = true;
         }
+        if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_q) {
+            static const unsigned states[] = {0, Mod5Mask, Mod5Mask | ShiftMask, Mod5Mask | ShiftMask};
+            assert(e.xkey.keycode == 38 && q_count < 4);
+            assert((e.xkey.state & (ShiftMask | Mod1Mask | Mod5Mask)) == states[q_count]);
+            q_count++;
+            mapped = true;
+        }
         if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_a) {
             assert(maximized && (e.xkey.state & ShiftMask) && !key);
             key = true;
@@ -91,7 +101,10 @@ static int app(void) {
                             8, PropModeReplace, (unsigned char *)"updated", 7);
             XFillRectangle(d, w, gc, 4, 5, 7, 9);
         }
-        if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_b) text = true;
+        if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_b) {
+            assert(q_count == 3 && !(e.xkey.state & (ShiftMask | Mod1Mask | Mod5Mask)));
+            text = true;
+        }
         if (e.type == ButtonPress && e.xbutton.button == 4) wheel = true;
         if (e.type == ButtonRelease && e.xbutton.button == 1) {
             assert(grown && resized);
@@ -159,7 +172,7 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         usleep(10000);
         viewer = n2t_client_connect_unix(path);
     }
-    assert(viewer && !n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_RASTER_TILE, "x11-test"));
+    assert(viewer && !n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_KEYMAP | N2T_CAP_RASTER_TILE, "x11-test"));
     assert(!n2t_client_session_create(viewer, "test"));
     n2t_bytes b = next(N2T_OP_SESSION_CREATE);
     n2t_session_create session;
@@ -277,7 +290,18 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         background(128, 96);
         assert(!n2t_client_send_resize(viewer, id, 48, 32, 1));
         background(48, 32);
+        uint8_t levels[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@', [12] = '#'};
+        assert(!n2t_client_send_keymap(viewer, id, &(n2t_keymap){{levels, sizeof levels}}));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
+        assert(!n2t_client_send_text(viewer, id, "q"));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_RELEASE}));
+        assert(!n2t_client_send_text(viewer, id, "@#"));
+        unsigned held = N2T_MODIFIER_ALT | N2T_MODIFIER_SHIFT;
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){230, held, N2T_KEY_ACTION_PRESS}));
         assert(!n2t_client_send_text(viewer, id, "b☃"));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, held, N2T_KEY_ACTION_PRESS}));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, held, N2T_KEY_ACTION_RELEASE}));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){230, 0, N2T_KEY_ACTION_RELEASE}));
         assert(!n2t_client_send_scroll(viewer, id, &(n2t_scroll_event){0, 1, 0}));
         assert(!n2t_client_send_pointer(viewer, id, &(n2t_pointer_event){4, 5, 1, N2T_POINTER_ACTION_PRESS, 0}));
         assert(!n2t_client_send_pointer(viewer, id, &(n2t_pointer_event){4, 5, 1, N2T_POINTER_ACTION_RELEASE, 0}));

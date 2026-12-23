@@ -1,4 +1,5 @@
 #include "n2t_client.h"
+#include "n2t_keymap.h"
 #include "n2t_management_internal.h"
 #include "n2t_compress.h"
 #include "n2t_frame_internal.h"
@@ -827,6 +828,12 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **payload,
         c->gpu_target = h->target_id;
         c->gpu_id = link.link_id;
     }
+    if (h->opcode == N2T_OP_KEYMAP) {
+        n2t_keymap map;
+        if ((c->info.client_id && !(c->info.caps & N2T_CAP_KEYMAP)) || h->flags || !h->target_id ||
+            n2t_decode_keymap(&map, *payload, *len) != (int)*len || !n2t_valid_keymap(map.levels))
+            return -EPROTO;
+    }
     if (h->opcode == N2T_OP_VISIBILITY_EVENT &&
         (!(c->info.caps & N2T_CAP_VISIBILITY) || h->flags || !h->target_id ||
          *len != 1 || **payload > 1))
@@ -1364,6 +1371,11 @@ int n2t_client_frame_ack(n2t_client *c, uint32_t id, uint64_t seq, uint32_t max_
     if (!rc && seq && id == c->prefix_stream && seq == c->prefix_seq)
         c->prefix_acked = true;
     return rc;
+}
+
+int n2t_client_send_keymap(n2t_client *c, uint32_t id, const n2t_keymap *map)
+{
+    SEND(keymap, KEYMAP, id, 0, map);
 }
 
 int n2t_client_send_key(n2t_client *c, uint32_t id, const n2t_key_event *key)

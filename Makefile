@@ -68,6 +68,12 @@ ifeq ($(HAVE_CEF),)
 TEST_SRCS := $(filter-out tests/test_web.c,$(TEST_SRCS))
 endif
 WL_PKGS := wayland-server wayland-protocols xkbcommon pixman-1
+ifeq ($(shell $(PKG_CONFIG) --exists xkbcommon && echo yes),yes)
+$(OBJ_DIR)/tests/test_keymap.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags xkbcommon)
+$(TEST_DIR)/test_keymap: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs xkbcommon)
+else
+TEST_SRCS := $(filter-out tests/test_keymap.c,$(TEST_SRCS))
+endif
 ifeq ($(SYSTEM),Linux)
 HAVE_WL := $(shell $(PKG_CONFIG) --exists $(WL_PKGS) && echo yes)
 else
