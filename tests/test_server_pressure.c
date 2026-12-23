@@ -283,48 +283,125 @@ static void test_video_admission(void)
     n2t_server server = {0};
     client c = {.server = &server};
     uint8_t pixels[128 * 96 * 4];
+    uint8_t dummy_draw[4] = {0};
     n2t_surface f = {.width = 128, .height = 96, .committed.rgba = pixels};
     view v = {.stream = 1, .surface = &f};
     memset(pixels, 255, sizeof pixels);
     uint8_t base[sizeof pixels];
     memcpy(base, pixels, sizeof base);
     replay_delta delta = {.base = base};
+
+    /* Separate ineligible frames from eligible frames with narrow, partial or broad motion. */
+    f.committed.rgba = NULL;
+    video_frame_info info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "no_rgba") && !info.changed);
+    f.committed.rgba = pixels;
+    f.committed.draw_payload = dummy_draw;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "draw") && !info.changed);
+    f.committed.draw_payload = NULL;
+    f.width = 129;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "odd_size") && !info.changed);
+    f.width = 128;
+    f.height = 97;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "odd_size") && !info.changed);
+    f.height = 96;
+    f.width = 126;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_small") && !info.changed);
+    f.width = 4098;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_large") && !info.changed);
+    f.width = 4096;
+    f.height = 2162;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_large") && !info.changed);
+    f.width = 128;
+    f.height = 96;
+    delta.base = NULL;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "no_base") && !info.changed);
+    delta.base = base;
+
+    /* Static content and single row edits stay narrow and never enter video. */
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "narrow") && !info.changed);
+    memset(base, 0, 128 * 6 * 4);
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "narrow") && info.changed == 16);
     memset(base, 0, sizeof base / 4);
-    CHECK(!broad_motion(&f, &delta));
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "partial") && info.changed == 64);
     memset(base, 0, sizeof base / 2);
-    CHECK(broad_motion(&f, &delta));
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "broad") && info.changed == 128);
+
+    /* Fast links stay exact for both broad and partial motion. */
     v.attachment = &v.credit;
     v.credit.max_in_flight = 2;
     v.count = 1;
+    v.sent_at[0] = test_ms - (VIDEO_AGE_MS - 1);
+    CHECK(exact_frame_age(&v, test_ms) == VIDEO_AGE_MS - 1);
     for (int i = 0; i < 10; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, i & 1, VIDEO_QUEUE_BYTES - 1, exact_frame_age(&v, test_ms)));
     v.count = 2;
-    CHECK(!video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0, 0));
     v.count = 1;
-    CHECK(!video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0, 0));
+
+    /* Crypto queue accounting crosses VIDEO_QUEUE_BYTES cleanly. */
     c.kind = N2T_CONN_CRYPTO;
-    c.output.len = HIGH_WATER - 100;
+    c.output.len = VIDEO_QUEUE_BYTES - 100;
     c.writer.buf.len = 100;
-    CHECK(!video_pressure(&c, &v));
-    CHECK(video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, replay_queued(&c), 0));
+    CHECK(video_pressure_motion(&c, &v, true, replay_queued(&c), 0));
     pixels[sizeof pixels - 1] = 254;
     prepare_video(&c, &v);
     CHECK(!video_starts && !v.encoder && !v.motion);
     pixels[sizeof pixels - 1] = 255;
-    v.count = 0;
+
+    /* Partial motion requires four sustained moving frames plus real delivery pressure. */
+    c.kind = N2T_CONN_RAW;
     c.output.len = c.writer.buf.len = 0;
+    v.retry_at = 0;
+    v.count = 1;
+    v.sent_at[0] = test_ms - VIDEO_AGE_MS;
+    CHECK(exact_frame_age(&v, test_ms) == VIDEO_AGE_MS);
+    CHECK(!video_pressure_motion(&c, &v, false, 0, exact_frame_age(&v, test_ms)));
+    CHECK(!video_pressure_motion(&c, &v, false, 0, exact_frame_age(&v, test_ms)));
+    CHECK(!video_pressure_motion(&c, &v, false, 0, exact_frame_age(&v, test_ms)));
+    CHECK(video_pressure_motion(&c, &v, false, 0, exact_frame_age(&v, test_ms)));
+
+    /* An idle gap resets partial motion before admission. */
+    stop_video(&c, &v);
+    for (int i = 0; i < 3; ++i)
+        CHECK(!video_pressure_motion(&c, &v, false, VIDEO_QUEUE_BYTES, 0));
+    test_ms += VIDEO_IDLE_MS;
+    CHECK(!video_pressure_motion(&c, &v, false, VIDEO_QUEUE_BYTES, 0));
+    CHECK(v.motion == 1 && v.blocked == 1);
+
+    /* Unfinished raster replay contributes to frame age and admission after backoff. */
+    stop_video(&c, &v);
+    v.count = 0;
     v.replay_seq = 1;
+    v.replay_started_at = test_ms - 80;
+    CHECK(exact_frame_age(&v, test_ms) == 80);
+    backoff_video(&c, &v);
     for (int i = 1; i <= 3; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, true, 0, exact_frame_age(&v, test_ms)));
     int64_t start = test_ms;
     test_ms = v.retry_at;
-    CHECK(!video_pressure(&c, &v));
-    CHECK(!video_pressure(&c, &v));
-    CHECK(video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0, exact_frame_age(&v, test_ms)));
+    CHECK(!video_pressure_motion(&c, &v, true, 0, exact_frame_age(&v, test_ms)));
+    CHECK(video_pressure_motion(&c, &v, true, 0, exact_frame_age(&v, test_ms)));
     prepare_video(&c, &v);
     CHECK(video_starts == 1 && !v.encoder && !v.motion && !server.encoders);
     for (int i = 0; i < 3; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, true, 0, exact_frame_age(&v, test_ms)));
+    v.replay_seq = 0;
+    v.replay_started_at = 0;
     test_ms = start;
     v.encoding = 3;
     v.encode_at = v.motion_at = test_ms;

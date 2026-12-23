@@ -3127,8 +3127,134 @@ rejected:
     disconnect_peer(&owner);
 }
 
+static void video_partial_replay(void)
+{
+    enum { W = 128, H = 96, BYTES = W * H * 4, QUARTER = H / 4, QBYTES = W * QUARTER * 4 };
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
+    uint32_t room = create_session(&owner), id = create_surface(&owner, room, W, H);
+    peer viewer = inject(N2T_CONN_RAW);
+    handshake_caps(&viewer, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_REMOTE_REPLAY | N2T_CAP_H264);
+    SEND(&viewer, SESSION_ATTACH, room, session_attach, 0);
+    EXPECT(&viewer, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+    EXPECT(&viewer, SURFACE_TITLE, id, surface_title, STR(""));
+    SEND(&viewer, FOCUS_EVENT, id, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, id, focus_event, 1);
+
+    uint8_t rgba[BYTES], decoded[BYTES], compressed[512];
+    memset(rgba, 255, BYTES);
+    int n = n2t_compress_zstd(compressed, sizeof compressed, rgba, BYTES);
+    CHECK(n > 0);
+    SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+               0, 0, W, H, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+    SEND(&owner, FRAME_COMMIT, id, frame_commit, 1);
+    n2t_header h = receive_packet(&viewer);
+    CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+    EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 1);
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 1, 2);
+    ping(&viewer);
+
+    /* Fast exact delivery keeps sustained partial updates lossless. */
+    for (unsigned seq = 2; seq <= 6; ++seq) {
+        for (unsigned i = 0; i < QBYTES; i += 4)
+            rgba[i] = (uint8_t)(seq * 20);
+        n = n2t_compress_zstd(compressed, sizeof compressed, rgba, QBYTES);
+        CHECK(n > 0);
+        SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+                   0, 0, W, QUARTER, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+        SEND(&owner, FRAME_COMMIT, id, frame_commit, seq);
+        h = receive_packet(&viewer);
+        CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+        EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, seq);
+        SEND(&viewer, FRAME_ACK, id, frame_ack, seq, 1);
+        ping(&viewer);
+    }
+
+    /* A narrow single row resets motion before testing four frame partial entry. */
+    for (unsigned i = 0; i < W * 4; i += 4)
+        rgba[i] = 9;
+    n = n2t_compress_zstd(compressed, sizeof compressed, rgba, W * 4);
+    CHECK(n > 0);
+    SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+               0, 0, W, 1, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+    SEND(&owner, FRAME_COMMIT, id, frame_commit, 7);
+    h = receive_packet(&viewer);
+    CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+    EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 7);
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 7, 1);
+    ping(&viewer);
+
+    /* Sustained partial motion under credit pressure enters H.264 on the fourth update. */
+    for (unsigned seq = 8; seq <= 11; ++seq) {
+        for (unsigned i = 0; i < QBYTES; i += 4)
+            rgba[i] = (uint8_t)(seq * 21);
+        n = n2t_compress_zstd(compressed, sizeof compressed, rgba, QBYTES);
+        CHECK(n > 0);
+        SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+                   0, 0, W, QUARTER, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+        SEND(&owner, FRAME_COMMIT, id, frame_commit, seq);
+        if (seq == 8) {
+            h = receive_packet(&viewer);
+            CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+            EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 8);
+        } else {
+            quiet(&viewer);
+        }
+    }
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 8, 1);
+    n2t_h264_frame m;
+    READ(&viewer, H264_FRAME, id, h264_frame, m);
+    CHECK(m.sequence == 11 && m.base_sequence == 0 && m.width == W && m.height == H && m.packet.len > 4);
+    EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 11);
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 11, 2);
+
+    /* Another partial update continues on H.264 instead of thrashing back to repair. */
+    for (unsigned i = 0; i < QBYTES; i += 4)
+        rgba[i] = 240;
+    n = n2t_compress_zstd(compressed, sizeof compressed, rgba, QBYTES);
+    CHECK(n > 0);
+    SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+               0, 0, W, QUARTER, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+    SEND(&owner, FRAME_COMMIT, id, frame_commit, 12);
+    READ(&viewer, H264_FRAME, id, h264_frame, m);
+    CHECK(m.sequence == 12 && m.base_sequence == 11 && m.width == W && m.height == H);
+    EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 12);
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 12, 2);
+
+    /* A narrow single row edit exits video and restores exact RGBA pixels. */
+    for (unsigned i = 0; i < W * 4; i += 4)
+        rgba[i] = 17;
+    n = n2t_compress_zstd(compressed, sizeof compressed, rgba, W * 4);
+    CHECK(n > 0);
+    SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+               0, 0, W, 1, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+    SEND(&owner, FRAME_COMMIT, id, frame_commit, 13);
+    EXPECT(&viewer, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+    EXPECT(&viewer, SURFACE_TITLE, id, surface_title, STR(""));
+    h = receive_packet(&viewer);
+    CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+    n2t_raster_tile t;
+    CHECK(n2t_decode_raster_tile(&t, viewer.body, h.payload_len) == (int)h.payload_len);
+    CHECK(!t.x && !t.y && t.w == W && t.h == H);
+    CHECK(n2t_raster_decompress(h.flags, decoded, BYTES, t.pixels.data, t.pixels.len) == BYTES);
+    CHECK(!memcmp(rgba, decoded, BYTES));
+    EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, 13);
+    SEND(&viewer, FRAME_ACK, id, frame_ack, 13, 2);
+    ping(&viewer);
+
+    disconnect_peer(&viewer);
+    disconnect_peer(&owner);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "partial")) {
+        CHECK(sodium_init() >= 0);
+        start(defaults());
+        video_partial_replay();
+        n2t_server_destroy(server);
+        return 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "video") || !strcmp(argv[1], "feedback") ||
                       !strcmp(argv[1], "overlap-timeout") ||
                       !strcmp(argv[1], "overlap") || !strcmp(argv[1], "overlap-fail") ||

@@ -52,6 +52,9 @@ enum {
     OUTPUT_LIMIT = 128 * 1024 * 1024,
     MAX_PIXELS = 4096 * 4096,
     VIDEO_SLOTS = 4, VIDEO_IDLE_MS = 350, VIDEO_START_MS = 1000, VIDEO_RETRY_MS = 3000,
+    VIDEO_BROAD_SAMPLES = 96, VIDEO_PARTIAL_SAMPLES = 24,
+    VIDEO_BROAD_MOTION = 3, VIDEO_PARTIAL_MOTION = 4,
+    VIDEO_BLOCKED_MIN = 2, VIDEO_AGE_MS = 50, VIDEO_QUEUE_BYTES = 256 * 1024,
     WINDOW = 64,
     PREVIEW_INTERVAL_MS = 500, /* Default background rate is 2 fps. */
     HANDSHAKE_MS = 30000,
@@ -101,6 +104,7 @@ typedef struct view {
     n2t_surface *surface;
     n2t_attachment *attachment;
     uint64_t sent[WINDOW];
+    int64_t sent_at[WINDOW];
     unsigned count;
 #ifdef __linux__
     n2t_video *encoder;
@@ -113,6 +117,7 @@ typedef struct view {
     bool lossy, repair, video_failed, video_disabled;
 #endif
     uint64_t replay_seq, resume_after, draw_seq, focus_order;
+    int64_t replay_started_at;
     uint32_t offset;
     int gpu_fd;
     unsigned gpu_failures;
@@ -729,6 +734,7 @@ static void clear_replay(client *c, view *v)
     v->window_ack = false;
     v->replay_rgba = NULL;
     v->replay_seq = 0;
+    v->replay_started_at = 0;
     v->resume_after = 0;
     v->offset = 0;
 }
@@ -741,7 +747,9 @@ static void queue_commit(client *c, view *v, uint64_t seq)
         if (!c->in_flight)
             c->drain_since = now_ms();
         ++c->in_flight;
-        v->sent[v->count++] = seq;
+        v->sent[v->count] = seq;
+        v->sent_at[v->count] = now_ms();
+        ++v->count;
     }
 }
 
@@ -1285,23 +1293,51 @@ static void stop_video(client *c, view *v)
     v->video_base = v->encoding = v->motion = v->blocked = 0;
 }
 
+typedef struct {
+    bool eligible;
+    const char *reason;
+    unsigned changed;
+} video_frame_info;
+
+static int64_t exact_frame_age(const view *v, int64_t now)
+{
+    int64_t age = 0;
+    if (v->count && v->sent_at[0] > 0 && now > v->sent_at[0])
+        age = now - v->sent_at[0];
+    if (v->replay_seq && v->replay_started_at > 0 && now > v->replay_started_at &&
+        now - v->replay_started_at > age)
+        age = now - v->replay_started_at;
+    return age;
+}
+
 /* Producers may submit the whole image even for a blinking cursor. */
-static bool broad_motion(n2t_surface *f, replay_delta *delta)
+static video_frame_info inspect_video_frame(n2t_surface *f, replay_delta *delta)
 {
     unsigned w = f->width, h = f->height;
-    if (!delta->base || !f->committed.rgba || f->committed.draw_payload ||
-        (w | h) & 1 || w > 4096 || h > 4096 || w * h > 4096 * 2160 || w * h < 128 * 96)
-        return false;
+    if (!f->committed.rgba)
+        return (video_frame_info){false, "no_rgba", 0};
+    if (f->committed.draw_payload)
+        return (video_frame_info){false, "draw", 0};
+    if ((w | h) & 1)
+        return (video_frame_info){false, "odd_size", 0};
+    if (w > 4096 || h > 4096 || (uint64_t)w * h > 4096u * 2160u)
+        return (video_frame_info){false, "too_large", 0};
+    if ((uint64_t)w * h < 128u * 96u)
+        return (video_frame_info){false, "too_small", 0};
+    if (!delta->base)
+        return (video_frame_info){false, "no_base", 0};
     unsigned changed = 0;
     for (unsigned y = 0; y < 16; ++y)
         for (unsigned x = 0; x < 16; ++x) {
             unsigned i = 4 * (((2 * y + 1) * h / 32) * w + (2 * x + 1) * w / 32);
             changed += memcmp(delta->base + i, f->committed.rgba + i, 3) != 0;
         }
-    return changed >= 96;
+    const char *reason = changed >= VIDEO_BROAD_SAMPLES ? "broad" :
+                         changed >= VIDEO_PARTIAL_SAMPLES ? "partial" : "narrow";
+    return (video_frame_info){true, reason, changed};
 }
 
-static bool video_pressure(client *c, view *v)
+static bool video_pressure_motion(client *c, view *v, bool broad, size_t queue, int64_t age)
 {
     int64_t now = now_ms();
     if (v->video_failed && !v->encoder &&
@@ -1312,15 +1348,18 @@ static bool video_pressure(client *c, view *v)
     if (v->motion && now - v->motion_at >= VIDEO_IDLE_MS)
         stop_video(c, v);
     v->motion_at = now;
-    if (v->motion < 3) ++v->motion;
+    if (v->motion < VIDEO_PARTIAL_MOTION) ++v->motion;
     if (v->encoder || !v->attachment->max_in_flight) return false;
-    /* Count producer updates that cannot enter exact replay, never refill attempts. */
-    if (v->replay_seq || v->count >= v->attachment->max_in_flight ||
-        v->count == WINDOW || (v->count && replay_queued(c) >= HIGH_WATER)) {
-        if (v->blocked < 2) ++v->blocked;
+    /* Count producer updates that cannot enter exact replay or fall behind in queue or age. */
+    bool behind = v->replay_seq || v->count >= v->attachment->max_in_flight ||
+                  v->count == WINDOW ||
+                  (v->count && (queue >= VIDEO_QUEUE_BYTES || age >= VIDEO_AGE_MS));
+    if (behind) {
+        if (v->blocked < VIDEO_BLOCKED_MIN) ++v->blocked;
     } else
         v->blocked = 0;
-    return v->motion >= 3 && v->blocked >= 2 && now >= v->retry_at;
+    unsigned need = broad ? VIDEO_BROAD_MOTION : VIDEO_PARTIAL_MOTION;
+    return v->motion >= need && v->blocked >= VIDEO_BLOCKED_MIN && now >= v->retry_at;
 }
 
 static void backoff_video(client *c, view *v)
@@ -1491,16 +1530,24 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
 #ifdef __linux__
     if ((c->caps & N2T_CAP_H264) && !v->video_disabled && delta) {
         bool writer = (updates & UPDATE_RASTER) && video_writer(c, v);
-        bool broad = writer && broad_motion(f, delta);
-        bool pressure = broad && video_pressure(c, v);
+        video_frame_info info = writer ? inspect_video_frame(f, delta)
+                                       : (video_frame_info){false, "not_writer", 0};
+        bool broad = info.eligible && info.changed >= VIDEO_BROAD_SAMPLES;
+        bool moving = info.eligible && info.changed >= VIDEO_PARTIAL_SAMPLES;
+        size_t queue = replay_queued(c);
+        int64_t age = exact_frame_age(v, now_ms());
+        bool pressure = moving && video_pressure_motion(c, v, broad, queue, age);
         bool prepare = pressure && !v->repair && !c->desktop_pending &&
                        !surface_record(v->room, f)->gpu_wait;
         if (c->trace_video)
             fprintf(stderr, "n2t-select stream=%u seq=%llu writer=%d broad=%d motion=%u "
-                    "blocked=%u pressure=%d prepare=%d encoder=%d\n",
+                    "blocked=%u pressure=%d prepare=%d encoder=%d eligible=%d reason=%s "
+                    "changed=%u size=%ux%u queue=%zu age=%lld\n",
                     v->stream, (unsigned long long)f->committed_seq, writer, broad,
-                    broad ? v->motion : 0, broad ? v->blocked : 0, pressure, prepare, !!v->encoder);
-        if (broad) {
+                    moving ? v->motion : 0, moving ? v->blocked : 0, pressure, prepare,
+                    !!v->encoder, info.eligible, info.reason, info.changed,
+                    f->width, f->height, queue, (long long)age);
+        if (moving) {
             if (prepare) {
                 prepare_video(c, v);
                 if (v->encoder && begin_video(c, v)) return;
@@ -1597,6 +1644,7 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
         /* A commit or resize may retire the scene image between tiles. */
         v->replay_rgba = n2t_pixels_retain(f->committed.rgba);
         v->replay_seq = f->committed_seq;
+        v->replay_started_at = now_ms();
         v->replay_size = (n2t_scene_extent){f->width, f->height};
         v->region = 0;
         v->cropped_mask = 0;
@@ -1634,6 +1682,7 @@ static int acknowledge(client *c, view *v, n2t_frame_ack *m)
         c->in_flight -= i + 1;
         v->count -= i + 1;
         memmove(v->sent, v->sent + i + 1, v->count * sizeof *v->sent);
+        memmove(v->sent_at, v->sent_at + i + 1, v->count * sizeof *v->sent_at);
         v->acked = true;
     }
     int rc = n2t_attachment_ack(v->attachment, m);

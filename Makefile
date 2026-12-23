@@ -605,7 +605,7 @@ test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-v
 	cp $< "$$dir"; (cd "$$dir" && ./check); \
 	cp $(TEST_DIR)/test_server "$$dir"; \
 	cp $(BUILD_DIR)/video-test/n2t-video "$$dir"; \
-	(cd "$$dir" && ./test_server video && ./test_server feedback && ./test_server motion && ./test_server delayed && ./test_server invalid && ./test_server limited && \
+	(cd "$$dir" && ./test_server video && ./test_server partial && ./test_server feedback && ./test_server motion && ./test_server delayed && ./test_server invalid && ./test_server limited && \
 		export N2T_VIDEO_OVERLAP=1 && ./test_server overlap && ./test_server overlap-fail && \
 		./test_server overlap-timeout && ./check failures); \
 	unlink "$$dir/n2t-video"; rm -f "$$dir/hang"; cp $(BUILD_DIR)/video-test/n2t-video "$$dir"; \
