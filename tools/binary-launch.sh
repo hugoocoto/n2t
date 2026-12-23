@@ -1,26 +1,4 @@
 # Included in the POSIX launcher only when dist.sh embeds binary digests.
-binary_error() {
-    echo "n2t: $*" >&2
-    exit 1
-}
-
-# Check each parent before creating anything below it, including on warm starts.
-cache_directory() {
-    if [ "${1%/*}" ]; then cache_directory "${1%/*}"; fi
-    [ ! -L "$1" ] || binary_error "linked cache directory: $1"
-    [ -d "$1" ] || mkdir -p "$1"
-    info=$(stat -c '%u:%a' "$1")
-    case ${info%:*} in
-        "$uid"|0) ;;
-        *) binary_error "unsafe cache directory: $1" ;;
-    esac
-    if [ "$((0${info#*:} & 022))" != 0 ]; then
-        [ -k "$1" ] && [ "$1" != "$CACHE_ROOT" ] && [ "$1" != "$bin" ] ||
-            binary_error "writable cache directory: $1"
-        echo "n2t: bundled plugins reject writable ancestor $1. Set XDG_CACHE_HOME to a path where no directory is writable by group or others." >&2
-    fi
-}
-
 check_asset() {
     [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "$uid:700" ] ||
         binary_error "unsafe binary cache: $1"
@@ -91,9 +69,6 @@ compatible_libc() {
 
 if [ -n "$app_sha" ] && [ -z "$override" ] && [ "${N2T_FROM_SOURCE:-}" != 1 ] && compatible_libc; then
     bin=$CACHE_ROOT/bin
-    case "$bin" in
-        /*/../*|[!/]*) binary_error "unsafe cache path: $bin" ;;
-    esac
     caller_umask=$(umask)
     umask 077
     uid=$(id -u)

@@ -417,6 +417,7 @@ wasm:
 		-sALLOW_MEMORY_GROWTH=1 -sMAX_WEBGL_VERSION=2 -sEXIT_RUNTIME=1 \
 		--preload-file "$$FONT@/mono.ttf" -o "$(BUILD_DIR)/wasm/n2t-gui.js"
 	cp gui/wasm/index.html "$(BUILD_DIR)/wasm/"
+	cp LICENSE LICENSE.LGPL LICENSING.md "$(BUILD_DIR)/wasm/"
 	cp thirdparty/utf8proc/LICENSE.md "$(BUILD_DIR)/wasm/utf8proc-LICENSE.md"
 
 cloc:

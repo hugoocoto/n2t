@@ -53,7 +53,7 @@ EOF
 echo 'PASS launcher cache permissions and umask restoration'
 unzip -q "$root/pkg/n2t-source.zip" -d "$root"
 src=$root/n2t-source
-for file in LICENSE thirdparty/{README.md,fstr.LICENSE,utf8proc/LICENSE.md} \
+for file in LICENSE LICENSE.LGPL LICENSING.md thirdparty/{README.md,fstr.LICENSE,utf8proc/LICENSE.md} \
     contrib/nvim-yank.lua tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh} \
     docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md \
     tools/bench/{game-codecs,game-transport}.py examples/{demo,layout}/* \
@@ -149,7 +149,7 @@ for pdf in n2t-paper n2t-protocol; do
 done
 echo 'PASS paper and protocol PDFs'
 cd "$src"
-notices=(LICENSE thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE,utf8proc/LICENSE.md})
+notices=(LICENSE LICENSE.LGPL LICENSING.md thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE,utf8proc/LICENSE.md})
 install_notices() {
     mkdir "$1/notices"
     cp --parents "${notices[@]}" "$1/notices/"

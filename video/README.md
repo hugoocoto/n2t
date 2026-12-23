@@ -1,5 +1,33 @@
 # Optional Linux H.264 helper
 
+## Install from a release
+
+On each native glibc Linux host, install a C compiler, unzip, pkg-config
+and the development packages for libavcodec, libavutil and libswscale.
+Use an FFmpeg build with H.264 decoding and libx264 encoding. With the
+release launcher on both hosts' PATH, run
+
+```sh
+n2t install video
+ssh user@host 'n2t install video'
+```
+
+The launcher builds from its embedded source offline. Use the same user
+and cache settings as the viewer or server. Restart the viewer and server
+through the launcher when ready to interrupt active sessions. The server and SDL viewer
+first look for a sibling helper, including one bundled in a private
+archive. If absent, release binaries and source fallback builds look in
+`${XDG_CACHE_HOME:-$HOME/.cache}/n2t/video-v1` across launcher upgrades.
+Remove `n2t-video` from that directory to disable the cached helper.
+Check the local path and status with `n2t plugins --installable` before
+installation and `n2t plugins --installed` afterwards. These commands
+report cached helpers only. Launcher upgrades do not update them automatically.
+Rerun `n2t install video` to update or reinstall, including after clearing
+the cache or changing the FFmpeg ABI. A failed build leaves the previous
+helper in place.
+
+## Private precompiled archives
+
 For local testing on the build ABI. The launcher includes n2t sources under
 `n2t-source/`, including `video/main.c`. The private runtime may include
 [FFmpeg](https://ffmpeg.org/) and [x264](https://www.videolan.org/developers/x264.html)
@@ -54,7 +82,7 @@ options can cause `n2t --help` to fail with `EPERM` during plugin lookup
 even in a plain build. Verify on a compatible host before distribution.
 
 Omit `N2T_VIDEO=1` for ordinary archives, even after building the helper.
-Source fallback (including `N2T_FROM_SOURCE=1`) remains video-free and may
+Source fallback needs no video libraries by default and may
 need to fetch Ghostty. To build the helper separately from the source ZIP,
 run `make n2t-video` in the extracted source tree.
 

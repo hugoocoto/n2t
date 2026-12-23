@@ -47,7 +47,8 @@ Start a plugin on the same server to create a session. Surface `0` follows
 the first session's root. Set `surface` to a decimal surface ID to select it,
 or set `readonly=1` for spectator mode. Reload to reconnect.
 
-Serve `index.html`, `n2t-gui.js`, `n2t-gui.wasm`, `n2t-gui.data` and
+Serve `index.html`, `n2t-gui.js`, `n2t-gui.wasm`, `n2t-gui.data`,
+`LICENSE`, `LICENSE.LGPL`, `LICENSING.md` and
 `utf8proc-LICENSE.md` together over HTTP. Use a trusted endpoint. For HTTPS hosting, supply a `wss://`
 URL through a TLS-terminating proxy. URL-encode the endpoint if it has its
 own query string. Clipboard access depends on browser permissions and user

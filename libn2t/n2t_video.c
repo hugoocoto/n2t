@@ -5,6 +5,7 @@
 #include "n2t_fd_internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <signal.h>
 #include <pthread.h>
@@ -77,6 +78,45 @@ static int trusted(const struct stat *st)
     return (!st->st_uid || st->st_uid == geteuid()) && !(st->st_mode & 0022);
 }
 
+static int trusted_dir(int parent, const char *name)
+{
+    struct stat st;
+    int fd = openat(parent, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && (fstat(fd, &st) || !trusted(&st))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Walk up from the executable, including the SDL viewer's plugins/ directory. */
+static int cached_helper(int dir, const char *path)
+{
+    const char *layout = strstr(path, "/n2t/");
+    while (layout && fnmatch("/n2t/bin/*", layout, FNM_PATHNAME) &&
+           fnmatch("/n2t/bin/*/plugins", layout, FNM_PATHNAME) &&
+           fnmatch("/n2t/.source.*/*/build", layout, FNM_PATHNAME) &&
+           fnmatch("/n2t/.source.*/*/build/plugins", layout, FNM_PATHNAME))
+        layout = strstr(layout + 1, "/n2t/");
+    if (layout) {
+        for (const char *p = layout + 4; *p; ++p) {
+            if (*p != '/') continue;
+            int parent = trusted_dir(dir, "..");
+            close(dir);
+            if (parent < 0) return -1;
+            dir = parent;
+        }
+        int video = trusted_dir(dir, "video-v1");
+        close(dir);
+        if (video < 0) return -1;
+        int fd = openat(video, "n2t-video", O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        close(video);
+        return fd;
+    }
+    close(dir);
+    return -1;
+}
+
 static int open_helper(void)
 {
     struct sigaction action;
@@ -93,12 +133,13 @@ static int open_helper(void)
     *base = 0;
 
     struct stat st;
-    int dir = open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dir = trusted_dir(AT_FDCWD, path);
     if (dir < 0) return -1;
-    int fd = -1;
-    if (!fstat(dir, &st) && trusted(&st))
-        fd = openat(dir, "n2t-video", O_PATH | O_NOFOLLOW | O_CLOEXEC);
-    close(dir);
+    int fd = openat(dir, "n2t-video", O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT)
+        fd = cached_helper(dir, path);
+    else
+        close(dir);
     if (fd < 0) return -1;
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !trusted(&st) || access(path, X_OK)) {

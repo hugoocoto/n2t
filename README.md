@@ -87,4 +87,4 @@ To look up other session names, run `n2t --host user@host list`.
 
 ---
 
-Copyright (C) 2026 Hugo Coto Flórez. Licensed under [GNU GPLv3](LICENSE).
+Copyright (C) 2026 Hugo Coto Flórez. The core and official apps use [GPLv3](LICENSE). The plugin SDK uses [LGPL-3.0-only](LICENSE.LGPL). See [scope and static linking](LICENSING.md).

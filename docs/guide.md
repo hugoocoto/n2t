@@ -121,7 +121,9 @@ Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL v
 
 Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The destination runs `n2t-tabs`, `n2t-picker` and `n2t-commands --route`.
 
-- `n2t plugins` lists discovered plugins and diagnostics. With `--host dev`, it shows the destination catalog and local viewers. Use `n2t plugins --viewers` to list just the local viewers and `n2t gui --viewer sdl` to select the SDL viewer.
+- `n2t plugins` lists discovered plugins and diagnostics. With `--host dev`, it shows the destination catalog and local viewers. Use `n2t plugins --viewers` to list just the local viewers and `n2t gui --viewer sdl` to select the SDL viewer. You can also use `--viewer ID` with `picker`, `attach`, or before an app name or `--continue`.
+- With the release launcher, `n2t plugins --installable` lists optional installs for this host and `n2t plugins --installed` shows only those in the local cache. Both show status, path, the install command and whether upgrades update the install automatically. They exclude bundled plugins and do not start a server.
+- Run `n2t install NAME` to install, reinstall or update an entry. Currently only [video on Linux](../video/README.md#install-from-a-release) is available. Compatible launcher upgrades reuse it without automatically rebuilding it. Run the command separately on each host. The launcher handles `install` locally, including after `--headless`. To launch an app plugin named `install`, use `n2t -- install [ARGS...]`.
 - Launching an app starts the server as needed. Use `n2t server status`, `n2t server start` or `n2t server stop` to manage it. `n2t shutdown` also stops the server and its apps. For a foreground server, run `n2t server run` locally.
 - Use [continuation](#continuation) to return to a session. **Pin or detach before closing** if you need to keep a temporary app’s live work.
 
@@ -599,7 +601,7 @@ private files. Globs can include ignored and untracked files.
   capture, set a fresh `DIST_DIR` and compare the tarballs with `cmp`.
 
 Keep archives and checksums together outside the build tree. Preserve
-`LICENSE`, [vendored notices](../thirdparty/README.md) and applicable
+`LICENSE`, `LICENSE.LGPL`, `LICENSING.md`, [vendored notices](../thirdparty/README.md) and applicable
 dependency licenses when redistributing. See [private installations](#private-installations)
 for the runtime layout.
 
@@ -623,9 +625,9 @@ N2T_GHOSTTY_BUNDLE="$payload" make package BUILD_DIR=build/candidate
 
 ### Optional Linux H.264 replay
 
-The base build and source fallback need no FFmpeg or x264. For development, run `make n2t-video` on both hosts with the [helper prerequisites](../video/README.md). The server and SDL viewer discover their sibling helpers automatically. Video requires negotiated `H264`, `REMOTE_REPLAY` and `RASTER_TILE`. Older peers keep ordinary replay. Each end independently tries NVIDIA, VA-API and then software.
+The base build and source fallback need no FFmpeg or x264. On Linux, use [`n2t install video`](../video/README.md#install-from-a-release) with the release launcher on both the viewer and SSH server. From a checkout, run `make n2t-video` on each host. The server and SDL viewer look for a sibling helper first. Release builds also check the launcher cache if the sibling is absent. Video requires negotiated `H264`, `REMOTE_REPLAY` and `RASTER_TILE`. Older peers keep ordinary replay. Each end independently tries NVIDIA, VA-API and then software.
 
-For a packaged installation, use the video-enabled build on both machines. It bundles the codec libraries privately. No separate FFmpeg command, CUDA toolkit or matching GPU vendor is required. The server needs a working encoder and the viewer needs a decoder. An NVIDIA driver with NVENC on the server can pair with an Intel VA-API driver on the viewer, for example. Software operation needs neither GPU. Keep the ordinary package on either end to use only exact replay.
+Private video-enabled archives bundle the helper and codec libraries. No separate FFmpeg command, CUDA toolkit or matching GPU vendor is required. The server needs a working encoder and the viewer needs a decoder. An NVIDIA driver with NVENC on the server can pair with an Intel VA-API driver on the viewer, for example. Software operation needs neither GPU. For exact replay only, leave at least one end without a bundled or installed helper.
 
 When SDL advertises native support for the decoded NV12 or IYUV format, the viewer uploads compatible BT.601 limited-range frames for renderer color conversion. Unspecified range or matrix metadata is accepted. Hardware decode still downloads pixels to CPU memory. Other formats, unsupported renderers and older helpers keep the RGBA path. Exact repairs always restore RGBA.
 
@@ -699,4 +701,6 @@ The desktop smoke runner needs X11 and Xtst development files and Xvfb. Wayland 
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE](../LICENSE).
+The core and official apps use [GPLv3](../LICENSE). The plugin SDK uses
+[LGPL-3.0-only](../LICENSE.LGPL). Before distributing a plugin linked with
+`libn2t.a`, see [SDK scope and relinking requirements](../LICENSING.md).

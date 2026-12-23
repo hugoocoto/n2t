@@ -463,11 +463,14 @@ static void help(const J &app, string op, const J &rows)
     std::cout << "usage: n2t ";
     if (op != "config")
         std::cout << "[--host HOST] ";
-    std::cout << "[--prefix PREFIX] ";
+    if (!app.isNull() || has({"", "gui", "picker", "attach"}, op))
+        std::cout << "[--prefix PREFIX] [--viewer ID] ";
     if (app.isNull()) {
         if (op == "plugins")
             std::cout << "plugins [--viewers]\n"
-                         "Use --viewers to show only local viewer plugins.\n";
+                         "Use --viewers to show only local viewer plugins.\n"
+                         "Release launcher: n2t plugins --installable or n2t plugins --installed\n"
+                         "Run n2t install NAME to install, reinstall or update locally.\n";
         else if (op == "attach")
             std::cout << "attach ID_OR_NAME [--read-only]\n";
         else if (op == "pin")
@@ -477,7 +480,7 @@ static void help(const J &app, string op, const J &rows)
         else if (op == "server")
             std::cout << "server {start,stop,status}\n       n2t server run [OPTIONS]\n";
         else if (op == "gui")
-            std::cout << "gui [--viewer ID] [VIEWER_ARGS...]\n"
+            std::cout << "gui [VIEWER_ARGS...]\n"
                          "Select a local viewer with --viewer or return { viewer = \"ID\" } "
                          "in ~/.config/n2t/cli.lua. See n2t plugins.\n";
         else if (op == "list")
@@ -495,16 +498,19 @@ static void help(const J &app, string op, const J &rows)
 Open the picker, launch an app or manage sessions by name or ID.
 
   gui [--viewer ID] [ARGS...]     Open the local viewer
-  picker [--overview | --running | --folders]  Open picker (default)
+  picker [--viewer ID] [--overview | --running | --folders]  Open picker (default)
   connect                         Sign in with SSH and open the remote picker
   config {init,default,path}      Generate or locate ~/.config/n2t/cli.lua
   plugins [--viewers]             Show plugin selection and diagnostics
+  plugins --installable           List optional installs (release launcher)
+  plugins --installed             List installed extras (release launcher)
+  install NAME                    Install, reinstall or update locally (release launcher)
   list [--json]                   List sessions
   server {start,stop,status}      Start, stop or inspect server
   server run [OPTIONS]            Run the local server in the foreground
   bridge [--socket PATH]          Relay standard input and output to the server
   shutdown                        Stop apps and server
-  attach ID_OR_NAME [--read-only] Open viewer
+  attach ID_OR_NAME [--viewer ID] [--read-only]  Open viewer
   pin ID_OR_NAME [--name NAME]    Make persistent and optionally rename
   unpin ID_OR_NAME                Make temporary
   toggle ID_OR_NAME               Toggle persistence
@@ -513,6 +519,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   --report                        Print a local bug report and optionally open GitHub
   -c, --continue                  Reopen the last closed or detached app viewer
 
+Use --viewer ID before an app name or --continue to select the local viewer.
 Launch with PROGRAM [ARGS] [--name NAME] [-p | --temporary] [--detach].
 Named and remote sessions persist by default. Local defaults vary by app. Closing the last
 viewer stops a temporary session. A lost viewer has 30 seconds to reconnect by default.

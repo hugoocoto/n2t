@@ -63,6 +63,7 @@ jobs:
           make package
           unzip -q n2t-source.zip -d /tmp
           cd /tmp/n2t-source
+          N2T_TEST_VIDEO=1 bash tests/test_binary_install.sh
           make -j4 test-video test-gui-video \
             VIDEO_FLAGS="-DN2T_VIDEO_TEST_ENCODER=SOFTWARE -DN2T_VIDEO_TEST_DECODER=SOFTWARE"
           make test-video-profile test-game-production test-video-gop

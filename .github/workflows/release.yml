@@ -203,7 +203,7 @@ jobs:
           echo "N2T_GHOSTTY_BUNDLE=$payload" >> "$GITHUB_ENV"
           echo "N2T_BINARY_DIR=$N2T_BINARY_DIR" >> "$GITHUB_ENV"
           for target in linux-{x86_64,aarch64}-{gnu,musl}; do
-            tar -tzf "$N2T_BINARY_DIR/n2t-$target.tar.gz" n2t n2t-server n2t-term n2t-connect plugins/n2t-sdl
+            tar -tzf "$N2T_BINARY_DIR/n2t-$target.tar.gz" n2t n2t-server n2t-term n2t-connect plugins/n2t-sdl LICENSE LICENSE.LGPL LICENSING.md
             tar -tzf "$N2T_BINARY_DIR/n2t-runtime-$target.tar.gz" lib/libghostty-vt.so.1 bin/lua
           done
           read -ra targets <<< "$GHOSTTY_TARGETS"

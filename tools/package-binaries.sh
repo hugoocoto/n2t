@@ -25,7 +25,7 @@ app=$stage/app
 runtime=$stage/runtime
 licenses=$runtime/licenses
 mkdir -p "$app"/{plugins,licenses} "$runtime"/{bin,lib,licenses}
-install -m644 LICENSE "$app/"
+install -m644 LICENSE LICENSE.LGPL LICENSING.md "$app/"
 install -m644 thirdparty/{README.md,flag.h,conf.h,cum.h,fstr.h,fstr.LICENSE,utf8proc/LICENSE.md} "$app/licenses/"
 install -m644 "$build/n2t_config.lua" "$app/"
 install -m755 "$build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-gui,n2t-picker,n2t-demo,n2t-layout} "$app/"

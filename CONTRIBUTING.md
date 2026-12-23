@@ -1,6 +1,6 @@
 # Contributing to n2t
 
-Submit changes only through GitHub pull requests against `main`. The [GPLv3 license](LICENSE) applies to all contributions.
+Submit changes only through GitHub pull requests against `main`. Contributions follow the [license of each file](LICENSING.md), including GPLv3 for the core and official apps and LGPL-3.0-only for the plugin SDK. Preserve third-party terms and notices.
 
 ## Designing a change
 

@@ -5,10 +5,10 @@
 #ifdef __linux__
 typedef struct n2t_video n2t_video;
 
-/* Executable sibling in a trusted installation with default child handling. */
+/* Trusted sibling or release cache helper with default child handling. */
 int n2t_video_available(void);
 
-/* Start one sibling n2t-video per session. Caller owns SIGCHLD for this
+/* Start one n2t-video per session. Caller owns SIGCHLD for this
  * child (no automatic or external reaping). NULL on setup failure. Missing
  * helper or codec can also fail asynchronously. Requires Linux pidfd support
  * and one waiter thread per child. Use from one stable thread. */

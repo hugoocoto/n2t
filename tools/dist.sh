@@ -7,7 +7,7 @@ umask 022
 cd "$(dirname "$0")/.."
 # Select inputs without recursing into local state.
 inputs=(
-    .gitignore .release-please-manifest.json LICENSE Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md
+    .gitignore .release-please-manifest.json LICENSE LICENSE.LGPL LICENSING.md Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md
     examples/{demo,layout}/*.[ch] examples/{demo,layout}/*.n2t.json examples/demo/demo_lua.lua
     examples/external-{app,picker,viewer}/README.md
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}
@@ -144,6 +144,87 @@ esac
 if [ -n "${TERMUX_VERSION:-}${__ANDROID__:-}" ] || [ "$(uname -o 2>/dev/null || :)" = Android ]; then
     os=Android
 fi
+binary_error() {
+    echo "n2t: $*" >&2
+    exit 1
+}
+
+# Check each parent before creating anything below it, including on warm starts.
+cache_directory() {
+    case "$1/" in
+        */../*|[!/]*) binary_error "unsafe cache path: $1" ;;
+    esac
+    if [ "${1%/*}" ]; then cache_directory "${1%/*}" "${2:-$1}"; fi
+    [ ! -L "$1" ] || binary_error "linked cache directory: $1"
+    [ -d "$1" ] || mkdir -p "$1"
+    info=$(stat -c '%u:%a' "$1")
+    case ${info%:*} in
+        "$uid"|0) ;;
+        *) binary_error "unsafe cache directory: $1" ;;
+    esac
+    if [ "$((0${info#*:} & 022))" != 0 ]; then
+        [ -k "$1" ] && [ "$1" != "$CACHE_ROOT" ] && [ "$1" != "${2:-$1}" ] ||
+            binary_error "writable cache directory: $1"
+        echo "n2t: bundled plugins reject writable ancestor $1. Set XDG_CACHE_HOME to a path where no directory is writable by group or others." >&2
+    fi
+}
+
+build_video() {
+    unzip -q "$0" n2t-source/video/main.c n2t-source/libn2t/n2t_video.h \
+        n2t-source/libn2t/n2t_video_internal.h n2t-source/protocol/n2t_proto.h -d "$stage"
+    src=$stage/n2t-source
+    flags=$("${PKG_CONFIG:-pkg-config}" --cflags --libs libavcodec libavutil libswscale) ||
+        binary_error "install pkg-config and libavcodec, libavutil and libswscale development files"
+    "${CC:-cc}" -O2 -I"$src/libn2t" -I"$src/protocol" "$src/video/main.c" -o "$stage/output" $flags
+}
+
+optional_installed() {
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    for item in "$CACHE_ROOT" "$dir" "$path"; do
+        [ ! -L "$item" ] || return 1
+        info=$(stat -c '%u:%a' "$item") || return 1
+        case ${info%:*} in "$uid"|0) ;; *) return 1 ;; esac
+        [ "$((0${info#*:} & 022))" = 0 ] || return 1
+    done
+}
+
+optional_entry() {
+    name=$1
+    dir=$CACHE_ROOT/$3
+    path=$dir/$4
+    if [ "$action" = install ]; then
+        [ "$requested" = "$name" ] || return 0
+        [ "$os" = "$2" ] || binary_error "$name requires $2"
+        umask 077
+        uid=$(id -u)
+        cache_directory "$dir"
+        stage=$(mktemp -d "$dir/.build.XXXXXXXX")
+        trap 'rm -rf "$stage"' EXIT
+        trap 'exit 1' HUP INT TERM
+        "$5"
+        [ -f "$stage/output" ] && [ -x "$stage/output" ] && [ ! -L "$stage/output" ] ||
+            binary_error "invalid build output for $name"
+        mv -fT "$stage/output" "$path"
+        printf 'n2t: installed %s in %s\n' "$name" "$dir"
+        exit 0
+    fi
+
+    [ "$os" = "$2" ] || return 0
+    uid=$(id -u)
+    status='not installed'
+    if optional_installed; then
+        status=installed
+    elif [ "$action" = --installed ]; then
+        return 0
+    fi
+    printf '%s\t%s\t%s\tn2t install %s\tno\n' "$name" "$status" "$path" "$name"
+}
+
+optional_catalog() {
+    # Bump the directory version for incompatible helper protocol changes.
+    optional_entry video Linux video-v1 n2t-video build_video
+}
+
 if [ "${1:-}" = --headless ]; then
     target=term
     shift
@@ -156,6 +237,41 @@ if [ "$target" = term ]; then
     [ "$#" -eq 0 ] && set -- --help
     case "$1" in
         --connect|--connect=*) app=n2t-term ;;
+    esac
+fi
+install_help() {
+    echo 'usage: n2t install NAME
+Install, reinstall or update a local plugin.
+List available names with n2t plugins --installable.
+To run an app named install, use n2t -- install [ARGS...].'
+}
+
+install_error() {
+    printf 'n2t: %s\n' "$1" >&2
+    install_help >&2
+    exit 2
+}
+
+if [ "${1:-}" = install ]; then
+    [ "$#" -gt 1 ] || install_error "missing install name"
+    [ "$#" = 2 ] || install_error "expected exactly one install name"
+    requested=$2
+    case "$requested" in
+        -h|--help) install_help; exit 0 ;;
+        ''|[!a-z]*|*[!a-z0-9_-]*) install_error "invalid install name" ;;
+    esac
+    [ "${#requested}" -le 63 ] || install_error "invalid install name"
+    action=install
+    optional_catalog
+    install_error "unknown install name: $requested"
+fi
+if [ "$#" = 2 ] && [ "$1" = plugins ]; then
+    case "$2" in
+        --installable|--installed)
+            action=$2
+            printf 'ID\tSTATUS\tPATH\tINSTALL/REINSTALL/UPDATE\tAUTO-UPDATE ON UPGRADE\n'
+            optional_catalog
+            exit 0 ;;
     esac
 fi
 override=${GHOSTTY:-}

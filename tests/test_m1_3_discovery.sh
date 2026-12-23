@@ -114,6 +114,13 @@ picker() {
 n2t plugins | grep -E '^local[[:space:]]+counter[[:space:]]+app.*user.*probe.*selected$'
 help=$(n2t counter --help)
 grep -F 'counter LABEL [--start START]' <<<"$help"
+for cmd in counter gui picker attach; do
+    [[ $(n2t "$cmd" --help) == *'[--viewer ID]'* ]]
+done
+for cmd in plugins list config server shutdown pin unpin toggle stop; do
+    usage=$(n2t --prefix C-b "$cmd" --help)
+    [[ $usage != *'--prefix'* ]]
+done
 grep -F 'Count up or down' <<<"$help"
 echo 'PASS (a) discovery and descriptor help'
 

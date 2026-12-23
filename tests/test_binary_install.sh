@@ -42,6 +42,10 @@ cat > "$root/app/n2t" <<'EOF'
 #!/bin/sh
 set -eu
 dir=${0%/*}
+case "${1:-}" in
+    viewer) exec "$dir/plugins/n2t-sdl" ;;
+    bridge) exec "$dir/n2t-server" ;;
+esac
 [ -L "$dir/runtime" ] && [ -f "$dir/runtime/lib/stub" ] || exit 1
 [ "$N2T_PLUGIN_PATH" = custom ] && [ -z "${LD_LIBRARY_PATH+x}" ] || exit 1
 read -r version < "$dir/version"
@@ -60,6 +64,39 @@ host=(env -i HOME="$root" PATH="$root/bin" N2T_PLUGIN_PATH=custom)
 url=https://github.com/hugoocoto/n2t/releases/download
 cache=$root/.cache/n2t/bin
 runtime_sha=$(sha256sum < "$assets/$runtime" | cut -d' ' -f1)
+if [[ ${N2T_TEST_VIDEO:-} == 1 ]]; then
+    mkdir "$root/app/plugins"
+    cc -Ilibn2t -Iprotocol libn2t/n2t_video.c -pthread -x c - -o "$root/app/n2t-server" <<'EOF'
+#include "n2t_video.h"
+#include <stdio.h>
+#include <poll.h>
+#include <string.h>
+int main(void) {
+    if (!n2t_video_available()) return puts("plain") < 0;
+    n2t_video *v = n2t_video_start();
+    unsigned char pixels[128 * 96 * 4];
+    memset(pixels, 255, sizeof pixels);
+    if (!v || n2t_video_encode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, sizeof pixels)) return 1;
+    struct pollfd fd = {n2t_video_fd(v), POLLIN, 0};
+    const void *packet;
+    size_t bytes;
+    int rc;
+    while (!(rc = n2t_video_finish(v, &packet, &bytes)))
+        if (poll(&fd, 1, 50) < 0) return 1;
+    n2t_video_stop(v);
+    if (rc < 0 || !bytes) return 1;
+    puts("video");
+}
+EOF
+    cp "$root/app/n2t-server" "$root/app/plugins/n2t-sdl"
+fi
+header=$'ID\tSTATUS\tPATH\tINSTALL/REINSTALL/UPDATE\tAUTO-UPDATE ON UPGRADE'
+check_catalog() {
+    local row="$header"$'\nvideo\t'"$1"$'\t'"$base/video-v1/n2t-video"$'\tn2t install video\tno'
+    [[ $("${client[@]}" "$launcher" plugins --installable) == "$row" ]]
+    [[ $1 == installed ]] || row=$header
+    [[ $("${client[@]}" "$launcher" plugins --installed) == "$row" ]]
+}
 : > "$root/expected"
 for tag in "" v2 v3; do
     version=${tag:-nightly}
@@ -68,6 +105,10 @@ for tag in "" v2 v3; do
     N2T_BINARY_DIR="$assets" N2T_BINARY_TAG="$tag" tools/dist.sh package "$root/pkg"
     app_sha=$(sha256sum < "$assets/$app" | cut -d' ' -f1)
     if [[ $version == nightly ]]; then
+        for file in LICENSE LICENSE.LGPL LICENSING.md; do
+            unzip -p "$root/pkg/n2t-source.zip" "n2t-source/$file" | cmp - "$file"
+        done
+        echo 'PASS source package license texts and scope'
         # A partial next upload must leave the published launcher usable on a cold cache.
         cp "$assets/$app" "$assets/${app%.tar.gz}-$app_sha.tar.gz"
         cp "$assets/$runtime" "$assets/${runtime%.tar.gz}-$runtime_sha.tar.gz"
@@ -81,7 +122,76 @@ for tag in "" v2 v3; do
     [[ "$cache/$app_sha-$runtime_sha/runtime" -ef "$cache/$runtime_sha" ]]
     [[ $("${host[@]}" OFFLINE=1 "$launcher" --headless --connect demo) == "$version n2t-term 2 --connect demo" ]]
     [[ $("${host[@]}" N2T_HEADLESS=1 "$launcher") == "$version n2t 1 --help" ]]
+    client=("${host[@]}")
+    base=$root/.cache/n2t
+    check_catalog 'not installed'
+    [[ ! -e $base/video-v1 ]]
+    [[ $("${host[@]}" TERMUX_VERSION=1 "$launcher" plugins --installable) == "$header" ]]
+    [[ $("${host[@]}" "$launcher" --headless plugins --installable) == $("${host[@]}" N2T_HEADLESS=1 "$launcher" plugins --installable) ]]
+    for args in 'plugins' 'plugins --viewers' 'list' '-- install video'; do
+        read -ra argv <<< "$args"
+        [[ $("${host[@]}" "$launcher" "${argv[@]}") == "$version n2t ${#argv[@]} $args" ]]
+    done
+    for flag in -h --help; do
+        [[ $("${host[@]}" "$launcher" install "$flag") == 'usage: n2t install NAME'* ]]
+    done
+    for args in '' '../video' 'other' 'video extra'; do
+        read -ra argv <<< "$args"
+        if "${host[@]}" "$launcher" install "${argv[@]}" 2>"$root/error"; then exit 1; else [[ $? == 2 ]]; fi
+        grep -q 'plugins --installable' "$root/error"
+    done
     diff -u <(sort "$root/expected") <(sort "$root/requests")
+    if [[ ${N2T_TEST_VIDEO:-} == 1 && $version != nightly ]]; then
+        for role in viewer bridge; do
+            client=(env -i HOME="$root/$role" PATH="$root/bin" N2T_PLUGIN_PATH=custom)
+            cp "$assets/$app" "$assets/$runtime" "$root/pkg/"
+            base=$root/$role/.cache/n2t
+            if [[ $version == v2 ]]; then
+                check_catalog 'not installed'
+                if "${client[@]}" PATH="$PATH" PKG_CONFIG=false "$launcher" install video; then exit 1; fi
+                check_catalog 'not installed'
+                [[ $("${client[@]}" "$launcher" "$role") == plain ]]
+                (cd "$root" && "${client[@]}" PATH="$PATH" "$launcher" --headless install video)
+                check_catalog installed
+                cp "$base/video-v1/n2t-video" "$root/good-video"
+                if "${client[@]}" PATH="$PATH" CC=false "$launcher" install video; then exit 1; fi
+            fi
+            check_catalog installed
+            cmp "$root/good-video" "$base/video-v1/n2t-video"
+            [[ $("${client[@]}" "$launcher" "$role") == video ]]
+            if [[ $version == v3 ]]; then
+                tree=$base/bin/$app_sha-$runtime_sha
+                [[ $role == bridge ]] || tree=$tree/plugins
+                source=$base/.source.test/hash/build
+                mkdir -p "$source"
+                cp "$root/app/n2t-server" "$source/"
+                [[ $("$source/n2t-server") == video ]]
+                mv "$base/video-v1" "$base/real"
+                ln -s real "$base/video-v1"
+                check_catalog 'not installed'
+                [[ $("${client[@]}" "$launcher" "$role") == plain ]]
+                if "${client[@]}" "$launcher" install video 2>"$root/error"; then exit 1; fi
+                grep -q 'linked cache directory' "$root/error"
+                unlink "$base/video-v1"
+                mv "$base/real" "$base/video-v1"
+                chmod 777 "$base/video-v1"
+                [[ $("${client[@]}" "$launcher" "$role") == plain ]]
+                chmod 700 "$base/video-v1"
+                cp /bin/false "$tree/n2t-video"
+                cp /bin/false "$base/video-v1/n2t-video"
+                "${client[@]}" PATH="$PATH" N2T_HEADLESS=1 "$launcher" install video
+                check_catalog installed
+                if cmp -s /bin/false "$base/video-v1/n2t-video"; then exit 1; fi
+                if "${client[@]}" "$launcher" "$role"; then exit 1; fi
+                cmp /bin/false "$tree/n2t-video"
+                rm "$tree/n2t-video" "$base/video-v1/n2t-video"
+                [[ $("${client[@]}" "$launcher" "$role") == plain ]]
+                [[ $("$source/n2t-server") == plain ]]
+            fi
+        done
+        rm "$root/pkg/$app" "$root/pkg/$runtime"
+        echo "PASS video discovery on viewer and SSH server ($version)"
+    fi
 done
 echo 'PASS binary updates, shared runtime, warm cache and headless dispatch'
 
@@ -180,7 +290,7 @@ reject_video() {
     if N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/crossed" 2>"$root/error"; then exit 1; fi
     grep -q "$1" "$root/error"
 }
-mkdir "$root/app/plugins" "$root/runtime/video"
+mkdir -p "$root/app/plugins" "$root/runtime/video"
 for lib in libavcodec libavutil libswscale; do
     echo stub > "$root/runtime/video/$lib.so.1"
 done
