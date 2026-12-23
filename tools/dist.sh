@@ -11,7 +11,7 @@ inputs=(
     examples/{demo,layout}/*.[ch] examples/{demo,layout}/*.n2t.json examples/demo/demo_lua.lua
     examples/external-{app,picker,viewer}/README.md
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}
-    plugins/picker/picker_ui.inc
+    plugins/keymap.h plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
     contrib/{foot,nvim-yank,tmux}.lua
     video/{main.c,README.md}
@@ -26,6 +26,7 @@ inputs=(
     tools/{dist.sh,binary-launch.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
     tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
     tools/cli/n2t_config.lua tools/bench/*.{c,h,lua,md,mk,patch,sh}
+    tools/bench/{playback.html,endurance-monitor.py,test-endurance-monitor.py}
     tools/bench/{calibrate-video,test-calibrate-video,game-codecs,game-transport,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
     tools/{bench,cli}/native/*.{c,cpp,hpp,mk} tools/cli/native/*.h
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}

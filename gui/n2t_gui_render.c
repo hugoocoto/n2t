@@ -103,8 +103,9 @@ struct n2t_gui_renderer {
     bool trace_present;
 #endif
     SDL_Texture *canvas;
-    bool has_content, collect_stats;
+    bool has_content, collect_stats, retry_scaled;
     surface *source;
+    uint32_t ack_stream;
     n2t_theme theme;
     bool ttf;
     TTF_Font *font, *bold, *italic, *bold_italic;
@@ -1075,6 +1076,17 @@ static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool rep
     return true;
 }
 
+bool n2t_gui_renderer_upload_pending(n2t_gui_renderer *r, uint32_t id)
+{
+    surface *s = lookup(r, id, false);
+    return s && s->retry_pixels;
+}
+
+bool n2t_gui_renderer_retry_scaled(n2t_gui_renderer *r)
+{
+    return r->retry_scaled;
+}
+
 bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r)
 {
     bool changed = false;
@@ -1720,7 +1732,7 @@ static bool placement(frame *f, uint32_t id, int64_t x, int64_t y, uint32_t w, u
     if (!s || !s->width || (w == s->width && h == s->height))
         return render_surface(f, id, x, y, clip, depth);
     if (oversized(s->width, s->height) || exceeds_texture_limit(f->r->sdl, s->width, s->height))
-        return true;
+        return id != f->r->ack_stream;
     if (depth >= MAX_DEPTH) return false;
     SDL_Renderer *out = f->r->sdl;
     SDL_Texture *saved = SDL_GetRenderTarget(out);
@@ -1734,6 +1746,8 @@ static bool placement(frame *f, uint32_t id, int64_t x, int64_t y, uint32_t w, u
 #endif
             fprintf(stderr, "n2t-gui: scaled texture: %s\n", SDL_GetError());
             SDL_DestroyTexture(image);
+            if (id == f->r->ack_stream) return false;
+            f->r->retry_scaled = true;
             return true;
         }
         s->scaled = image;
@@ -1956,21 +1970,24 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t id, int w, int h)
     return SDL_RenderPresent(r->sdl) ? 0 : -EIO;
 }
 
-int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
+int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_stream, int w, int h,
                             const char *status, const n2t_origin *origin, n2t_gui_stats *stats)
 {
     if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
     SDL_Renderer *out = r->sdl;
+    r->retry_scaled = false;
     SDL_Rect content = n2t_gui_content(w, h, origin);
     if (content.h) {
         if (!SDL_SetRenderViewport(out, &content)) return -EIO;
         /* Count visible layers and embedded surfaces, but not cursor overlays. */
         r->has_content = false;
         r->source = NULL;
+        r->ack_stream = ack_stream;
         r->collect_stats = stats && *stats->fps;
         int rc = status ? waiting(r, w, content.h, status) :
                  root ? render_fitted(r, root, w, content.h) : n2t_gui_renderer_desktop(r);
         r->collect_stats = false;
+        r->ack_stream = 0;
         if (!rc && !status && !r->has_content)
             rc = waiting(r, w, content.h, "Waiting for a frame...");
         if (!rc && stats && *stats->fps) rc = draw_stats(r, w, content.h, stats);

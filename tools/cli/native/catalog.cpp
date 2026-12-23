@@ -26,6 +26,7 @@ struct Root {
     string path, tier;
     uid_t owner;
     Fd fd;
+    bool bundled;
     struct stat st{};
 };
 string stamp(const struct stat &s)
@@ -232,6 +233,8 @@ void enumerate(Root &r, Claims &claims, J &rows, double deadline)
                 continue;
             reason = "orphan manifest";
         } else if (name.rfind("n2t-", 0) == 0) {
+            if (r.bundled && name == "n2t-video")
+                continue;
             id = name.substr(4);
             if (!plugin_id(id))
                 reason = "invalid ID";
@@ -253,7 +256,7 @@ vector<Root> roots(J &rows)
 {
     vector<Root> result;
     auto add = [&](string path, string tier, bool configured, bool standard = false) {
-        Root r{path, tier, standard ? 0 : geteuid(), Fd()};
+        Root r{path, tier, standard ? 0 : geteuid(), Fd(), tier == "standard" && !configured};
         try {
             open_root(r);
             result.push_back(std::move(r));

@@ -18,6 +18,7 @@ separately from eligible frames with too few changed samples.
 - [ ] Start with the [video helper](video/README.md). Bundle plugins by default where supported and cleared for distribution.
 - [ ] Otherwise, add a single command such as `n2t install <plugin>` (for example, `n2t install video`) to fetch a compatible artifact or build from bundled source without a checkout or manual cache copying.
 - [ ] Preserve installed plugins across upgrades. Test fresh installs and upgrades with a local viewer and remote SSH server, verifying helper discovery at both ends.
+- [ ] Add native CLI tests for bundled helper and user video plugin discovery before and after installation, including failed installs. Run the full native CLI suite on an unrestricted host.
 
 ## Temporary feature freeze
 
@@ -31,6 +32,13 @@ and [hardware gaps](docs/gpu-coverage.md) before lifting the freeze.
 
 Use the [desktop checklist](docs/expected-behavior.md) for regressions.
 Include results in a [GitHub pull request against `main`](CONTRIBUTING.md#submit-a-change).
+
+### Outstanding validation
+
+- [ ] In a live X11 application, commit multi-character input and check AltGr symbols before and after switching keyboard layouts.
+- [ ] Exhaust the finite pool of spare X11 keycodes. Verify the warning, record which symbols are dropped and confirm mapped keys still work.
+- [ ] Rerun the full headless suites on a host with unrestricted Unix sockets and peer credentials.
+- [ ] On GPU hardware, verify default delivery to the Wayland bridge and local writer, raster fallback during faults and recovery after faults clear.
 
 ## Work after stabilization
 
@@ -91,6 +99,7 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 - [ ] **Terminal automation.** Let authorized scripts read terminal output with `n2t capture`, wait for a condition with `n2t wait`, get a command’s exit status with `n2t run --wait`, and follow session changes with `n2t events --json`.
 - [ ] **Remote file drop and image paste.** On an explicit drop or paste, confirm the SSH destination, upload the file or screenshot to a private temporary directory and insert its shell-quoted path. Limit transfer size and clean up temporary files.
 - [ ] **Cross-host session search.** Show local sessions immediately and search only SSH hosts the user opts into. Label results by host and keep the picker responsive when a host is offline.
+- [ ] **Text selection auto-scroll.** Scroll automatically when the user drags at or beyond the top or bottom of the viewport. Keep the original selection anchor and extend the selection through newly revealed text without restarting the drag.
 
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
@@ -109,7 +118,7 @@ against the existing GUI with paired frame time and CPU/GPU measurements.
 
 ## Cross-platform support and packaging
 
-- [ ] Verify [Unix peer credentials](server/n2t_server.c) on native macOS and BSD. Document gaps or add equivalents for Linux terminal cwd, pidfd and subreaper support.
+- [ ] Build and run the headless suites on native macOS and BSD. Verify [Unix peer credentials](server/n2t_server.c). Document gaps or add equivalents for Linux terminal cwd, pidfd and subreaper support.
 - [ ] Extend [macOS CI](.github/workflows/ci.yml) to the terminal and desktop. Add FreeBSD and native arm64 coverage, run Termux tests and check x86_64 to arm64 SSH interoperability. Audit atomic memory ordering and plain `char` signedness on arm64.
 - [ ] Verify both [source packages](docs/guide.md#packaging) and repeat [clean installation tests](tests/test_m7_3_install.sh) before publication. Check library relocation and add signed, notarized macOS app bundles.
 - [ ] Automatically select matching prebuilt Ghostty libraries for Linux, Android and macOS. Verify checksums before use and keep source builds available. Compare optional plugins and vendoring for build time and archive size.

@@ -25,6 +25,8 @@ int main(void)
     struct xkb_state *state = xkb_state_new(map);
     assert(state);
     xkb_keycode_t code = xkb_keymap_key_by_name(map, hid_names[4]);
+    assert(xkb_state_key_get_one_sym(state, xkb_keymap_key_by_name(map, "AB05")) == XKB_KEY_NoSymbol);
+    assert(xkb_state_key_get_one_sym(state, xkb_keymap_key_by_name(map, "RTRN")) == XKB_KEY_Return);
     assert(code == 38 && xkb_state_key_get_utf32(state, code) == 'q');
     xkb_state_update_key(state, xkb_keymap_key_by_name(map, "RALT"), XKB_KEY_DOWN);
     assert(xkb_state_key_get_utf32(state, code) == '@');

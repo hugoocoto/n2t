@@ -1,4 +1,5 @@
 #include "managed.hpp"
+#include "version.h"
 #include "../../../gui/n2t_gui_defaults.h"
 #include "n2t_client.h"
 #include <fstream>
@@ -89,9 +90,10 @@ void report(const fs::path &root)
     version.vars = cli.vars;
     J manifest;
     std::ifstream(N2T_SOURCE_DIR "/.release-please-manifest.json") >> manifest;
-    auto line = version.capture("", 5);
-    auto release = "n2t " + manifest["."].asString();
-    REQUIRE(line == release + "\n" || line.find(release + " (") == 0);
+    auto release = manifest["."].asString();
+    string built = N2T_CLI_VERSION;
+    REQUIRE(!release.empty() && built.substr(0, built.find(' ')) == release);
+    REQUIRE(version.capture("", 5) == "n2t " N2T_CLI_VERSION "\n");
     REQUIRE(errors.text().empty() && !fs::exists(root / "n2t"));
     auto body = cli.capture("", 5);
     for (auto field : {"Steps to reproduce", "Expected", "Actual", "n2t build: SHA-256",
@@ -157,6 +159,17 @@ void discovery(const fs::path &root)
     fails([] { local_viewer("sdl"); }, "Cannot select local viewer");
     unsetenv("N2T_PLUGIN_PATH");
     REQUIRE(local_viewer("sdl")["path"] == (staged / "n2t-sdl").string());
+    fs::copy_file(staged / "n2t-sdl", staged / "n2t-video");
+    for (const auto &row : installed())
+        REQUIRE(row["id"] != "video");
+    d["id"] = "video";
+    for (auto &dir : {user, first}) {
+        fs::copy_file(staged / "n2t-sdl", dir / "n2t-video");
+        std::ofstream(dir / "video.n2t.json") << dump(d);
+        REQUIRE(application(installed(), "video")["path"] == (dir / "n2t-video").string());
+        set("N2T_PLUGIN_PATH", first);
+    }
+    unsetenv("N2T_PLUGIN_PATH");
     check(chmod(staged.c_str(), 0777));
     fails([] { local_viewer("sdl"); }, "unsafe ownership");
     check(chmod(staged.c_str(), 0755));

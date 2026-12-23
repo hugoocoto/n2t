@@ -11,7 +11,6 @@ enum precision { CONTINUOUS, DISCRETE, VALUE120 };
 typedef struct {
     float ticks;
     enum precision precision;
-    bool inverted;
 } scroll_axis;
 
 typedef struct {
@@ -118,8 +117,8 @@ static void value120(void *data, struct wl_pointer *p, uint32_t id, int32_t v)
 
 static void direction(void *data, struct wl_pointer *p, uint32_t id, uint32_t dir)
 {
-    (void)p;
-    axis(data, id)->inverted = dir == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED;
+    /* Axis values already include the compositor's scroll preference. */
+    (void)data; (void)p; (void)id; (void)dir;
 }
 
 static void source(void *data, struct wl_pointer *p, uint32_t kind)
@@ -144,8 +143,7 @@ static void frame(void *data, struct wl_pointer *p)
     scroll_frame f = s->frame;
     s->frame = (scroll_frame){0};
     if (!s->focused || s->pending) return;
-    float dx = f.x.inverted ? -f.x.ticks : f.x.ticks;
-    float dy = f.y.inverted ? f.y.ticks : -f.y.ticks;
+    float dx = f.x.ticks, dy = -f.y.ticks;
     uint16_t flags = n2t_gui_wayland_scroll_flags(&s->active, f.sourced, f.finger, f.stops, dx, dy);
     if (!dx && !dy && !(flags & (N2T_SCROLL_STOP_X | N2T_SCROLL_STOP_Y))) return;
     /* Private type, wheel layout. Keep flags inline so flushed events own no memory. */

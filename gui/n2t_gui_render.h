@@ -36,7 +36,9 @@ int n2t_gui_renderer_apply_draw_list(n2t_gui_renderer *r, uint32_t surface_id, c
 int n2t_gui_renderer_stage_draw_list(n2t_gui_renderer *r, uint32_t surface_id, const void *payload,
                                      size_t len);
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t surface_id);
+bool n2t_gui_renderer_upload_pending(n2t_gui_renderer *r, uint32_t surface_id);
 /* Retry only committed frames. True requests a repaint. */
+bool n2t_gui_renderer_retry_scaled(n2t_gui_renderer *r);
 bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r);
 #ifdef N2T_GUI_GPU_LINK
 #include "n2t_gpu_link.h"
@@ -97,7 +99,7 @@ typedef struct {
 } n2t_gui_stats;
 
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */
-int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
+int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_stream, int w, int h,
                             const char *status, const n2t_origin *origin, n2t_gui_stats *stats);
 
 #endif

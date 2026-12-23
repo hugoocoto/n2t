@@ -1428,8 +1428,31 @@ static int gpu_endpoint(n2t_client *c, uint32_t id, uint32_t *offer)
     return fd;
 }
 
+static void check_gpu_handshake(enum n2t_client_role role, uint64_t requested, uint64_t offered,
+                                uint64_t granted, int expected)
+{
+    n2t_transport *a, *b;
+    CHECK(!n2t_transport_socketpair(&a, &b));
+    n2t_client *c = n2t_client_from_transport(a), *peer = n2t_client_from_transport(b);
+    CHECK(c && peer);
+    send_handshake_reply(n2t_transport_get_fd(b), role, granted, LIMIT);
+    CHECK(n2t_client_handshake(c, role, requested, "sdk") == expected);
+    payload p = receive(peer, N2T_OP_HELLO, 0);
+    n2t_hello hello;
+    CHECK(n2t_decode_hello(&hello, p.data, p.len) == (int)p.len && hello.caps == offered);
+    n2t_client_destroy(peer);
+    n2t_client_destroy(c);
+}
+
 static void test_gpu_link(void)
 {
+    uint64_t base = N2T_CAP_RASTER_TILE | N2T_CAP_SHM | N2T_CAP_GPU_LINK;
+    uint64_t legacy = base | N2T_CAP_VISIBILITY, repair = legacy | N2T_CAP_GPU_REPAIR;
+    uint64_t replay = base | N2T_CAP_SHM_REPLAY;
+    check_gpu_handshake(N2T_CLIENT_ROLE_PLUGIN, legacy, legacy & ~(uint64_t)N2T_CAP_GPU_LINK, 0, 0);
+    check_gpu_handshake(N2T_CLIENT_ROLE_PLUGIN, repair, repair, legacy, -EPROTO);
+    check_gpu_handshake(N2T_CLIENT_ROLE_VIEWER, replay | N2T_CAP_GPU_REPAIR, replay, replay, 0);
+
     n2t_server *s = server();
     n2t_client *clients[4];
     for (unsigned i = 0; i < 4; ++i) {
@@ -1442,7 +1465,6 @@ static void test_gpu_link(void)
     pthread_t thread;
     CHECK(!pthread_create(&thread, NULL, serve, s));
     n2t_client *plugin = clients[0], *viewer = clients[1], *peer = clients[2];
-    uint64_t base = N2T_CAP_RASTER_TILE | N2T_CAP_SHM | N2T_CAP_GPU_LINK;
     CHECK(!n2t_client_handshake(plugin, N2T_CLIENT_ROLE_PLUGIN, base | N2T_CAP_VISIBILITY | N2T_CAP_GPU_REPAIR, "wl"));
     CHECK(!n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, base | N2T_CAP_SHM_REPLAY, "gui"));
     CHECK(!n2t_client_handshake(peer, N2T_CLIENT_ROLE_VIEWER,

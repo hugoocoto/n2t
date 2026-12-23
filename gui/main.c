@@ -161,7 +161,7 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
     return n2t_client_ping(a->client, ~now);
 }
 
-static int present_size(app *a, int w, int h)
+static int present_size(app *a, int w, int h, uint32_t ack_stream)
 {
     a->dirty = false;
     if (w <= 0 || h <= 0 || (SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED)) {
@@ -178,7 +178,7 @@ static int present_size(app *a, int w, int h)
         if (a->session && a->next && a->sessions[a->next - 1].id == a->session)
             snprintf(s->text.peers, sizeof s->text.peers, "Listed clients %u", a->sessions[a->next - 1].clients);
     }
-    int rc = n2t_gui_renderer_viewer(a->renderer, a->root, w, h, status, &a->origin,
+    int rc = n2t_gui_renderer_viewer(a->renderer, a->root, ack_stream, w, h, status, &a->origin,
                                      s->enabled ? &s->text : NULL);
 #ifdef __linux__
     if (!rc && a->exact_stream && !status && h > n2t_gui_origin_height(&a->origin))
@@ -201,7 +201,7 @@ static int present_size(app *a, int w, int h)
 static int present(app *a)
 {
     int w, h;
-    return SDL_GetRenderOutputSize(a->sdl, &w, &h) ? present_size(a, w, h) : -EIO;
+    return SDL_GetRenderOutputSize(a->sdl, &w, &h) ? present_size(a, w, h, 0) : -EIO;
 }
 
 static void submitted(app *a, const n2t_gui_mapped_event *e)
@@ -419,7 +419,7 @@ static int finish_video(app *a)
         bool visible = w > 0 && h > n2t_gui_origin_height(&a->origin) &&
                        !(SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED);
         a->stats.pending = a->stats.enabled && visible;
-        if (!present_size(a, w, h)) {
+        if (!present_size(a, w, h, id)) {
             if (visible) {
                 n2t_video_stage("presented", id, m.sequence);
                 n2t_video_trace("present", id, m.sequence, a->video_base, a->decoder);
@@ -834,14 +834,15 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 #endif
         if (!rc && !a->detached) rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
         if (!rc && (a->desktop || a->root)) {
+            bool pending = n2t_gui_renderer_upload_pending(r, id);
 #ifdef __linux__
             if (!a->detached && id == a->root) {
-                a->exact_stream = id;
+                a->exact_stream = pending ? 0 : id;
                 a->exact_sequence = m.sequence;
             }
 #endif
             a->dirty = true;
-            a->stats.pending = a->stats.enabled;
+            if (!pending) a->stats.pending = a->stats.enabled;
         }
         return rc;
     }
@@ -1563,7 +1564,18 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 #endif
     if (SDL_GetTicks() >= a->next_upload) {
         a->next_upload = SDL_GetTicks() + 250;
-        if (n2t_gui_renderer_retry_uploads(a->renderer)) a->dirty = true;
+#ifdef __linux__
+        bool retry_root = a->root && n2t_gui_renderer_upload_pending(a->renderer, a->root);
+#endif
+        if (n2t_gui_renderer_retry_scaled(a->renderer)) a->dirty = true;
+        if (n2t_gui_renderer_retry_uploads(a->renderer)) {
+#ifdef __linux__
+            if (retry_root && !n2t_gui_renderer_upload_pending(a->renderer, a->root))
+                a->exact_stream = a->root;
+#endif
+            a->dirty = true;
+            a->stats.pending = a->stats.enabled;
+        }
     }
     if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS(), n2t_client_received_bytes(c))))
         return transport_error(a, "ping", rc);

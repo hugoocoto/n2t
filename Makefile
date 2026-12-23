@@ -77,17 +77,21 @@ endif
 ifeq ($(SYSTEM),Linux)
 HAVE_WL := $(shell $(PKG_CONFIG) --exists $(WL_PKGS) && echo yes)
 else
-TEST_SRCS := $(filter-out tests/test_x11.c,$(TEST_SRCS))
+TEST_SRCS := $(filter-out tests/test_x11.c tests/test_x11_input.c,$(TEST_SRCS))
 endif
 ifeq ($(and $(HAVE_WL),$(shell $(PKG_CONFIG) --exists wayland-client && echo yes)),)
 TEST_SRCS := $(filter-out tests/test_wl.c,$(TEST_SRCS))
+endif
+HAVE_GUI_WAYLAND_SCROLL := $(shell $(PKG_CONFIG) --atleast-version=1.22 wayland-client 2>/dev/null && echo yes)
+ifndef HAVE_GUI_WAYLAND_SCROLL
+TEST_SRCS := $(filter-out tests/test_wayland_scroll.c,$(TEST_SRCS))
 endif
 TEST_OBJS := $(call objects,$(TEST_SRCS))
 $(GUI_OBJS) $(PLUGIN_OBJS) $(TEST_OBJS): private DEP_CFLAGS += -Igui -Iplugins/term -Iplugins/imgui
 TESTS := $(patsubst tests/%.c,$(TEST_DIR)/%,$(TEST_SRCS))
 
 .PHONY: all test asan clean gen docs cloc check-deps check-program-deps check-lua FORCE
-all: $(TESTS) programs
+.DEFAULT_GOAL := all
 
 # Leave sandbox skips disabled unless the caller opts in.
 ifdef N2T_ALLOW_SANDBOX_SKIP
@@ -182,9 +186,11 @@ $(OBJ_DIR)/plugins/term/vt_backend.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG
 $(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test_image.o: private DEP_CFLAGS += -DN2T_HAVE_LIBPNG $(shell $(PKG_CONFIG) --cflags libpng)
 $(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
 
-HAVE_GUI_WAYLAND_SCROLL := $(shell $(PKG_CONFIG) --atleast-version=1.22 wayland-client 2>/dev/null && echo yes)
 CONFIG_VARS += HAVE_GUI_WAYLAND_SCROLL
 ifdef HAVE_GUI_WAYLAND_SCROLL
+$(OBJ_DIR)/tests/test_wayland_scroll.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 wayland-client)
+$(TEST_DIR)/test_wayland_scroll: $(OBJ_DIR)/gui/n2t_gui_input.o
+$(TEST_DIR)/test_wayland_scroll: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs sdl3 wayland-client)
 $(OBJ_DIR)/gui/n2t_gui_wayland_scroll.o: private DEP_CFLAGS += -DN2T_GUI_WAYLAND_SCROLL $(shell $(PKG_CONFIG) --cflags wayland-client)
 $(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-gui: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs wayland-client)
 endif
@@ -384,6 +390,8 @@ $(smoke_headless) $(smoke_desktop) smoke-connect smoke-hyprland smoke-viewer-clo
 test: test-cli-native
 endif
 
+all: $(TESTS) programs
+
 .PHONY: core term headless-apps programs
 CORE_PROGRAMS := $(BUILD_DIR)/n2t-server
 core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
@@ -535,7 +543,7 @@ $(BUILD_DIR)/video-profile/n2t-video $(BUILD_DIR)/n2t-video $(BUILD_DIR)/video-t
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol $(VIDEO_FLAGS) $< -o $@ $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
 
-$(TEST_DIR)/test_gui: private DEP_LIBS += -Wl,--wrap=n2t_video_is_idr -Wl,--wrap=SDL_RenderPresent
+$(TEST_DIR)/test_gui: private DEP_LIBS += -Wl,--wrap=n2t_video_is_idr -Wl,--wrap=SDL_RenderPresent -Wl,--wrap=SDL_CreateTexture
 .PHONY: bench-gui-video bench-gui-video-auto bench-gui-video-matched
 bench-gui-video-matched: $(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-video
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \

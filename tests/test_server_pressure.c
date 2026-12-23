@@ -6,8 +6,10 @@ void *pressure_calloc(size_t, size_t);
 #define clock_gettime pressure_clock_gettime
 #define n2t_transport_write pressure_transport_write
 #define n2t_transport_send_fd pressure_send_fd
+#define n2t_video_encode_frame pressure_encode_frame
 #define n2t_video_start pressure_video_start
 #include "../server/n2t_server.c"
+#undef n2t_video_encode_frame
 #undef n2t_video_start
 #undef n2t_transport_send_fd
 #undef n2t_transport_write
@@ -368,35 +370,35 @@ static void test_video_overlap(void)
     v.video_sent.sequence = 4;
     v.video_sent_at = test_ms;
     v.motion_at = test_ms + 9;
-    CHECK(!video_overlap_ready(&v, OVERLAP_HALF));
+    CHECK(!video_overlap_ready(&v, OVERLAP_HALF, v.motion_at));
     ++v.motion_at;
-    CHECK(video_overlap_ready(&v, OVERLAP_HALF));
+    CHECK(video_overlap_ready(&v, OVERLAP_HALF, v.motion_at));
     v.motion_at = test_ms + VIDEO_IDLE_MS;
-    CHECK(!video_overlap_ready(&v, OVERLAP_HALF));
+    CHECK(!video_overlap_ready(&v, OVERLAP_HALF, v.motion_at));
     v.motion_at = test_ms;
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.submit_at = test_ms - 8;
     video_encoded(&v, test_ms);
     video_feedback(&v, test_ms + 20);
     v.video_sent_at = test_ms + 30;
     v.motion_at = v.video_sent_at + 9;
-    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY));
+    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY, v.motion_at));
     ++v.motion_at;
-    CHECK(video_overlap_ready(&v, OVERLAP_EARLY));
+    CHECK(video_overlap_ready(&v, OVERLAP_EARLY, v.motion_at));
     ++v.motion_at;
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     ++v.motion_at;
-    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     view short_wait = v;
     short_wait.ack_ms = short_wait.warm_ms + 1;
     short_wait.motion_at = short_wait.video_sent_at - 1;
-    CHECK(!video_overlap_ready(&short_wait, OVERLAP_EARLY));
+    CHECK(!video_overlap_ready(&short_wait, OVERLAP_EARLY, short_wait.motion_at));
     ++short_wait.motion_at;
-    CHECK(video_overlap_ready(&short_wait, OVERLAP_EARLY));
-    CHECK(!video_overlap_ready(&short_wait, OVERLAP_ADAPTIVE));
+    CHECK(video_overlap_ready(&short_wait, OVERLAP_EARLY, short_wait.motion_at));
+    CHECK(!video_overlap_ready(&short_wait, OVERLAP_ADAPTIVE, short_wait.motion_at));
     v.motion_at = v.video_sent_at + 40;
-    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY));
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY, v.motion_at));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.submit_at = -1;
     video_encoded(&v, test_ms + 60);
     CHECK(v.warm_ms == 8 && v.warm_at == test_ms);
@@ -410,24 +412,97 @@ static void test_video_overlap(void)
     video_feedback(&v, v.video_sent_at + 20);
     v.video_sent_at = test_ms + 150;
     v.motion_at = v.video_sent_at + 12;
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.ack_at = v.video_sent_at;
-    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.submit_at = v.video_sent_at - 2;
     video_encoded(&v, v.video_sent_at);
     CHECK(v.warm_ms == 8);
     --v.motion_at;
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     ++v.motion_at;
-    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.warm_at = v.motion_at - VIDEO_IDLE_MS;
-    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE, v.motion_at));
     v.video_base = 0;
     video_feedback(&v, v.motion_at);
     CHECK(!v.ack_ms && !v.warm_ms);
     v.encoder = NULL;
     stop_video(&c, &v);
     CHECK(!v.overlap_delay);
+}
+
+static unsigned predictions;
+
+int pressure_encode_frame(n2t_video *encoder, unsigned w, unsigned h, unsigned format,
+                          const void *pixels, size_t bytes, int predict)
+{
+    CHECK(encoder && predict && pixels && format == N2T_PIXEL_FORMAT_RGBA8 && bytes == 4 * w * h);
+    ++predictions;
+    return 0;
+}
+
+static void test_timed_overlap(void)
+{
+    n2t_server server = {.video_overlap = OVERLAP_TIMED};
+    uint8_t pixels[128 * 96 * 4], base[sizeof pixels] = {0};
+    memset(pixels, 255, sizeof pixels);
+    replay_delta delta = {.base = base};
+    n2t_surface f = {.surface_id = 1, .width = 128, .height = 96, .committed.rgba = pixels};
+    owned node = {.surface = &f};
+    room r = {.server = &server, .surfaces = &node};
+    client c = {.server = &server, .id = 2, .ready = true, .video_stream = 1,
+                .caps = N2T_CAP_H264, .in_flight = 1};
+    CHECK(!n2t_sharing_set_client(&r.sharing, c.id, N2T_CLIENT_ROLE_VIEWER, 0, 1));
+    CHECK(!n2t_sharing_attach(&r.sharing, 1, c.id));
+    CHECK(!n2t_sharing_set_focus(&r.sharing, 1, c.id, 1));
+    int64_t start = test_ms;
+    enum { ACK, STALE, REF, CREDIT, LATE, BUSY, WAKE };
+    for (int scenario = ACK; scenario <= WAKE; ++scenario) {
+        test_ms = start;
+        f.committed_seq = 8;
+        n2t_attachment a = {.last_acked_seq = 6, .max_in_flight = 1};
+        view v = {.stream = 1, .room = &r, .surface = &f, .attachment = &a, .acked = true,
+                  .encoder = (n2t_video *)&server, .video_base = 6, .video_sent.sequence = 7,
+                  .sent = {7}, .count = 1, .video_sent_at = start, .ack_ms = 20,
+                  .warm_ms = 8, .ack_at = start, .warm_at = start};
+        c.views = &v;
+        c.in_flight = 1;
+        a.max_in_flight = 0;
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        CHECK(!v.wake_seq && video_poll_at(&v) == video_deadline(&v));
+        a.max_in_flight = 1;
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        CHECK(v.wake_seq == 8 && video_poll_at(&v) == start + 12);
+        v.wake_at = video_deadline(&v) + 1;
+        CHECK(video_poll_at(&v) == video_deadline(&v));
+        test_ms += 11;
+        ++f.committed_seq;
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        service_video(&c, &v);
+        CHECK(!predictions && v.wake_seq == 9 && video_poll_at(&v) == test_ms + 1);
+        if (scenario == ACK) {
+            CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){7, 0}));
+            CHECK(!v.wake_seq && !v.count);
+        }
+        if (scenario == STALE) ++f.committed_seq;
+        if (scenario == REF) ++v.video_sent.sequence;
+        if (scenario == CREDIT) a.max_in_flight = 0;
+        if (scenario == LATE) test_ms = start + 39;
+        if (scenario == BUSY) c.desktop_pending = 1;
+        ++test_ms;
+        service_video(&c, &v);
+        c.desktop_pending = 0;
+        service_video(&c, &v);
+        CHECK(!v.wake_seq && video_poll_at(&v) == video_deadline(&v) && video_poll_at(&v) > test_ms);
+        if (scenario == WAKE) {
+            CHECK(predictions == 1 && v.encoding == 9 && v.video_base == 7 && !v.dirty);
+            CHECK(v.count == 1 && c.in_flight == 1 && a.last_acked_seq == 6);
+            CHECK(video_deadline(&v) == start + VIDEO_IDLE_MS);
+        } else CHECK(!predictions && !v.encoding);
+    }
+    test_ms = start;
+    n2t_sharing_free(&r.sharing);
 }
 
 static void test_video_recovery(void)
@@ -530,9 +605,19 @@ static void test_video_recovery(void)
         n2t_buf_clear(&c.writer.buf);
         replay_pixels(&c, &v);
         CHECK(!v.replay_seq && v.count == 1 && c.in_flight == 1);
-        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){seq - 1, 1}) == -EPROTO);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){7, 0}) == -EPROTO);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){seq + 1, 0}) == -EPROTO);
+        CHECK(a.max_in_flight == 1 && !v.acked);
+        if (seq == 9) {
+            for (unsigned window = 0; window <= 1; ++window) {
+                CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){8, window}));
+                CHECK(a.max_in_flight == window && a.last_acked_seq == 8 && !v.acked);
+                CHECK(v.count == 1 && v.sent[0] == seq && c.in_flight == 1);
+            }
+        }
         CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq, 1}));
-        CHECK(!v.count && !c.in_flight && a.last_acked_seq == seq);
+        CHECK(!v.count && !c.in_flight && a.last_acked_seq == seq && v.acked);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){seq - 1, 0}) == -EPROTO);
     }
     test_ms = start;
     n2t_pixels_release(f.committed.rgba);
@@ -1724,6 +1809,7 @@ int main(void)
     test_gpu_join();
     test_video_admission();
     test_video_overlap();
+    test_timed_overlap();
     test_video_recovery();
     test_retired_video();
 #endif

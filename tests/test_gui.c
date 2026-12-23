@@ -47,7 +47,18 @@ static bool benchmark, paired, lossless, matched, missed;
 #include "n2t_video_internal.h"
 #include <stdatomic.h>
 static bool automatic, production;
-static bool fail_present;
+static bool fail_present, fail_scaled;
+SDL_Texture *__real_SDL_CreateTexture(SDL_Renderer *, SDL_PixelFormat, SDL_TextureAccess, int, int);
+SDL_Texture *__wrap_SDL_CreateTexture(SDL_Renderer *r, SDL_PixelFormat fmt, SDL_TextureAccess access, int w, int h)
+{
+    if (fail_scaled && access == SDL_TEXTUREACCESS_TARGET) {
+        fail_scaled = false;
+        SDL_SetError("Injected scaled texture failure");
+        return NULL;
+    }
+    return __real_SDL_CreateTexture(r, fmt, access, w, h);
+}
+
 bool __real_SDL_RenderPresent(SDL_Renderer *);
 bool __wrap_SDL_RenderPresent(SDL_Renderer *r)
 {
@@ -208,6 +219,16 @@ static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
     return SDL_GetRenderOutputSize(sdl, w, h);
 }
 
+#ifdef __linux__
+static uint64_t traced_exact;
+static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, uint64_t base,
+                         const n2t_video *codec)
+{
+    if (!strcmp(event, "exact")) traced_exact = sequence;
+    n2t_video_trace(event, stream, sequence, base, codec);
+}
+#define n2t_video_trace viewer_trace
+#endif
 #define n2t_client_desktop_input desktop_copy
 #define SDL_SetClipboardText set_clipboard
 #define n2t_client_get_info(c) (paired || (viewer_caps & N2T_CAP_H264) ? n2t_client_get_info(c) : \
@@ -222,6 +243,7 @@ static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
 #define n2t_client_poll_frame viewer_poll
 #define SDL_AppIterate n2t_gui_iterate
 #include "../gui/main.c"
+#undef n2t_video_trace
 #undef SDL_AppIterate
 #include "../tools/cli/native/desktop_title.c"
 #undef main
@@ -837,12 +859,35 @@ static void test_detach(app *a, n2t_client *peer)
     const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
     Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
     CHECK(SDL_SetNumberProperty(props, key, 4));
+    a->stats = (viewer_stats){.enabled = true, .start = SDL_GetTicksNS()};
+#ifdef __linux__
+    traced_exact = 0;
+#endif
     test_dispatch_shm(a, peer, 10, m.width, false);
+    /* A newer commit supersedes the failed snapshot before either can be shown. */
+    tile.format = N2T_PIXEL_FORMAT_RGBA8;
+    CHECK(!n2t_client_send_raster_tile(peer, 10, &tile, 0));
+    CHECK(!n2t_client_frame_commit(peer, 10, 31) && !n2t_client_flush(peer, 0));
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    receive_event(peer, 10, N2T_OP_FRAME_ACK);
+    CHECK(!a->stats.frames && !a->stats.pending);
+#ifdef __linux__
+    CHECK(!traced_exact);
+#endif
     CHECK(SDL_SetNumberProperty(props, key, limit));
     /* No further producer events. The idle viewer retries the released SHM snapshot. */
     a->next_upload = 0;
     CHECK(!a->dirty && SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(a->next_upload && !n2t_gui_renderer_retry_uploads(a->renderer));
+#ifdef __linux__
+    CHECK(traced_exact == 31);
+    traced_exact = 0;
+#endif
+    CHECK(a->stats.frames == 1 && !present(a) && a->stats.frames == 1);
+#ifdef __linux__
+    CHECK(!traced_exact);
+#endif
+    a->stats = (viewer_stats){0};
     CHECK(!n2t_client_step(peer, 0));
     CHECK(!configure(a, 11, m));
     CHECK(!dispatch(a, (n2t_header){.opcode = N2T_OP_SURFACE_DESTROY, .target_id = 10},
@@ -1635,7 +1680,7 @@ static void check_picture_path(n2t_gui_renderer *r, const char *path)
 {
     n2t_gui_stats stats = {.fps = "FPS"};
     n2t_origin origin = {0};
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats));
     CHECK(!strcmp(stats.path, path) && !*stats.decoder);
 }
 
@@ -1857,7 +1902,7 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
 static void expect_waiting(n2t_gui_renderer *r, SDL_Renderer *out, const n2t_origin *origin,
                            SDL_Surface *waiting)
 {
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, origin, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     for (int y = 0; y < HEIGHT; ++y)
@@ -1875,7 +1920,7 @@ static void test_empty_draw_list(n2t_gui_renderer *r, SDL_Renderer *out)
     submit(r, ROOT, &b);
     submit(r, ROOT, &b); /* An explicit empty list clears the previous drawing. */
     n2t_draw_builder_free(&b);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     for (int y = 0; y < HEIGHT; ++y)
@@ -1888,7 +1933,7 @@ static void test_empty_draw_list(n2t_gui_renderer *r, SDL_Renderer *out)
 static void test_first_upload(n2t_gui_renderer *r, SDL_Renderer *out)
 {
     n2t_origin origin = n2t_origin_parse("unix:///test", false);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, "Waiting for a frame...", &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, "Waiting for a frame...", &origin, NULL));
     SDL_Surface *waiting = SDL_RenderReadPixels(out, NULL);
     CHECK(waiting);
     CHECK(!n2t_gui_renderer_configure(r, ROOT, WIDTH, HEIGHT));
@@ -1911,7 +1956,7 @@ static void test_first_upload(n2t_gui_renderer *r, SDL_Renderer *out)
     SDL_DestroySurface(waiting);
 
     CHECK(n2t_gui_renderer_retry_uploads(r));
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, 2, 0, 0x102030ff);
@@ -2473,7 +2518,7 @@ static void test_desktop(SDL_Renderer *out)
     /* A ready child must remain visible while its parent has no frame. */
     CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE09}));
     submit(r, FRONT, &b);
-    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
     SDL_Surface *child_only = SDL_RenderReadPixels(out, NULL);
     CHECK(child_only);
     expect_pixel(child_only, 19, 19, N2T_GOGH_BASE09);
@@ -2531,7 +2576,7 @@ static void test_desktop(SDL_Renderer *out)
     for (size_t i = 0; i < SDL_arraysize(viewer_cases); ++i) {
         n2t_origin origin = n2t_origin_parse(viewer_cases[i].uri, viewer_cases[i].read_only);
         int top = viewer_cases[i].top;
-        CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
+        CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
         s = SDL_RenderReadPixels(out, NULL);
         CHECK(s);
         for (int y = 0; y < top; ++y)
@@ -2544,7 +2589,7 @@ static void test_desktop(SDL_Renderer *out)
     }
 
     n2t_origin origin = n2t_origin_parse("ssh://dev", false);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, WIDTH - 1, 0, origin.color);
@@ -2602,7 +2647,7 @@ static void test_viewer_text(SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
     SDL_Surface *reference = snapshot(r, out);
 
-    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     int step = ch + ch / 2;
@@ -2612,7 +2657,7 @@ static void test_viewer_text(SDL_Renderer *out)
             expect_pixel(s, (WIDTH - 13 * cw) / 2 + i, y + j, pixel(reference, i, 5 * ch + j));
     SDL_DestroySurface(s);
 
-    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, &stats));
     CHECK(!SDL_RenderClipEnabled(out) && !SDL_RenderViewportSet(out));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
@@ -2623,10 +2668,10 @@ static void test_viewer_text(SDL_Renderer *out)
             expect_pixel(s, x + i, top + 2 * pad + j, pixel(reference, i, j));
     SDL_DestroySurface(s);
 
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats));
     CHECK(!strcmp(stats.path, "Draw list") && !*stats.decoder);
     /* A narrow viewport clips the panel and keeps the trusted strip visible. */
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats));
     CHECK(!*stats.path && !*stats.source && !*stats.decoder);
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
@@ -3121,7 +3166,19 @@ static void test_video(SDL_Renderer *gpu)
     int rc;
     while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
     CHECK(rc == 1);
-    for (int i = -1; i < 3; ++i) {
+    for (int i = -2; i < 3; ++i) {
+        if (i == -2) {
+            uint8_t layer[40], node[44];
+            CHECK(n2t_encode_desktop_layer(layer, 40,
+                &(n2t_desktop_layer){1, ROOT, 0, 0, 80, 48, 0, 0, 80, 48}) == 40);
+            CHECK(n2t_encode_desktop_node(node, 44,
+                &(n2t_desktop_node){ROOT, 1, 0, 0, 0, WIDTH, HEIGHT, WIDTH, HEIGHT, 1}) == 44);
+            CHECK(!n2t_gui_renderer_scene(a.renderer, (n2t_desktop_scene){
+                1, 1, WIDTH, HEIGHT, 1, {layer, 40}, {node, 44}}));
+            a.desktop = true;
+            a.revision = 1;
+            a.root = 0;
+        }
         uint64_t seq = i < 0 ? 6 : i ? 8 : 7;
         if (i < 2) {
             if (i == 1) {
@@ -3139,7 +3196,7 @@ static void test_video(SDL_Renderer *gpu)
             int none = -1;
             CHECK(dispatch(&a, h, buf, len, &none) == -EPROTO);
             h.target_id = ROOT;
-            if (i < 0) {
+            if (i == -2) {
                 a.detached = true;
                 CHECK(!dispatch(&a, h, buf, len, &none));
                 CHECK(!a.decoder && !a.video_stream && !a.video.sequence);
@@ -3177,7 +3234,8 @@ static void test_video(SDL_Renderer *gpu)
                 .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {rgba, sizeof rgba}};
             video_message(fd, N2T_OP_RASTER_TILE, ROOT, buf, n2t_encode_raster_tile(buf, sizeof buf, &t));
         }
-        fail_present = i < 0;
+        fail_scaled = i == -2;
+        fail_present = i == -1;
         n2t_frame_commit commit = {seq};
         video_message(fd, N2T_OP_FRAME_COMMIT, ROOT, buf, n2t_encode_frame_commit(buf, sizeof buf, &commit));
         Uint64 end = SDL_GetTicks() + 5000;
@@ -3205,14 +3263,34 @@ static void test_video(SDL_Renderer *gpu)
             CHECK(ack.sequence == seq && ack.max_in_flight == 2);
         }
         if (i < 0) {
-            CHECK(!fail_present && !present(&a));
+            CHECK(!fail_scaled && !fail_present);
+            a.desktop = false;
+            a.root = ROOT;
+            CHECK(!present(&a));
             n2t_gui_stats stats = {.fps = "FPS"};
-            CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+            CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats));
             CHECK(!*stats.path && !*stats.decoder);
             SDL_Surface *frame = snapshot(a.renderer, a.sdl);
             CHECK((pixel(frame, WIDTH / 2, HEIGHT / 2) >> 24) < 245);
             SDL_DestroySurface(frame);
             continue;
+        }
+        if (!i && !gpu) {
+            /* Reuse the half-size desktop scene after the native frame was ACKed. */
+            a.desktop = true;
+            a.root = 0;
+            fail_scaled = true;
+            CHECK(!present(&a) && !fail_scaled);
+            CHECK(read(fd, buf, sizeof buf) < 0 && errno == EAGAIN);
+            CHECK(n2t_gui_renderer_retry_scaled(a.renderer) && !a.dirty);
+            a.next_upload = 0;
+            CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE);
+            CHECK(!n2t_gui_renderer_retry_scaled(a.renderer));
+            expect_pixel(target, WIDTH / 4, HEIGHT / 4 + N2T_GUI_ORIGIN_HEIGHT, 0xffffffff);
+            CHECK(read(fd, buf, sizeof buf) < 0 && errno == EAGAIN);
+            a.desktop = false;
+            a.root = ROOT;
+            CHECK(!present(&a));
         }
         if (gpu) {
             SDL_Surface *frame = snapshot(a.renderer, a.sdl);
@@ -3225,7 +3303,7 @@ static void test_video(SDL_Renderer *gpu)
         } else expect_pixel(target, WIDTH / 2, HEIGHT / 2 + N2T_GUI_ORIGIN_HEIGHT,
                             i == 2 ? 0x00ffffff : 0xffffffff);
         n2t_gui_stats stats = {.fps = "FPS"};
-        CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+        CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats));
         CHECK(!strcmp(stats.source, "Src   160x96"));
         if (i == 2) CHECK(!strcmp(stats.path, "Raster tiles") && !*stats.decoder);
         else {

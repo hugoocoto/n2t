@@ -52,14 +52,22 @@ static int app(void) {
     XSetTransientForHint(d, dialog, w);
     XSelectInput(d, dialog, FocusChangeMask);
     bool mapped = false;
-    bool unicode = false, maximized = false, resized = false, key = false, click = false, wheel = false, text = false;
-    unsigned q_count = 0;
+    bool maximized = false, resized = false, key = false, click = false, wheel = false;
+    unsigned q_count = 0, text_count = 0;
     bool grown = false, moved = false, refitted = false, dialog_focused = false;
-    while (!(q_count == 4 && mapped && unicode && dialog_focused && refitted && resized && key && click && wheel && text)) {
+    while (!(q_count == 4 && mapped && text_count == 4 && dialog_focused && refitted && resized && key && click && wheel)) {
         XEvent e;
         XNextEvent(d, &e);
         if (e.type == MappingNotify) XRefreshKeyboardMapping(&e.xmapping);
-        if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == 0x1002603) unicode = true;
+        if (e.type == KeyPress && q_count == 3) {
+            static const KeySym expected[] = {XK_b, XK_x, XK_y, 0x1002603};
+            KeySym sym = XLookupKeysym(&e.xkey, 0);
+            if (sym == XK_b || sym == XK_x || sym == XK_y || sym == 0x1002603) {
+                assert(text_count < 4 && sym == expected[text_count]);
+                assert(!(e.xkey.state & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask | Mod5Mask)));
+                text_count++;
+            }
+        }
         if (e.type == ConfigureNotify) {
             XConfigureEvent c = e.xconfigure;
             if (c.width == 64 && c.height == 48) maximized = true;
@@ -100,10 +108,6 @@ static int app(void) {
             XChangeProperty(d, w, XInternAtom(d, "_NET_WM_NAME", False), XInternAtom(d, "UTF8_STRING", False),
                             8, PropModeReplace, (unsigned char *)"updated", 7);
             XFillRectangle(d, w, gc, 4, 5, 7, 9);
-        }
-        if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == XK_b) {
-            assert(q_count == 3 && !(e.xkey.state & (ShiftMask | Mod1Mask | Mod5Mask)));
-            text = true;
         }
         if (e.type == ButtonPress && e.xbutton.button == 4) wheel = true;
         if (e.type == ButtonRelease && e.xbutton.button == 1) {
@@ -290,7 +294,8 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         background(128, 96);
         assert(!n2t_client_send_resize(viewer, id, 48, 32, 1));
         background(48, 32);
-        uint8_t levels[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@', [12] = '#'};
+        uint8_t levels[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@', [12] = '#',
+                                            [16] = 'b', [20] = 'B'};
         assert(!n2t_client_send_keymap(viewer, id, &(n2t_keymap){{levels, sizeof levels}}));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
         assert(!n2t_client_send_text(viewer, id, "q"));
@@ -298,7 +303,8 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         assert(!n2t_client_send_text(viewer, id, "@#"));
         unsigned held = N2T_MODIFIER_ALT | N2T_MODIFIER_SHIFT;
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){230, held, N2T_KEY_ACTION_PRESS}));
-        assert(!n2t_client_send_text(viewer, id, "b☃"));
+        assert(!n2t_client_send_text(viewer, id, "b"));
+        assert(!n2t_client_send_text(viewer, id, "xy☃"));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, held, N2T_KEY_ACTION_PRESS}));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, held, N2T_KEY_ACTION_RELEASE}));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){230, 0, N2T_KEY_ACTION_RELEASE}));

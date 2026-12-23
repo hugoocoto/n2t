@@ -95,6 +95,9 @@ default `5`. The 20 inputs remain A through T. Their spacing changes from
 250 ms to 3 s, with T at 57 s and the freeze 3.1 s after T. Both runs
 allow one second to drain after the window. Keep the one-second response
 deadline and 250 ms injection lag limit in mind when reviewing failures.
+Trial completion and production comparison require every injection lag to be
+strictly below 250,000,000 ns. The JSON summary rounds lag to three decimal
+places in milliseconds, so a passing trial can still show 250.0 ms.
 
 For a timed RGB minute, build both endpoints as above before starting A.
 Use the default GOP 60 helper. Run from the checkout root with fresh
@@ -133,7 +136,11 @@ Viewer and comparison JSON include `measurement.marker_timing`,
 `worst_second_fps` and all tied `worst_seconds` (zero-based). Bins start
 at the first snapshot, include empty seconds and exclude the right edge.
 The final bin ends at the earlier of the last snapshot or nominal window
-end. Comparison reads duration from viewer JSON. Its `video.timed_events`
+end. Counts stay raw. The worst rate and ties use each count divided by
+the observed bin duration in seconds, before rounding. For a 59.8 s
+snapshot window the last bin spans 0.8 s. For a 60.1 s window the extra
+0.1 s contributes only to aggregate fps on a nominal 60 s run.
+Comparison reads duration from viewer JSON. Its `video.timed_events`
 counts server `n2t-timed` lines across the whole trace. Enable stage
 logging to distinguish zero submissions from missing instrumentation.
 
@@ -480,7 +487,7 @@ Run the offline comparison even if the viewer exits 1. It requires viewer JSON w
 python3 tools/bench/remote-game.py compare --game-trace game.log --viewer-json viewer.json
 ```
 
-The JSON lists each missed marker’s game poll tick, successful surface ticks and sampled viewer ticks. Empty viewer ticks mean the probe never sampled the marker. A sampled miss arrived after the viewer deadline. The comparison checks both key sequences against 1–20, surface coverage for every marker and every viewer tick against the game surface at that tick. It exits 1 for a failed viewer trial or failed checks, and 2 for unreadable or malformed inputs. A consistent trace cannot turn a failed trial into a pass.
+The JSON lists each missed marker’s game poll tick, successful surface ticks and sampled viewer ticks. Empty viewer ticks mean the probe never sampled the marker. A sampled miss arrived after the viewer deadline. Every surface must carry the latest key polled by the game, starting at zero before the first poll. The comparison checks both key sequences against 1–20, surface coverage for every marker and every viewer tick against the game surface at that tick. It exits 1 for a failed viewer trial or failed checks, and 2 for unreadable or malformed inputs. A consistent trace cannot turn a failed trial into a pass.
 
 ### Matched cadence
 

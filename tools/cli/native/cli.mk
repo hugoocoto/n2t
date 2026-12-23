@@ -14,8 +14,8 @@ $(CLI_OBJ)/%.o: $(CLI_SRC)/%.cpp $(CLI_SRC)/cli.mk $(CONFIG) | check-jsoncpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(INCLUDES) $(CLI_CFLAGS) $(N2T_LIB_CFLAGS) $(WARNINGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
-$(CLI_OBJ)/main.o: private CLI_CFLAGS += -I$(CLI_OBJ)
-$(CLI_OBJ)/main.o: $(CLI_OBJ)/version.h
+$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -I$(CLI_OBJ)
+$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o: $(CLI_OBJ)/version.h
 $(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
 	@mkdir -p $(@D)
 	@version=$$(awk -F'"' '$$2 == "." {print $$4}' $<); test -n "$$version" || exit 1; \

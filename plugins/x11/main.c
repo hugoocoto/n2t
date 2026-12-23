@@ -254,6 +254,55 @@ static void modifiers(unsigned mask) {
 static struct xkb_keymap *keymap;
 static KeySym typed;
 
+static KeySym spare[256];
+static bool exhausted;
+
+static void switch_layout(bool third) {
+    memset(spare, 0, sizeof spare);
+    exhausted = false;
+    typed = NoSymbol;
+    if (altgr == third) return;
+    altgr = third;
+    if (right_alt) {
+        XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), third, 0);
+        modifiers(mods | N2T_MODIFIER_ALT);
+    }
+}
+
+// Clients can look up queued events long after injection. Never recycle a code within a layout.
+static KeyCode spare_key(KeySym sym) {
+    for (unsigned i = 8; i < 256; i++)
+        if (spare[i] == sym) return i;
+
+    if (exhausted) return 0;
+    XkbDescPtr map = XkbGetMap(dpy, XkbAllClientInfoMask, XkbUseCoreKbd);
+    struct xkb_keymap *physical = keymap ? keymap : compile_keymap(NULL);
+    KeyCode code = 0;
+    if (map && map->map && map->map->modmap && physical) {
+        bool reserved[256] = {0};
+        for (unsigned i = 0; i < sizeof hid_names / sizeof *hid_names; i++) {
+            if (!hid_names[i]) continue;
+            xkb_keycode_t k = xkb_keymap_key_by_name(physical, hid_names[i]);
+            if (k < 256) reserved[k] = true;
+        }
+        for (int i = map->min_key_code; i <= map->max_key_code; i++) {
+            if (reserved[i] || spare[i] || map->map->modmap[i]) continue;
+            int j = 0;
+            while (j < XkbKeyNumSyms(map, i) && XkbKeySym(map, i, j) == NoSymbol) j++;
+            if (j != XkbKeyNumSyms(map, i)) continue;
+            code = i;
+            spare[i] = sym;
+            XChangeKeyboardMapping(dpy, code, 1, &sym, 1);
+            break;
+        }
+        if (!code) exhausted = true;
+    }
+    if (!keymap) xkb_keymap_unref(physical);
+    if (map) XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+    if (!code) n2t_log_msg(N2T_LOG_WARN, "no spare X11 keycode, skipping text symbol");
+    return code;
+}
+
 static void install_keymap(n2t_bytes levels) {
     bool third;
     char *source = layout_source(levels, &third);
@@ -274,12 +323,7 @@ static void install_keymap(n2t_bytes levels) {
             keymap = next;
             next = NULL;
             memcpy(layout, levels.data, sizeof layout);
-            if (right_alt && altgr != third) {
-                XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), third, 0);
-                modifiers(third ? mods & ~N2T_MODIFIER_ALT : mods);
-            }
-            altgr = third;
-            typed = NoSymbol;
+            switch_layout(third);
         }
     }
     if (file) fclose(file);
@@ -297,8 +341,8 @@ static void key(n2t_key_event k) {
         XK_KP_4, XK_KP_5, XK_KP_6, XK_KP_7, XK_KP_8, XK_KP_9, XK_KP_0, XK_KP_Decimal, XK_less, XK_Menu};
     unsigned id = k.hid_usage & 65535, page = k.hid_usage >> 16;
     if (page && page != 7) return;
+    if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
     if (keymap && id < 232 && hid_names[id]) {
-        if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
         bool level3 = altgr && right_alt;
         modifiers(k.modifiers);
         typed = NoSymbol;
@@ -347,15 +391,12 @@ static void text(n2t_string s) {
             level = i % 4;
             break;
         }
-        if (!code) {
+        /* Xlib may still cache the previous layout after xkbcomp. */
+        if (!code && (!keymap || c <= ' ')) {
             code = XKeysymToKeycode(dpy, sym);
-            level = code && code != 8 && XkbKeycodeToKeysym(dpy, code, 0, 0) != sym;
+            level = code && XkbKeycodeToKeysym(dpy, code, 0, 0) != sym;
         }
-        if (!code && c >= 128) {
-            // Reserve Xvfb's unused first keycode for symbols outside its layout.
-            code = 8;
-            XChangeKeyboardMapping(dpy, code, 1, &sym, 1);
-        }
+        if (!code && n2t_layout_scalar(c)) code = spare_key(sym);
         if (code) {
             modifiers(level & N2T_MODIFIER_SHIFT);
             if (third != (level >= 2)) {

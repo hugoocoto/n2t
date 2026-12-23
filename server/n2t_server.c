@@ -105,7 +105,8 @@ typedef struct view {
     unsigned count;
 #ifdef __linux__
     n2t_video *encoder;
-    uint64_t encoding, video_base;
+    uint64_t encoding, video_base, wake_seq, wake_ref;
+    int64_t wake_at;
     n2t_h264_failed video_sent;
     int64_t motion_at, video_sent_at;
     unsigned motion, blocked;
@@ -272,7 +273,7 @@ struct n2t_server {
     struct pollfd *pollfds;
     size_t poll_capacity;
     unsigned encoders;
-    enum overlap_mode { OVERLAP_OFF, OVERLAP_HALF, OVERLAP_ADAPTIVE, OVERLAP_EARLY } video_overlap;
+    enum overlap_mode { OVERLAP_OFF, OVERLAP_HALF, OVERLAP_ADAPTIVE, OVERLAP_EARLY, OVERLAP_TIMED } video_overlap;
     int listener[3], wake[2];
     bool stopped, encrypted;
     int lock_fd;
@@ -727,7 +728,6 @@ static void clear_replay(client *c, view *v)
     if (v->replay_rgba && n2t_pixels_owner(v->replay_rgba)->refs == 1)
         ++c->server->replay_releases;
     n2t_pixels_release(v->replay_rgba);
-    v->window_ack = false;
     v->replay_rgba = NULL;
     v->replay_seq = 0;
     v->resume_after = 0;
@@ -1282,6 +1282,7 @@ static void stop_video(client *c, view *v)
     }
     if (v->encoding || v->lossy)
         v->repair = v->dirty = true;
+    v->wake_seq = 0;
     v->overlap_delay = v->warm_ms = v->ack_ms = 0;
     v->video_base = v->encoding = v->motion = v->blocked = 0;
 }
@@ -1410,21 +1411,36 @@ static void video_feedback(view *v, int64_t now)
     v->ack_at = now;
 }
 
-static bool video_overlap_ready(view *v, enum overlap_mode mode)
+static int64_t video_overlap_at(view *v, enum overlap_mode mode)
 {
-    bool adaptive = mode >= OVERLAP_ADAPTIVE;
-    if (adaptive && (!v->ack_ms || !v->warm_ms ||
-                     v->motion_at - v->ack_at >= VIDEO_STALL_MS ||
-                     v->motion_at - v->warm_at >= VIDEO_IDLE_MS ||
-                     v->motion_at - v->video_sent_at >= 2 * v->ack_ms))
-        return false;
     int64_t delay = v->overlap_delay;
-    if (adaptive) {
+    if (mode >= OVERLAP_ADAPTIVE)
         delay = v->ack_ms - v->warm_ms - (mode == OVERLAP_EARLY ? 2 : 0);
-        if (delay < 0) delay = 0;
-    }
-    return v->motion_at - v->video_sent_at >= delay &&
-           v->motion_at < video_deadline(v);
+    return v->video_sent_at + (delay > 0 ? delay : 0);
+}
+
+static bool video_overlap_ready(view *v, enum overlap_mode mode, int64_t now)
+{
+    if (mode >= OVERLAP_ADAPTIVE && (!v->ack_ms || !v->warm_ms ||
+        now - v->ack_at >= VIDEO_STALL_MS || now - v->warm_at >= VIDEO_IDLE_MS ||
+        now - v->video_sent_at >= 2 * v->ack_ms))
+        return false;
+    return now >= video_overlap_at(v, mode) && now < video_deadline(v);
+}
+
+static bool can_overlap(client *c, view *v)
+{
+    return v->encoder && v->video_sent.sequence && !v->encoding && v->video_base &&
+           c->video_stream == v->stream && v->video_base == v->attachment->last_acked_seq &&
+           v->surface->committed_seq > v->video_sent.sequence && v->count == 1 &&
+           v->attachment->max_in_flight && !v->repair && !c->desktop_pending &&
+           !surface_record(v->room, v->surface)->gpu_wait && !replay_queued(c);
+}
+
+static int64_t video_poll_at(view *v)
+{
+    int64_t deadline = video_deadline(v);
+    return v->wake_seq && v->wake_at < deadline ? v->wake_at : deadline;
 }
 
 static void service_video(client *c, view *v)
@@ -1434,8 +1450,22 @@ static void service_video(client *c, view *v)
         return;
     }
     if (!v->encoding) {
-        if (now_ms() >= video_deadline(v))
+        int64_t now = now_ms();
+        if (now >= video_deadline(v))
             stop_video(c, v);
+        else if (v->wake_seq && now >= v->wake_at) {
+            uint64_t seq = v->wake_seq;
+            v->wake_seq = 0;
+            if (v->dirty && seq == v->surface->committed_seq &&
+                v->wake_ref == v->video_sent.sequence && v->sent[0] == v->wake_ref &&
+                (c->caps & N2T_CAP_H264) && !v->video_disabled && !v->replay_seq &&
+                can_overlap(c, v) && video_overlap_ready(v, OVERLAP_TIMED, now) &&
+                begin_video(c, v)) {
+                const char *stages = getenv("N2T_VIDEO_STAGES");
+                if (stages && !strcmp(stages, "1"))
+                    fprintf(stderr, "n2t-timed %u %llu\n", v->stream, (unsigned long long)seq);
+            }
+        }
         return;
     }
     if (now_ms() >= video_deadline(v)) {
@@ -1490,6 +1520,7 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
     if (!mode)
         return;
 #ifdef __linux__
+    if (delta) v->wake_seq = 0;
     if ((c->caps & N2T_CAP_H264) && !v->video_disabled && delta) {
         bool writer = (updates & UPDATE_RASTER) && video_writer(c, v);
         bool broad = writer && broad_motion(f, delta);
@@ -1507,14 +1538,19 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
                 if (v->encoder && begin_video(c, v)) return;
             }
             /* Only overlap warm predictions. Later commits coalesce via dirty. */
-            if (v->encoder && v->video_sent.sequence && !v->encoding && v->video_base &&
-                c->server->video_overlap && c->video_stream == v->stream &&
-                video_overlap_ready(v, c->server->video_overlap) &&
-                v->video_base == v->attachment->last_acked_seq &&
-                f->committed_seq > v->video_sent.sequence && v->count == 1 &&
-                v->attachment->max_in_flight && !v->repair && !c->desktop_pending &&
-                !surface_record(v->room, f)->gpu_wait && !replay_queued(c)) {
-                if (begin_video(c, v)) return;
+            enum overlap_mode overlap = c->server->video_overlap;
+            if (overlap && can_overlap(c, v)) {
+                if (video_overlap_ready(v, overlap, v->motion_at)) {
+                    if (begin_video(c, v)) return;
+                } else if (overlap == OVERLAP_TIMED && !v->replay_seq &&
+                           v->sent[0] == v->video_sent.sequence) {
+                    int64_t at = video_overlap_at(v, overlap);
+                    if (at > v->motion_at && video_overlap_ready(v, overlap, at)) {
+                        v->wake_at = at;
+                        v->wake_seq = f->committed_seq;
+                        v->wake_ref = v->video_sent.sequence;
+                    }
+                }
             }
         } else
             stop_video(c, v);
@@ -1551,7 +1587,7 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
     if (v->lossy || v->repair) {
         stop_video(c, v);
         v->lossy = v->repair = false;
-        /* The old ACK can update credit until repair commits, but cannot seed a delta. */
+        /* The old ACK can update credit but cannot seed a delta. */
         v->window_ack = v->acked && f->committed_seq && f->committed.rgba;
         v->acked = false;
         v->dirty = true;
@@ -1623,23 +1659,26 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
 
 static int acknowledge(client *c, view *v, n2t_frame_ack *m)
 {
-    if ((!v->acked && !v->window_ack) || m->sequence != v->attachment->last_acked_seq) {
-        unsigned i = 0;
-        while (i < v->count && v->sent[i] != m->sequence)
-            ++i;
-        if (i == v->count)
+    unsigned i = 0;
+    while (i < v->count && v->sent[i] != m->sequence)
+        ++i;
+    if (i == v->count) {
+        if ((!v->acked && !v->window_ack) || m->sequence != v->attachment->last_acked_seq)
             return -EPROTO;
+    } else {
         int64_t now = now_ms();
         c->ack_interval = (now - c->drain_since) / (i + 1);
         c->drain_since = now;
         c->in_flight -= i + 1;
         v->count -= i + 1;
         memmove(v->sent, v->sent + i + 1, v->count * sizeof *v->sent);
+        v->window_ack = false;
         v->acked = true;
     }
     int rc = n2t_attachment_ack(v->attachment, m);
 #ifdef __linux__
     if (!rc && v->video_sent.sequence == m->sequence) {
+        v->wake_seq = 0;
         n2t_video_stage("acked", v->stream, m->sequence);
         int64_t now = now_ms();
         if (v->encoder && (now >= video_deadline(v) ||
@@ -1850,7 +1889,7 @@ static void reset_delivery(client *c, view *v)
 static void new_stream(client *c, view *v)
 {
     reset_delivery(c, v);
-    v->acked = v->remap = false;
+    v->acked = v->window_ack = v->remap = false;
     v->fresh = true;
     v->credit = (n2t_attachment){.max_in_flight = 1};
     v->stream = ++c->desktop->last_stream;
@@ -6683,6 +6722,7 @@ n2t_server *n2t_server_create(const n2t_server_config *cfg)
     const char *overlap = getenv("N2T_VIDEO_OVERLAP");
     if (overlap && !strcmp(overlap, "1")) s->video_overlap = OVERLAP_HALF;
     else if (overlap && !strcmp(overlap, "adaptive")) s->video_overlap = OVERLAP_ADAPTIVE;
+    else if (overlap && !strcmp(overlap, "timed")) s->video_overlap = OVERLAP_TIMED;
     else if (overlap && !strcmp(overlap, "early")) s->video_overlap = OVERLAP_EARLY;
 #endif
     if (!s->cfg.max_sessions)
@@ -6946,7 +6986,7 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
         if (s->encoders)
             for (view *v = c->views; v; v = v->next) {
                 if (!v->encoder) continue;
-                int64_t left = video_deadline(v) - now;
+                int64_t left = video_poll_at(v) - now;
                 if (v->encoding && !v->count && !v->replay_seq)
                     fds[k++] = (struct pollfd){n2t_video_fd(v->encoder), POLLIN, 0};
                 if (timeout_ms < 0 || left < timeout_ms)

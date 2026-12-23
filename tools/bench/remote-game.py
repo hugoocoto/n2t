@@ -27,6 +27,10 @@ def stats(values, precise=False):
     return result
 
 
+def injections_on_time(keys):
+    return all(sent - due < 250_000_000 for sent, _, due in keys)
+
+
 def responses(raw):
     matched = {}
     for t, _, marker in raw["frame"]:
@@ -66,6 +70,50 @@ def summarize(raw, precise=False):
                 injection_lag_ms=stats([t - due for t, _, due in raw["key"]]),
                 down_mbps=down,
                 up_mbps=round(8e-6 * (tx2 - tx) / seconds, 3))
+
+
+def marker_timing(seconds):
+    if type(seconds) is not int or seconds not in (5, 60):
+        raise ValueError("invalid production duration")
+    return "after_present" if seconds == 60 else "before_present"
+
+
+def check_host_duration(server, seconds):
+    markers = [line.strip() for line in server if line.startswith("n2t-bench-seconds")]
+    if not markers and seconds == 5:
+        return  # Historical five-second logs predate the marker.
+    if markers != [f"n2t-bench-seconds {seconds}"]:
+        raise ValueError("missing or inconsistent host duration")
+
+
+def production_metrics(raw, seconds):
+    timing = marker_timing(seconds)
+    keys = raw["key"]
+    if [k for _, k, _ in keys] != list(range(1, 21)):
+        raise ValueError("expected keys 1 through 20 in order")
+    start, end = [row[0] for row in raw["bytes"]]
+    first = keys[0][2]
+    previous = start - 1
+    for sent, k, due in keys:
+        if due != first + (k - 1) * seconds * 50_000_000 or not (due <= sent < end and previous < sent):
+            raise ValueError("invalid production key schedule")
+        previous = sent
+    if not (first <= start and 0 <= end - first - seconds * 1_000_000_000 < 250_000_000):
+        raise ValueError("invalid production measurement window")
+    times, _ = frame_intervals(raw)
+    bins = [0] * seconds
+    for t in times:
+        index = (t - start) // 1_000_000_000
+        if index < seconds:
+            bins[index] += 1
+    rates = bins.copy()
+    last_ns = end - start - (seconds - 1) * 1_000_000_000
+    if 0 < last_ns < 1_000_000_000:
+        rates[-1] = bins[-1] * 1_000_000_000 / last_ns
+    worst = min(rates)
+    return dict(marker_timing=timing, distinct_fps=round(len(times) * 1e9 / (end - start), 2),
+                distinct_per_second=bins, worst_second_fps=round(worst, 2),
+                worst_seconds=[i for i, rate in enumerate(rates) if rate == worst])
 
 
 def aggregate(trials):
@@ -135,13 +183,21 @@ def encoder_paths(server):
 def stage_summary(server, gui):
     result = {}
     enabled = False
-    for lines, events in ((server, "encode encoded queued acked"),
-                          (gui, "decode decoded upload uploaded presented ack")):
-        frames = {}
+    hosts, viewers = {}, {}
+    seen = set()
+    kinds = {}
+    for lines, frames, events in ((server, hosts, "encode encoded queued acked"),
+                                  (gui, viewers, "decode decoded upload uploaded presented ack")):
         order = events.split()
         for line in lines:
             if line.startswith("n2t-arm ") and "stages=1" in line.split():
                 enabled = True
+            # correlate has already verified the presentation records.
+            if frames is viewers and line.startswith("n2t-video present "):
+                _, _, stream, sequence, kind, _, _ = line.split()
+                if stream in seen:
+                    kinds[int(stream), int(sequence)] = kind
+                seen.add(stream)
             if not line.startswith("n2t-stage "):
                 continue
             enabled = True
@@ -158,6 +214,19 @@ def stage_summary(server, gui):
                 count=len(samples), missing=len(frames) - len(samples),
                 median_ms=round(median(samples) / 1e6, 3) if samples else None,
                 p95_ms=stats(samples)["p95"] if samples else None)
+
+    residuals = {"P": [], "IDR": []}
+    for key, kind in kinds.items():
+        host, viewer = hosts.get(key, {}), viewers.get(key, {})
+        start, end = host.get("queued"), host.get("acked")
+        decode, ack = viewer.get("decode"), viewer.get("ack")
+        if None not in (start, end, decode, ack) and end >= start and ack >= decode:
+            residuals[kind].append((end - start) - (ack - decode))
+    for kind, samples in residuals.items():
+        if samples:
+            result.setdefault("ack_residual", {})[kind] = dict(
+                count=len(samples), negative=sum(v < 0 for v in samples),
+                median_ms=round(median(samples) / 1e6, 3), p95_ms=stats(samples)["p95"])
     return result if enabled else None
 
 
@@ -166,9 +235,13 @@ def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
     if preferred not in VIDEO_BACKENDS:
         preferred = "nvidia"
 
+    counts = dict(IDR=0, P=0, longest_p_chain=0, failed=0, exact=0, repairs=0, timed_events=0)
+
     def events(lines, allowed):
         last = {}
         for line in lines:
+            if allowed == ("encode",) and line.startswith("n2t-timed "):
+                counts["timed_events"] += 1
             if not line.startswith("n2t-video "):
                 continue
             _, event, stream, seq, kind, base, backend = line.split()
@@ -186,7 +259,7 @@ def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
             yield event, stream, seq, kind, base, backend
 
     packets = iter(events(server, ("encode",)))
-    pairs, counts, previous = {}, dict(IDR=0, P=0, longest_p_chain=0, failed=0, exact=0, repairs=0), {}
+    pairs, previous = {}, {}
     transitions, routes = [], {}
     encoders, decoders = set(), set()
     for event, stream, seq, kind, base, decoder in events(gui, ("present", "exact", "failed")):
@@ -227,6 +300,28 @@ def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
                 decoder_fallback=sorted(decoders - {preferred}))
 
 
+def cadence(source, viewer):
+    if len(viewer) < 2:
+        return None
+    first, last = next(iter(viewer)), next(reversed(viewer))
+    surfaces = [ns for tick, ns in source.items() if first <= tick <= last]
+
+    def stream(times):
+        span = times[-1] - times[0]
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        return dict(count=len(times), span_ns=span,
+                    fps=round(len(gaps) * 1e9 / span, 2) if span else None,
+                    gap_ms=stats(gaps, precise=True), longest_hold_ms=max(gaps) / 1e6)
+
+    offsets = [ns - source[tick] for tick, ns in viewer.items()]
+    baseline = min(offsets)
+    return dict(first_tick=first, last_tick=last,
+                source_skips=last - first + 1 - len(surfaces),
+                downstream_omissions=len(surfaces) - len(viewer),
+                source=stream(surfaces), viewer=stream(list(viewer.values())),
+                relative_age_ms=stats([x - baseline for x in offsets], precise=True))
+
+
 def compare(lines, result):
     raw = result["raw"]
     missed = result["summary"]["missed"]
@@ -244,25 +339,54 @@ def compare(lines, result):
                     or (kind == "frame" and (not 1 <= row[1] <= 65535 or row[2] > 20))):
                 raise ValueError(f"invalid viewer {kind} row: {row}")
 
+    last_sent = last_due = -1
+    for sent, _, due in raw["key"]:
+        if sent < last_sent or not last_due < due <= sent:
+            raise ValueError("invalid viewer input timing")
+        last_sent, last_due = sent, due
+
+    errors = []
     game_keys = []
     polls, surfaces, frames = {}, {}, {}
-    last_tick = last_surface = 0
+    source, observed = {}, {}
+    spans = {name: [] for name in ("wake_lag", "events", "pan_stamp", "update", "work", "deadline_to_done")}
+    origin = None
+    last_tick = last_surface = last_ns = 0
     for line in lines:
-        event, tick, marker, ns = line.split()
+        event, tick, marker, ns, *extra = line.split()
         tick, marker, ns = map(int, (tick, marker, ns))
-        if not (last_surface < tick <= 65535 and tick >= last_tick and 0 <= marker <= 20 and ns >= 0):
+        if not (last_surface < tick <= 65535 and tick >= last_tick and 0 <= marker <= 20 and ns >= last_ns):
             raise ValueError(f"invalid game record: {line.strip()}")
-        last_tick = tick
+        if extra:
+            if event != "surface" or len(extra) != 4 or not all(v.isascii() and v.isdecimal() for v in extra):
+                raise ValueError("invalid source timing fields")
+            due, wake, events, drawn = map(int, extra)
+            start = due - (tick - 1) * 1_000_000_000 // 60
+            if (start < 0 or origin not in (None, start)
+                    or not due <= wake <= events <= drawn <= ns < 2**64
+                    or wake < source.get(last_surface, 0) or events < last_ns):
+                raise ValueError("invalid source timing sequence")
+            origin = start
+            spans["wake_lag"].append(wake - due)
+            spans["events"].append(events - wake)
+            spans["pan_stamp"].append(drawn - events)
+            spans["update"].append(ns - drawn)
+            spans["work"].append(ns - wake)
+            spans["deadline_to_done"].append(ns - due)
+        last_tick, last_ns = tick, ns
         if event == "key" and marker:
             game_keys.append(marker)
             polls.setdefault(marker, tick)
         elif event == "surface":
+            latest = game_keys[-1] if game_keys else 0
+            if marker != latest:
+                errors.append(f"tick {tick}: latest key {latest}, surface {marker}")
             last_surface = tick
             surfaces[tick] = marker
+            source[tick] = ns
         else:
             raise ValueError(f"unexpected game record: {line.strip()}")
 
-    errors = []
     expected = list(range(1, 21))
     if [k for _, k, _ in raw["key"]] != expected:
         errors.append("expected viewer keys 1 through 20 in order")
@@ -271,26 +395,53 @@ def compare(lines, result):
     missing = sorted(set(expected) - set(surfaces.values()))
     if missing:
         errors.append(f"no surface for markers {missing}")
-    previous = 0
-    for _, tick, marker in raw["frame"]:
+    previous = last_ns = 0
+    for ns, tick, marker in raw["frame"]:
         if tick <= previous:
             raise ValueError(f"out-of-order viewer tick {tick}")
-        previous = tick
+        if ns < last_ns:
+            raise ValueError("decreasing viewer frame time")
+        previous, last_ns = tick, ns
         frames[tick] = marker
         if surfaces.get(tick) != marker:
             errors.append(f"tick {tick}: surface {surfaces.get(tick)}, viewer {marker}")
+        else:
+            observed[tick] = ns
     if not frames:
         errors.append("no viewer frames")
+
+    window = None
+    if "bytes" in raw:
+        snapshots = raw["bytes"]
+        if (not isinstance(snapshots, list) or len(snapshots) != 2
+                or any(not isinstance(row, list) or len(row) != 3
+                       or any(type(n) is not int or n < 0 for n in row) for row in snapshots)):
+            raise ValueError("invalid byte snapshots")
+        frame_intervals(raw)
+        start, end = snapshots[0][0], snapshots[1][0]
+        window = cadence(source, {t: ns for t, ns in observed.items() if start <= ns < end})
 
     details = [dict(marker=k, poll_tick=polls.get(k),
                     surface_ticks=[t for t, m in surfaces.items() if m == k],
                     viewer_ticks=[t for t, m in frames.items() if m == k])
                for k in missed]
-    return dict(viewer_complete=result["complete"], viewer_ticks=len(frames),
-                surface_ticks=len(surfaces), missed=details, errors=errors)
+    timing = None
+    if origin is not None:
+        timing = dict(count=len(spans["work"]), missing=len(source) - len(spans["work"]))
+        for name, values in spans.items():
+            ms = stats(values, precise=True)
+            timing[name] = dict(p50_ms=ms["p50"], p95_ms=ms["p95"],
+                                over_budget=sum(v * 60 > 1_000_000_000 for v in values))
+    return dict(source_timing=timing, viewer_complete=result["complete"], viewer_ticks=len(frames),
+                surface_ticks=len(surfaces), missed=details, errors=errors,
+                cadence=dict(full=cadence(source, observed), window=window)
+                if len(observed) == len(frames) else None)
 
 
 def self_test():
+    for lag, expected in ((249_999_999, True), (250_000_000, False), (250_000_001, False)):
+        assert stats([lag])["p100"] == 250
+        assert injections_on_time([(1, 1, 1), (lag + 2, 2, 2)]) == expected
     assert encoder_paths(["n2t-encoder nvidia rgba", "n2t-encoder nvidia rgba",
                           "n2t-encoder nvidia yuv420p", "n2t-encoder vaapi nv12"]) == {
         "nvidia/rgba": 2, "nvidia/yuv420p": 1, "vaapi/nv12": 1}
@@ -306,7 +457,26 @@ def self_test():
     exact = "n2t-video exact 1 7 exact 0 -"
     switched = [server[0], "n2t-video encode 1 7 IDR 0 vaapi"]
     displayed = [gui[0], "n2t-video present 1 7 IDR 0 software"]
-    video_stats = correlate(switched, [*displayed, exact])
+    host = [f"n2t-stage {event} {stream} {seq} {stamp}"
+            for stream in (1, 2) for seq in (4, 7)
+            for event, stamp in (("queued", 10), ("acked", 5000010))]
+    for offset in (0, 10**18):
+        viewer = [*displayed, "n2t-video present 2 4 IDR 0 software",
+                  "n2t-video present 2 7 P 4 software"]
+        for stream in (1, 2):
+            for seq in (4, 7):
+                viewer.extend([f"n2t-stage decode {stream} {seq} {offset}",
+                               f"n2t-stage ack {stream} {seq} {offset + stream * 3000000}"])
+        paired = stage_summary(host, viewer)["ack_residual"]
+        assert paired == dict(IDR=dict(count=1, negative=0, median_ms=2, p95_ms=2),
+                              P=dict(count=1, negative=1, median_ms=-1, p95_ms=-1))
+        assert "ack_residual" not in stage_summary(host[:-1] + ["n2t-stage queued 1 7 10"], viewer)
+        assert "ack_residual" not in stage_summary(host, viewer[:-1] + [f"n2t-stage decode 1 7 {offset}"])
+        reversed_host = host[:-1] + ["n2t-stage acked 2 7 9"]
+        assert stage_summary(reversed_host, viewer)["ack_residual"] == {"IDR": paired["IDR"]}
+    timed = "n2t-timed 1 7"
+    video_stats = correlate([*switched, timed], [timed, *displayed, exact])
+    assert video_stats["timed_events"] == 1
     assert not video_stats["awaiting_repair"] and correlate(switched, displayed)["awaiting_repair"] == [1]
     assert video_stats["passed"] and video_stats["mixed"] and video_stats["repairs"] == 1
     assert video_stats["pairs"] == {"nvidia/vaapi": 1, "vaapi/software": 1}
@@ -338,9 +508,57 @@ def self_test():
     raw["frame"] = []
     assert summarize(raw)["longest_hold_ms"] == 2000
 
+    check_host_duration([], 5)
+    for seconds in (5, 60):
+        marker = f"n2t-bench-seconds {seconds}"
+        check_host_duration([marker], seconds)
+        for log in ([f"n2t-bench-seconds {65 - seconds}"], [marker, marker], ["n2t-bench-seconds bad"], []):
+            if not log and seconds == 5:
+                continue
+            try:
+                check_host_duration(log, seconds)
+            except ValueError:
+                continue
+            raise AssertionError("accepted inconsistent host duration")
+        interval = seconds * 50_000_000
+        scheduled = [[i * interval, i + 1, i * interval] for i in range(20)]
+        end = seconds * 1_000_000_000
+        sample = dict(bytes=[[0, 0, 0], [end, 1, 0]], key=scheduled,
+                      frame=[[i * 1_000_000_000, i + 1, 0] for i in range(seconds + 1) if i != 2])
+        metrics = production_metrics(sample, seconds)
+        assert metrics["marker_timing"] == ("after_present" if seconds == 60 else "before_present")
+        assert metrics["distinct_fps"] == round((seconds - 1) / seconds, 2)
+        assert metrics["worst_seconds"] == [2] and metrics["worst_second_fps"] == 0
+        for bad in ([interval, 1, interval], [interval, 2, interval + 1],
+                    [interval, 2, interval - 1], [end, 2, interval], [interval - 1, 2, interval]):
+            try:
+                production_metrics(dict(sample, key=[scheduled[0], bad, *scheduled[2:]]), seconds)
+            except ValueError:
+                continue
+            raise AssertionError("accepted invalid production schedule")
+
+    # Five frames per second, with four in the last 800 ms.
+    end = 60_000_000_000
+    scheduled = [[i * 3_000_000_000, i + 1, i * 3_000_000_000] for i in range(20)]
+    scheduled[0][0] = 200_000_000
+    frames = [[i * 200_000_000, i, 0] for i in range(1, 301)]
+    sample = dict(bytes=[[200_000_000, 0, 0], [end, 1, 0]], key=scheduled, frame=frames)
+    metrics = production_metrics(sample, 60)
+    assert metrics["distinct_per_second"] == [5] * 59 + [4]
+    assert metrics["worst_second_fps"] == 5 and metrics["worst_seconds"] == list(range(60))
+    metrics = production_metrics(dict(sample, frame=frames[:-2]), 60)
+    assert metrics["worst_second_fps"] == 3.75 and metrics["worst_seconds"] == [59]
+    metrics = production_metrics(dict(sample, frame=frames[:-5]), 60)
+    assert metrics["worst_second_fps"] == 0 and metrics["worst_seconds"] == [59]
+    sample["bytes"] = [[0, 0, 0], [end + 100_000_000, 1, 0]]
+    metrics = production_metrics(sample, 60)
+    assert metrics["distinct_fps"] == round(300 / 60.1, 2)
+    assert metrics["distinct_per_second"] == [4] + [5] * 59
+    assert metrics["worst_seconds"] == [0] and metrics["worst_second_fps"] == 4
+
     keys = list(range(1, 21))
     lines = [row for k in keys for row in
-             (f"key {k} {k} 900000000000", f"surface {k} {k} 900000000001")]
+             (f"key {k} {k} {900000000000 + k}", f"surface {k} {k} {900000000000 + k}")]
     raw["key"] = [[k, k, k] for k in keys]
     raw["frame"] = [[k + 10, k, k] for k in keys]
     viewer = dict(raw=raw, summary=summarize(raw), complete=True)
@@ -356,13 +574,56 @@ def self_test():
     assert pooled["longest_hold_ms"] == viewer["summary"]["longest_hold_ms"]
     assert aggregate([missing])["summary"]["response_ms"] is None
     assert not compare(lines, viewer)["errors"]
+    for log, error in [
+            (["surface 1 1 1"], "tick 1: latest key 0, surface 1"),
+            (["key 1 1 1", "surface 1 2 2"], "tick 1: latest key 1, surface 2"),
+            (lines + ["surface 21 19 900000000021"], "tick 21: latest key 20, surface 19")]:
+        assert error in compare(log, viewer)["errors"]
+    trace = ["surface 1 0 100", "surface 2 0 101", "surface 4 0 101",
+             "surface 5 0 105", "surface 6 0 110"]
+    probe = dict(viewer, raw=dict(raw, bytes=[[10, 0, 0], [20, 0, 0]],
+                                  frame=[[9, 1, 0], [10, 2, 0], [17, 5, 0], [20, 6, 0]]))
+    assert compare(trace, probe)["source_timing"] is None
+    timed = ["surface 1 0 16666666 0 0 0 0", "surface 2 0 36666666 16666666 17666666 19666666 22666666"]
+    timing = compare(timed + ["surface 4 0 50000000"], probe)["source_timing"]
+    assert timing["count"] == 2 and timing["missing"] == 1
+    assert timing["update"] == dict(p50_ms=14, p95_ms=16.666666, over_budget=0)
+    assert timing["work"]["over_budget"] == timing["deadline_to_done"]["over_budget"] == 1
+    assert timing["wake_lag"]["p95_ms"] == 1 and timing["pan_stamp"]["p95_ms"] == 3
+    measured = compare(trace, probe)["cadence"]
+    assert measured["full"]["viewer"]["count"] == 4
+    window = measured["window"]
+    assert (window["first_tick"], window["last_tick"]) == (2, 5)
+    assert window["source_skips"] == window["downstream_omissions"] == 1
+    assert window["source"]["fps"] == 500_000_000
+    assert window["source"]["gap_ms"]["p50"] == 0
+    assert window["viewer"]["longest_hold_ms"] == 0.000007
+    assert window["relative_age_ms"]["p99"] == 0.000003
+    assert compare(trace[:-1], probe)["cadence"] is None
+    assert cadence({}, {}) is None and cadence({1: 1}, {1: 2}) is None
+    assert cadence({1: 1, 2: 1}, {1: 2, 2: 2})["source"]["fps"] is None
+    for bad in (trace + trace[-1:], trace + ["surface 7 0 109"],
+                ["surface 1 0 10 1 2 3"], ["key 1 1 10 1 2 3 4"],
+                ["surface 1 0 10 1 3 2 4"], ["surface 1 0 10 1 2 x 4"],
+                timed + ["surface 3 0 40000000 37000000 38000000 39000000 40000000"]):
+        try:
+            compare(bad, probe)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid surface sequence")
     assert compare(lines[:1] + lines, viewer)["errors"]
     for invalid in (
         dict(viewer, complete="false"),
+        dict(viewer, raw=dict(raw, frame=[[1, 1, 1], [1, 1, 1]])),
+        dict(viewer, raw=dict(raw, frame=[[2, 1, 1], [1, 2, 2]])),
+        dict(viewer, raw=dict(raw, bytes=[[0, 0, 0], [False, 0, 0]])),
         dict(viewer, raw=dict(raw, frame=[[1, 21, None]])),
         dict(viewer, raw=dict(raw, frame=[[False, 1, 1]])),
         dict(viewer, raw=dict(raw, key=[[1, True, 1]] + raw["key"][1:])),
         dict(viewer, raw=dict(raw, key=[[1, 1]])),
+        dict(viewer, raw=dict(raw, key=[[3, 1, 1], [2, 2, 2]])),
+        dict(viewer, raw=dict(raw, key=[[2, 1, 2], [3, 2, 1]])),
+        dict(viewer, raw=dict(raw, key=[[1, 1, 2]])),
         dict(viewer, summary=dict(missed={})),
         dict(viewer, summary=dict(missed=[False])),
     ):
@@ -549,13 +810,13 @@ def run(args, work, stack):
           *sp.check_output(["pkg-config", "--cflags", "--libs", "sdl3"], text=True).split()]
 
     if args.production:
-        cc.append("-DPRODUCTION")
+        cc.extend(["-DPRODUCTION", f"-DN2T_BENCH_SECONDS={args.seconds}"])
         env["N2T_VIDEO_TRACE"] = "1"
         overlap = os.getenv("N2T_VIDEO_OVERLAP", "0")
         stages = os.getenv("N2T_VIDEO_STAGES", "0")
         rgb = os.getenv("N2T_NVENC_RGB", "0")
-        if overlap not in ("0", "1", "adaptive", "early"):
-            sys.exit("N2T_VIDEO_OVERLAP must be 0, 1, adaptive or early")
+        if overlap not in ("0", "1", "adaptive", "early", "timed"):
+            sys.exit("N2T_VIDEO_OVERLAP must be 0, 1, adaptive, early or timed")
         if stages not in ("0", "1") or rgb not in ("0", "1"):
             sys.exit("N2T_VIDEO_STAGES and N2T_NVENC_RGB must be 0 or 1")
         arm = f"n2t-arm overlap={overlap} stages={stages}"
@@ -568,6 +829,7 @@ def run(args, work, stack):
                if program == "n2t-server" and args.server_log else sys.stderr)
         child_env = env
         if args.production and program == "n2t-server":
+            print(f"n2t-bench-seconds {args.seconds}", file=log)
             print(f"{arm} nvenc_rgb={rgb}", file=log, flush=True)
             child_env = dict(env, **arm_env, N2T_NVENC_RGB=rgb)
         elif args.production and program == "n2t-wl":
@@ -600,7 +862,7 @@ def run(args, work, stack):
         if args.mode == "host":
             print(work, flush=True)
             try:
-                sys.exit(bridge.wait(timeout=180))
+                sys.exit(bridge.wait(timeout=175 + args.seconds))
             except (sp.TimeoutExpired, KeyboardInterrupt):
                 return
     if args.mode != "local":
@@ -634,7 +896,7 @@ def run(args, work, stack):
                        env=dict(env, LD_PRELOAD=work + "/probe.so"), stdout=out, stdin=sp.DEVNULL)
         stack.callback(stop, gui)
         try:
-            gui.wait(timeout=25)
+            gui.wait(timeout=20 + args.seconds)
         except sp.TimeoutExpired:
             timed_out = True
             stop(gui)
@@ -649,12 +911,17 @@ def report(args, gui, timed_out, **details):
     trace = Path("trace")
     result = dict(mode=args.mode, raw=raw, gui_exit=gui.returncode, timed_out=timed_out,
                   complete=False, **details)
+    if details.get("production"):
+        result.update(bench_seconds=args.seconds, marker_timing=marker_timing(args.seconds))
     try:
         if trace.exists():
             with trace.open("rb") as stream:
                 for number, line in enumerate(stream, 1):
                     try:
-                        kind, a, b, c = line.decode("ascii").split()
+                        fields = line.decode("ascii").split()
+                        if len(fields) == 5 and fields[0] == "bytes" and details.get("production"):
+                            result.setdefault("monotonic_ns", []).append(int(fields.pop()))
+                        kind, a, b, c = fields
                         row = list(map(int, (a, b, c)))
                         if min(row) < 0:
                             raise ValueError("negative sample")
@@ -663,10 +930,15 @@ def report(args, gui, timed_out, **details):
                         result.setdefault("error", f"invalid trace line {number}: {error}")
         if "error" in result:
             return result
+        if "monotonic_ns" in result:
+            stamps = result["monotonic_ns"]
+            if (len(stamps) != len(raw["bytes"]) or stamps[0] < 0
+                    or any(a >= b for a, b in zip(stamps, stamps[1:]))):
+                raise ValueError("invalid monotonic snapshots")
         keys = raw["key"]
         if [k for _, k, _ in keys] != list(range(1, 21))[:len(keys)]:
             raise ValueError("expected keys 1 through 20 in order")
-        if args.mode == "video":
+        if args.mode == "video" or details.get("production"):
             previous = last_time = 0
             for observed, tick, marker in raw["frame"]:
                 if observed < last_time or not previous < tick <= 65535 or marker > 20:
@@ -685,9 +957,11 @@ def report(args, gui, timed_out, **details):
             if args.mode == "local":
                 summary["down_mbps"] = summary["up_mbps"] = None
             if len(keys) == 20:
+                if details.get("production"):
+                    result["measurement"] = production_metrics(raw, args.seconds)
                 result.update(summary=summary, complete=not timed_out and gui.returncode == 0
                               and details.get("host_exit", 0) == 0 and not summary["missed"]
-                              and summary["injection_lag_ms"]["p100"] < 250)
+                              and injections_on_time(keys))
     except (OSError, ValueError, OverflowError) as error:
         result["error"] = str(error)
     if not result["complete"] and Path("n2t/n2t.log").exists():
@@ -716,6 +990,10 @@ if __name__ == "__main__":
     parser.add_argument("--gui-log", type=Path, help="viewer stderr for production compare")
     parser.add_argument("--viewer-json", type=Path)
     args = parser.parse_args()
+    seconds = os.getenv("N2T_BENCH_SECONDS", "5")
+    if seconds not in ("5", "60"):
+        parser.error("N2T_BENCH_SECONDS must be 5 or 60")
+    args.seconds = int(seconds) if args.production else 5
     if args.production and args.mode not in ("host", "viewer", "loopback"):
         parser.error("--production requires host, viewer or loopback")
     if args.stability_check and (args.mode != "video" or args.repeat != 10):
@@ -752,7 +1030,15 @@ if __name__ == "__main__":
             if result.get("production") or args.server_log:
                 if not args.server_log or result.get("production") is not True or result.get("mode") not in ("viewer", "loopback"):
                     parser.error("production compare needs a production viewer and both endpoint logs")
+                duration = result.get("bench_seconds", 5)
+                metrics = production_metrics(result["raw"], duration)
+                report["measurement"] = metrics
+                if ("bench_seconds" in result or "measurement" in result or "marker_timing" in result) and (
+                        result.get("measurement") != metrics or result.get("marker_timing") != metrics["marker_timing"]):
+                    raise ValueError("inconsistent production measurement")
                 with args.server_log.open() as server, args.gui_log.open() as gui:
+                    check_host_duration(server, duration)
+                    server.seek(0)
                     report["video"] = video_stats = correlate(server, gui, result.get("preferred_decoder", "nvidia"))
                     server.seek(0)
                     gui.seek(0)
@@ -763,7 +1049,7 @@ if __name__ == "__main__":
                         video_stats["encoder_paths"] = encoder_paths(server)
                 if (result["summary"] != summarize(result["raw"]) or result["gui_exit"] != 0
                         or result["timed_out"] is not False or result["summary"]["matched"] != 20
-                        or result["summary"]["injection_lag_ms"]["p100"] >= 250):
+                        or not injections_on_time(result["raw"]["key"])):
                     report["errors"].append("inconsistent or incomplete production trial")
                 if not video_stats["verified"]:
                     report["errors"].append("no verified H.264 presentation")

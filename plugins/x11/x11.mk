@@ -1,9 +1,9 @@
 ifndef X11_PKGS
 X11_PKGS := x11 xdamage xtst xrandr xext xkbcommon
 ifneq ($(shell $(PKG_CONFIG) --exists $(X11_PKGS) && which Xvfb 2>/dev/null),)
-$(OBJ_DIR)/plugins/x11/main.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags $(X11_PKGS))
+$(OBJ_DIR)/plugins/x11/main.o $(OBJ_DIR)/tests/test_x11_input.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags $(X11_PKGS))
 $(BUILD_DIR)/n2t-x11: $(call objects,plugins/x11/main.c)
-$(BUILD_DIR)/n2t-x11: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(X11_PKGS))
+$(BUILD_DIR)/n2t-x11 $(TEST_DIR)/test_x11_input: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(X11_PKGS))
 PROGRAMS += $(BUILD_DIR)/n2t-x11
 
 $(OBJ_DIR)/tests/test_x11.o: private DEP_CFLAGS += -DBIN_DIR='"$(BUILD_DIR)"' $(shell $(PKG_CONFIG) --cflags x11)
@@ -18,6 +18,6 @@ $(BUILD_DIR)/n2t-x11: $(N2T_LIB)
 endif
 else
 PLUGIN_MANIFESTS := $(filter-out plugins/x11/%,$(PLUGIN_MANIFESTS))
-TESTS := $(filter-out $(TEST_DIR)/test_x11,$(TESTS))
+TESTS := $(filter-out $(TEST_DIR)/test_x11 $(TEST_DIR)/test_x11_input,$(TESTS))
 endif
 endif

@@ -2,6 +2,11 @@
 #define _GNU_SOURCE
 #include "game-scene.h"
 
+#ifndef N2T_BENCH_SECONDS
+#define N2T_BENCH_SECONDS 5
+#endif
+#define INPUT_INTERVAL ((Uint64)N2T_BENCH_SECONDS * SDL_NS_PER_SECOND / 20)
+
 #ifndef PROBE
 static void record(FILE *trace, const char *event, unsigned tick, unsigned marker)
 {
@@ -33,12 +38,19 @@ int main(void)
 #ifdef PRODUCTION
     Uint64 freeze = 0;
 #endif
+#if defined(PRODUCTION) && N2T_BENCH_SECONDS == 60
+    const char *stages = getenv("N2T_VIDEO_STAGES");
+    const bool timing = trace && stages && SDL_strcmp(stages, "1") == 0;
+#else
+    const bool timing = false;
+#endif
     unsigned input = 0;
     Uint64 start = SDL_GetTicksNS();
     for (unsigned id = 1; id <= 65535; ++id) {
         Uint64 now = SDL_GetTicksNS();
         Uint64 due = start + (id - 1ULL) * SDL_NS_PER_SECOND / 60;
         if (now < due) SDL_DelayNS(due - now);
+        Uint64 wake = timing ? SDL_GetTicksNS() : 0;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) return 0;
@@ -48,7 +60,7 @@ int main(void)
 #ifdef PRODUCTION
                 check(SDL_GetKeyboardFocus() == window && e.key.windowID == SDL_GetWindowID(window));
                 // Leave time for the last ACK and idle repair before viewer shutdown.
-                if (input == 20) freeze = SDL_GetTicksNS() + 350000000;
+                if (input == 20) freeze = SDL_GetTicksNS() + INPUT_INTERVAL + 100000000;
 #endif
                 record(trace, "key", id, input);
             }
@@ -56,6 +68,7 @@ int main(void)
 #ifdef PRODUCTION
         if (freeze && SDL_GetTicksNS() >= freeze) continue;
 #endif
+        Uint64 events = timing ? SDL_GetTicksNS() : 0;
         game_pan(map, screen, id);
 #ifdef PRODUCTION
         game_stamp(screen, id, input);
@@ -67,8 +80,20 @@ int main(void)
                   input ^ mask, (id >> 8) ^ mask, (id & 255) ^ mask)));
         }
 #endif
+        Uint64 drawn = timing ? SDL_GetTicksNS() : 0;
         check(SDL_UpdateWindowSurface(window));
-        record(trace, "surface", id, input);
+        if (timing) {
+            Uint64 done = SDL_GetTicksNS();
+            if (fprintf(trace, "surface %u %u %llu %llu %llu %llu %llu\n", id, input,
+                        (unsigned long long)done, (unsigned long long)due,
+                        (unsigned long long)wake, (unsigned long long)events,
+                        (unsigned long long)drawn) < 0) {
+                perror("game trace");
+                return 1;
+            }
+        } else {
+            record(trace, "surface", id, input);
+        }
         // Drop missed ticks instead of producing catch-up bursts.
         id = SDL_max(id, (SDL_GetTicksNS() - start) * 60 / SDL_NS_PER_SECOND);
     }
@@ -78,6 +103,7 @@ int main(void)
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <sys/uio.h>
+#include <time.h>
 
 static _Atomic unsigned long long down, up;
 static SDL_WindowID window_id;
@@ -108,11 +134,19 @@ static int inject(void *unused)
     e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
     check(SDL_PushEvent(&e));
     Uint64 due = SDL_GetTicksNS() + SDL_NS_PER_SECOND;
-    for (int i = 0; i <= 24; ++i, due += 250000000) {
+    for (int i = 0; i <= 24; ++i) {
         Uint64 now;
         while ((now = SDL_GetTicksNS()) < due) SDL_DelayNS(due - now);
-        if (i == 0 || i == 20)
+        if (i == 0 || i == 20) {
+#ifdef PRODUCTION
+            struct timespec ts;
+            check(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+            unsigned long long mono = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+            printf("bytes %llu %llu %llu %llu\n", (unsigned long long)now, down, up, mono);
+#else
             printf("bytes %llu %llu %llu\n", (unsigned long long)now, down, up);
+#endif
+        }
         if (i < 20) {
             SDL_zero(e);
             e.key.windowID = window_id;
@@ -127,6 +161,7 @@ static int inject(void *unused)
             e.key.down = false;
             check(SDL_PushEvent(&e));
         }
+        due += i < 20 ? INPUT_INTERVAL : 250000000;
     }
     SDL_zero(e);
     e.type = SDL_EVENT_QUIT;
@@ -146,6 +181,7 @@ bool SDL_RenderPresent(SDL_Renderer *renderer)
     check(s != NULL);
     unsigned code = game_read(s, 0);
     SDL_DestroySurface(s);
+    if (N2T_BENCH_SECONDS == 60 && !next(renderer)) return false;
     int id = code & 65535, input = code >> 16;
     if (!code) {
 #else
@@ -177,6 +213,6 @@ bool SDL_RenderPresent(SDL_Renderer *renderer)
         }
         previous = id;
     }
-    return next(renderer);
+    return N2T_BENCH_SECONDS == 60 || next(renderer);
 }
 #endif

@@ -1073,7 +1073,9 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
     if ((role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
         (caps & replay_base) != replay_base)
         caps &= ~(uint64_t)N2T_CAP_RGB8_REPLAY;
-    uint64_t gpu_base = N2T_CAP_SHM | (role == N2T_CLIENT_ROLE_PLUGIN ? N2T_CAP_VISIBILITY : N2T_CAP_SHM_REPLAY);
+    uint64_t gpu_base = N2T_CAP_SHM | (role == N2T_CLIENT_ROLE_PLUGIN
+                                      ? N2T_CAP_VISIBILITY | N2T_CAP_GPU_REPAIR
+                                      : N2T_CAP_SHM_REPLAY);
     if ((caps & N2T_CAP_GPU_LINK) &&
         ((caps & gpu_base) != gpu_base || (caps & N2T_CAP_REMOTE_REPLAY) ||
          (role != N2T_CLIENT_ROLE_PLUGIN && role != N2T_CLIENT_ROLE_VIEWER) ||
