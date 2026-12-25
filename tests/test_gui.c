@@ -159,7 +159,7 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
 
 /* The socket pair has no handshake, and the hidden window has no system clipboard. */
 static SDL_Window *keyboard_focus;
-static int clipboard_writes, desktop_copies;
+static int clipboard_writes, desktop_copies, desktop_pastes, desktop_commits;
 static bool has_text = true, write_ok = true;
 static uint64_t copy_revision, copy_epoch;
 static uint64_t viewer_caps;
@@ -171,6 +171,7 @@ static const char *host_text = "copied";
 static bool set_clipboard(const char *text)
 {
     CHECK(!strcmp(text, "copied"));
+    if (write_ok) host_text = "copied";
     ++clipboard_writes;
     return write_ok;
 }
@@ -196,12 +197,28 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
         ++desktop_scrolls;
         return 0;
     }
+    if (input->kind == N2T_OP_KEY_EVENT) {
+        n2t_key_event key;
+        CHECK(n2t_decode_key_event(&key, input->body.data, input->body.len) == (int)input->body.len);
+        CHECK(key.hid_usage == SDL_SCANCODE_V && key.action == N2T_KEY_ACTION_PRESS);
+        CHECK(key.modifiers == (N2T_MOD_CTRL | (desktop_pastes ? N2T_MOD_SHIFT : 0)));
+        CHECK(desktop_copies == 4 + desktop_pastes && copy_revision == input->revision && copy_epoch == input->input_epoch);
+        ++desktop_pastes;
+        return 0;
+    }
+    if (input->kind == N2T_OP_TEXT_INPUT) {
+        n2t_text_input commit;
+        CHECK(n2t_decode_text_input(&commit, input->body.data, input->body.len) == (int)input->body.len);
+        CHECK(desktop_pastes == 2 && commit.text.len == 6 && !memcmp(commit.text.data, "copied", 6));
+        ++desktop_commits;
+        return 0;
+    }
     CHECK(client && input->kind == N2T_OP_CLIPBOARD_SET);
     copy_revision = input->revision;
     copy_epoch = input->input_epoch;
     n2t_clipboard_set set;
     CHECK(n2t_decode_clipboard_set(&set, input->body.data, input->body.len) == (int)input->body.len);
-    CHECK(set.data.len == 4 && !memcmp(set.data.data, "host", 4));
+    CHECK(set.data.len == strlen(host_text) && !memcmp(set.data.data, host_text, set.data.len));
     ++desktop_copies;
     return 0;
 }
@@ -1106,7 +1123,24 @@ static void test_clipboard_wire(app *a, n2t_client *peer)
     len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
     CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
     CHECK(desktop_copies == 3 && !a->clipboard.host_changed);
+    /* A copy from TILES follows focus to ROOT only on explicit paste. */
     CHECK(!dispatch(a, incoming, delayed, push_len, NULL) && clipboard_writes == 5);
+    CHECK(a->clipboard.pushed && !strcmp(a->clipboard.pushed, host_text));
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && desktop_copies == 3);
+    scene.revision = 13;
+    scene.input_epoch = 8;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL) && desktop_copies == 3 && !a->clipboard.pushed);
+    SDL_Event paste = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_V,
+                               .mod = SDL_KMOD_CTRL | SDL_KMOD_CAPS | SDL_KMOD_NUM}};
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_pastes == 1);
+    CHECK(copy_revision == 13 && copy_epoch == 8 && !desktop_commits);
+    paste.key.mod |= SDL_KMOD_SHIFT;
+    a->desktop_focused = false;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_copies == 4 && desktop_pastes == 1);
+    a->desktop_focused = true;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_pastes == 2 && desktop_commits == 1);
+    host_text = "host";
 
     a->desktop = false;
     a->revision = 0;

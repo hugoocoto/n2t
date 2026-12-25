@@ -67,6 +67,7 @@ static void expect_event(const char *event) {
 }
 static struct wl_data_device_manager *manager;
 static struct wl_data_offer *offer;
+static unsigned selections, pastes;
 static struct wl_surface *surface;
 static unsigned version = 2, seat_version = 5;
 static bool suspended, capabilities, repositioned;
@@ -161,7 +162,12 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
             close(a[1].h);
             keymap++;
         } else if (!strcmp(name, "enter")) entered = (void *)a[1].o == surface;
-        else if (!strcmp(name, "key")) key = entered && a[2].u == 30 && a[3].u == 1;
+        else if (!strcmp(name, "key") && a[2].u == 47) {
+            if (a[3].u) {
+                ++pastes;
+                assert(selections == pastes);
+            }
+        } else if (!strcmp(name, "key")) key = entered && a[2].u == 30 && a[3].u == 1;
         else if (button && expected && !strcmp(name, "modifiers")) expect_event(a[1].u ? " ctrl" : " clear");
     } else if (iface == &zwp_pointer_gesture_pinch_v1_interface) {
         if (!strcmp(name, "begin")) {
@@ -199,6 +205,7 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
     } else if (iface == &wl_data_device_interface && !strcmp(name, "selection")) {
         assert(entered);
         offer = (void *)a[0].o;
+        ++selections;
     } else if (iface == &wl_data_source_interface && !strcmp(name, "send")) {
         assert(!strcmp(a[0].s, mime));
         if (hold_copy) {
@@ -525,8 +532,10 @@ static int app(const char *mode) {
     pixels[5 * 64 + 4] = 0x00abcd12;
     wl_surface_attach(surface, buffer, 0, 0);
     wl_surface_damage(surface, 4, 5, 1, 1);
+    selections = 0;
     wl_surface_commit(surface);
     while (!(button && motion && resized && keymap && offer)) assert(wl_display_dispatch(d) >= 0);
+    assert(pastes == 2);
     while (expected && *expected) assert(wl_display_dispatch(d) >= 0);
     expected = NULL;
     if (!strcmp(mode, "software")) {
@@ -894,6 +903,13 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     assert(tile.x == 4 && tile.y == 5 && tile.w == 1 && tile.h == 1);
     assert(!memcmp(tile.pixels.data, "\x80\x7f\x00\xff", 4));
     next(N2T_OP_FRAME_COMMIT);
+    for (unsigned shift = 0; shift <= 1; ++shift) {
+        n2t_key_event paste = {0x19, N2T_MODIFIER_CTRL | (shift ? N2T_MODIFIER_SHIFT : 0), N2T_KEY_ACTION_PRESS};
+        assert(!n2t_client_send_key(viewer, id, &paste));
+        paste.action = N2T_KEY_ACTION_RELEASE;
+        paste.modifiers = 0;
+        assert(!n2t_client_send_key(viewer, id, &paste));
+    }
     assert(!n2t_client_send_resize(viewer, id, !strcmp(mode, "invert") ? 1028 : 96, 80, 1));
     assert(!n2t_client_send_pointer(viewer, id, &(n2t_pointer_event){4, 5, 1, N2T_POINTER_ACTION_PRESS, 0}));
     if (!strcmp(mode, "software")) {

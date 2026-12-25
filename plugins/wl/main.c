@@ -203,6 +203,10 @@ static void key(n2t_key_event k) {
     last_keys = k.modifiers;
     last_mods = xkb_mods(last_keys);
     Resource *r;
+    /* Viewer SET stays on the server. Refresh the selection before Ctrl+[Shift+]V. */
+    if (focused && id == 0x19 && k.action == N2T_KEY_ACTION_PRESS &&
+        (k.modifiers & ~N2T_MODIFIER_SHIFT) == N2T_MODIFIER_CTRL)
+        wl_resource_for_each(r, &devices) if (owns(r, focus)) offer_text(r);
     wl_resource_for_each(r, &keyboards) if (owns(r, focus)) {
         wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
         queue_input();

@@ -1015,6 +1015,17 @@ static int flush_pending_move(app *a)
     return send_event(a, &a->move_event);
 }
 
+static int send_clipboard(app *a, const char *text, size_t len)
+{
+    size_t overhead = 8 + sizeof mime - 1 + (a->desktop ? 22 : 0);
+    if (len + overhead > n2t_client_get_info(a->client)->max_payload_len) return 0;
+    n2t_bytes data = {(const uint8_t *)text, (uint32_t)len};
+    if (!a->desktop) return n2t_client_clipboard_set(a->client, a->root, mime, data);
+    n2t_gui_mapped_event e = {.opcode = N2T_OP_CLIPBOARD_SET,
+                              .clipboard = {{mime, sizeof mime - 1}, data}};
+    return desktop_event(a, &e);
+}
+
 static int sync_clipboard(app *a)
 {
     if (a->origin.read_only || SDL_GetKeyboardFocus() != a->window) return 0;
@@ -1036,18 +1047,7 @@ static int sync_clipboard(app *a)
     }
     if (!a->clipboard.pushed || strcmp(text, a->clipboard.pushed)) {
         size_t n = SDL_strnlen(text, N2T_PASTE_MAX + 1);
-        size_t overhead = 8 + sizeof mime - 1 + (a->desktop ? 22 : 0);
-        if (n + overhead <= n2t_client_get_info(a->client)->max_payload_len &&
-            n2t_paste_valid(text, n)) {
-            n2t_bytes data = {(const uint8_t *)text, (uint32_t)n};
-            if (a->desktop) {
-                n2t_gui_mapped_event e = {.opcode = N2T_OP_CLIPBOARD_SET,
-                                          .clipboard = {{mime, sizeof mime - 1}, data}};
-                rc = desktop_event(a, &e);
-            } else {
-                rc = n2t_client_clipboard_set(a->client, a->root, mime, data);
-            }
-        }
+        if (n2t_paste_valid(text, n)) rc = send_clipboard(a, text, n);
         SDL_free(a->clipboard.pushed);
         a->clipboard.pushed = NULL;
     }
@@ -1153,7 +1153,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         a->clipboard.host_changed = true;
         rc = sync_clipboard(a);
     } else if (e.paste) {
-        if (a->origin.read_only ||
+        if (a->origin.read_only || (a->desktop && (!a->desktop_focused || !a->desktop_has_layers)) ||
             SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
         /* Clipboard access can pump events. Validate before arming the terminal. */
         uint64_t gesture = ++a->clipboard.generation;
@@ -1162,12 +1162,18 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         n2t_gui_mapped_event commit;
         if (n2t_gui_take_paste(&a->clipboard, gesture, text, limit, a->desktop, &commit) &&
             SDL_GetKeyboardFocus() == a->window) {
-            rc = send_event(a, &e);
+            /* Wayland reads the selection on keypress. Terminals consume the text commit. */
+            if (a->desktop) rc = send_clipboard(a, text, commit.text.text.len);
+            if (!rc) rc = send_event(a, &e);
             if (!rc) rc = send_event(a, &commit);
         }
         SDL_free(text);
     } else {
-        rc = send_event(a, &e);
+        /* Wayland requests the focused surface's clipboard when it receives Ctrl+V. */
+        if (a->desktop && e.opcode == N2T_OP_KEY_EVENT && e.key.action == N2T_KEY_ACTION_PRESS &&
+            e.scancode == SDL_SCANCODE_V && e.key.modifiers == N2T_MOD_CTRL)
+            rc = sync_clipboard(a);
+        if (!rc) rc = send_event(a, &e);
         if (!rc && e.opcode == N2T_OP_FOCUS_EVENT && e.focus.focused && a->clipboard.host_changed)
             rc = sync_clipboard(a);
     }
