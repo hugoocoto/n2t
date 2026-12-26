@@ -187,7 +187,7 @@ for tag in "" v2 v3; do
     [[ "$cache/$app_sha-$runtime_sha/runtime" -ef "$cache/$runtime_sha" ]]
     [[ $("${host[@]}" OFFLINE=1 "$launcher" --headless --connect demo) == "$version n2t 3 --connect demo term" ]]
     [[ $("${host[@]}" "$launcher" --headless --connect=ssh://dev --session phone) == "$version n2t 5 --connect ssh://dev term --session phone" ]]
-    [[ $("${host[@]}" TERMUX_VERSION=1 "$launcher" --connect me@dev term --session phone) == "$version n2t 5 --connect me@dev term --session phone" ]]
+    [[ $("${host[@]}" OFFLINE=1 "$launcher" --connect me@dev term --session phone) == "$version n2t 5 --connect me@dev term --session phone" ]]
     [[ $("${host[@]}" "$launcher" --connect dev wl -- app) == "$version n2t 5 --connect dev wl -- app" ]]
     if "${host[@]}" "$launcher" --headless --connect dev wl -- app 2>/dev/null; then exit 1; fi
     [[ $("${host[@]}" N2T_HEADLESS=1 "$launcher") == "$version n2t 1 --help" ]]

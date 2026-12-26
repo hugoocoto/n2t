@@ -47,7 +47,11 @@ test_flags(void)
 static void
 test_config(void)
 {
-        char path[] = "/tmp/n2t-conf-XXXXXX";
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !*tmp) tmp = "/tmp";
+        char path[128];
+        int n = snprintf(path, sizeof path, "%s/n2t-conf-XXXXXX", tmp);
+        CHECK(n > 0 && (size_t)n < sizeof path);
         int fd = mkstemp(path);
         CHECK(fd >= 0);
         const char lua[] = "return { app = { name = 'demo', count = 6 * 7, "

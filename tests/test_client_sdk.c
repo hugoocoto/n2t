@@ -1654,10 +1654,16 @@ static void test_shm_replay(void)
 
 static void test_unix(void)
 {
-    char dir[] = "/tmp/n2t-sdk-XXXXXX", path[80], uri[96];
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char dir[128], path[160], uri[192];
+    int n = snprintf(dir, sizeof dir, "%s/n2t-sdk-XXXXXX", tmp);
+    CHECK(n > 0 && (size_t)n < sizeof dir);
     CHECK(mkdtemp(dir));
-    snprintf(path, sizeof path, "%s/socket", dir);
-    snprintf(uri, sizeof uri, "unix://%s", path);
+    n = snprintf(path, sizeof path, "%s/socket", dir);
+    CHECK(n > 0 && (size_t)n < sizeof path);
+    n = snprintf(uri, sizeof uri, "unix://%s", path);
+    CHECK(n > 0 && (size_t)n < sizeof uri);
     n2t_server *s = server();
     if (denied(n2t_server_listen_unix(s, path), "Unix listener")) {
         n2t_server_destroy(s);
@@ -1822,7 +1828,11 @@ static void test_parser(void)
         CHECK(!n2t_client_connect_uri(invalid[i], NULL) && errno == EINVAL);
     }
     /* A valid SSH URI must reach posix_spawnp. Keep real ssh off PATH. */
-    char dir[] = "/tmp/n2t-path-XXXXXX";
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char dir[128];
+    int n = snprintf(dir, sizeof dir, "%s/n2t-path-XXXXXX", tmp);
+    CHECK(n > 0 && (size_t)n < sizeof dir);
     CHECK(mkdtemp(dir));
     const char *path = getenv("PATH");
     char *saved = path ? strdup(path) : NULL;

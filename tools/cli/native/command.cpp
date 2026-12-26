@@ -1,6 +1,7 @@
 #include "catalog.hpp"
 #include "../../../gui/n2t_gui_defaults.h"
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <cerrno>
 #include <sstream>
 #include <tuple>

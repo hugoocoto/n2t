@@ -372,7 +372,7 @@ static void finish(n2t_transport *client, int listener)
     wait_ready(listener, POLLIN);
 }
 
-static char socket_path[] = "/tmp/n2t-test-XXXXXX.sock";
+static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 
 static void cleanup_socket(void)
 {
@@ -419,6 +419,10 @@ static void test_unix(void)
     CHECK(n2t_transport_unix_listen(path, 4) == -ENAMETOOLONG);
     CHECK(!n2t_transport_unix_connect(path) && errno == ENAMETOOLONG);
 
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    int n = snprintf(socket_path, sizeof socket_path, "%s/n2t-test-XXXXXX.sock", tmpdir);
+    CHECK(n > 0 && (size_t)n < sizeof socket_path);
     int tmp = mkstemps(socket_path, 5);
     CHECK(tmp >= 0);
     int rc = n2t_transport_unix_listen(socket_path, 4);
@@ -602,7 +606,7 @@ static int fake_ssh(int argc, char **argv)
     return 0;
 }
 
-static char ssh_dir[] = "/tmp/ntXXXXXX";
+static char ssh_dir[128];
 static char ssh_path[sizeof ssh_dir + 4];
 
 static void cleanup_ssh(void)
@@ -725,6 +729,10 @@ static void test_ssh(void)
     int nullfd = open("/dev/null", O_RDONLY);
     CHECK(saved >= 0 && nullfd >= 0 && dup2(nullfd, 0) == 0);
     close(nullfd);
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    int n = snprintf(ssh_dir, sizeof ssh_dir, "%s/ntXXXXXX", tmpdir);
+    CHECK(n > 0 && (size_t)n < sizeof ssh_dir);
     CHECK(mkdtemp(ssh_dir));
     CHECK(!setenv("XDG_RUNTIME_DIR", ssh_dir, 1));
     CHECK(!unsetenv("N2T_SSH_CONTROL_PATH") && !unsetenv("N2T_SSH_AUTO"));

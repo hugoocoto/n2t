@@ -88,7 +88,7 @@ int picker_application(picker_ui *p, n2t_catalog_item item)
             rc = -EPROTO;
             break;
         }
-        char **options = reallocarray(r->options, r->fields + 1, sizeof *options);
+        char **options = realloc(r->options, (r->fields + 1) * sizeof *options);
         if (!options) {
             rc = -ENOMEM;
             break;
