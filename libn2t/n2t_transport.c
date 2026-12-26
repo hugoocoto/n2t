@@ -949,7 +949,7 @@ static int ssh_master(char *host, char *option)
 }
 
 #ifdef __ANDROID__
-static int has_path_exec(const char *name)
+static int find_path_exec(const char *name, char *out, size_t size)
 {
     const char *env = getenv("PATH");
     if (!env) env = "/bin:/usr/bin";
@@ -958,13 +958,12 @@ static int has_path_exec(const char *name)
         size_t len = sep ? (size_t)(sep - p) : strlen(p);
         const char *dir = len ? p : ".";
         size_t dlen = len ? len : 1, nlen = strlen(name);
-        if (dlen + 1 + nlen < 4096) {
-            char buf[4096];
-            memcpy(buf, dir, dlen);
-            buf[dlen] = '/';
-            memcpy(buf + dlen + 1, name, nlen + 1);
+        if (dlen + 1 + nlen < size) {
+            memcpy(out, dir, dlen);
+            out[dlen] = '/';
+            memcpy(out + dlen + 1, name, nlen + 1);
             struct stat st;
-            if (stat(buf, &st) == 0 && S_ISREG(st.st_mode) && access(buf, X_OK) == 0)
+            if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0)
                 return 1;
         }
         if (!sep) return 0;
@@ -980,7 +979,8 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         return NULL;
     }
 #ifdef __ANDROID__
-    if (!has_path_exec("ssh")) {
+    char ssh_exec[4096];
+    if (!find_path_exec("ssh", ssh_exec, sizeof ssh_exec)) {
         errno = ENOENT;
         return NULL;
     }
@@ -1035,7 +1035,11 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
                 error = posix_spawn_file_actions_addclose(&actions, out[i]);
         }
         if (!error)
+#ifdef __ANDROID__
+            error = posix_spawn(&t->child, ssh_exec, &actions, NULL, argv, environ);
+#else
             error = posix_spawnp(&t->child, argv[0], &actions, NULL, argv, environ);
+#endif
 #if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
         if (!error) {
             t->pidfd = syscall(SYS_pidfd_open, t->child, 0);

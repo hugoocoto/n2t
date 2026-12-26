@@ -21,7 +21,8 @@ static row *new_row(picker_ui *p)
 {
     if (p->count == p->capacity) {
         size_t cap = p->capacity ? 2 * p->capacity : 32;
-        row *rows = reallocarray(p->rows, cap, sizeof(row));
+        if (cap > SIZE_MAX / sizeof(row)) return NULL;
+        row *rows = realloc(p->rows, cap * sizeof(row));
         if (!rows) return NULL;
         p->capacity = cap;
         p->rows = rows;
@@ -230,7 +231,12 @@ static void accept_row(picker_ui *p)
         const char *schema = p->current->value[PROMPT];
         int count = *schema != 0;
         for (const char *c = schema; *c; ++c) count += *c == '\n';
-        entry *inputs = reallocarray(p->inputs, PATH + count + 1, sizeof(entry));
+        size_t total = (size_t)(PATH + count + 1);
+        if (total > SIZE_MAX / sizeof(entry)) {
+            p->error = -ENOMEM;
+            return;
+        }
+        entry *inputs = realloc(p->inputs, total * sizeof(entry));
         if (!inputs) {
             p->error = -ENOMEM;
             return;

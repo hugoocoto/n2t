@@ -141,6 +141,8 @@ static void expect_data(n2t_transport *t, const char *expected)
     while (left) {
         wait_ready(n2t_transport_get_fd(t), POLLIN);
         ssize_t n = n2t_transport_read(t, buf, left);
+        if (n <= 0)
+            fprintf(stderr, "expect_data read returned %zd (errno=%d)\n", n, errno);
         CHECK(n > 0 && (size_t)n <= left);
         CHECK(memcmp(buf, expected, n) == 0);
         expected += n;
