@@ -1,5 +1,6 @@
 #include "catalog.hpp"
 #include "../../../gui/n2t_gui_defaults.h"
+#include <arpa/inet.h>
 #include <cerrno>
 #include <sstream>
 #include <tuple>
@@ -249,6 +250,10 @@ static bool valid_host(const string &host)
 {
     constexpr std::string_view word =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+    if (host.rfind("::", 0) == 0) {
+        in6_addr address;
+        return host.find('\0') == string::npos && inet_pton(AF_INET6, host.c_str(), &address) == 1;
+    }
     if (host.empty() || word.find(host.front()) == word.npos)
         return false;
     for (char c : host)
@@ -342,6 +347,8 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
                 key = "overview";
             bool toggle = (key == "continue" && op.empty()) ||
                           (op == "plugins" && key == "viewers") ||
+                          (op == "capabilities" && key == "json") ||
+                          (op == "version" && has({"all", "json"}, key)) ||
                           (op == "config" && key == "force") ||
                           (op == "picker" && has({"overview", "running", "folders"}, key)) ||
                           (op == "list" && key == "json") || (op == "attach" && key == "read-only");
@@ -360,8 +367,8 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
         } else if (op.empty()) {
             op = a;
             if (!has(targeted, op) &&
-                !has({"list", "server", "shutdown", "picker", "gui", "connect", "plugins", "config"},
-                     op)) {
+                !has({"list", "server", "shutdown", "picker", "gui", "connect", "plugins", "config",
+                      "version", "capabilities"}, op)) {
                 if (!plugin_id(op) || reserved(op))
                     throw runtime_error("unknown command: " + op);
                 if (literal)
@@ -429,6 +436,10 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
     if (op == "server") {
         if (paths.size() != 1 || !has({"start", "stop", "status"}, paths[0]))
             throw runtime_error("expected server start, stop or status, or local n2t server run");
+    } else if (op == "capabilities") {
+        if (flags.isMember("host") || flags.isMember("prefix") ||
+            (!paths.empty() && (paths.size() != 2 || paths[0] != "check" || !valid_host(paths[1]))))
+            throw runtime_error("expected capabilities [check HOST] [--json]");
     } else if (op == "config") {
         if (paths.size() != 1 || !has({"init", "default", "path"}, paths[0]))
             throw runtime_error("expected config init [--force], default or path");
@@ -461,7 +472,7 @@ static void help(const J &app, string op, const J &rows)
         return;
     }
     std::cout << "usage: n2t ";
-    if (op != "config")
+    if (op != "config" && op != "capabilities")
         std::cout << "[--host HOST] ";
     if (!app.isNull() || has({"", "gui", "picker", "attach"}, op))
         std::cout << "[--prefix PREFIX] [--viewer ID] ";
@@ -483,6 +494,10 @@ static void help(const J &app, string op, const J &rows)
             std::cout << "gui [VIEWER_ARGS...]\n"
                          "Select a local viewer with --viewer or return { viewer = \"ID\" } "
                          "in ~/.config/n2t/cli.lua. See n2t plugins.\n";
+        else if (op == "capabilities")
+            std::cout << "capabilities [check HOST] [--json]\n";
+        else if (op == "version")
+            std::cout << "version [--all] [--json]\n";
         else if (op == "list")
             std::cout << "list [--json]\n";
         else if (op == "picker")
@@ -500,6 +515,9 @@ Open the picker, launch an app or manage sessions by name or ID.
   gui [--viewer ID] [ARGS...]     Open the local viewer
   picker [--viewer ID] [--overview | --running | --folders]  Open picker (default)
   connect                         Sign in with SSH and open the remote picker
+  --connect HOST|URI term [--session NAME]  Display a local shell on the server
+  --connect HOST|URI wl -- COMMAND          Display a local Wayland app there
+  capabilities [check HOST] [--json]  Inspect wire and runtime support locally or over SSH
   config {init,default,path}      Generate or locate ~/.config/n2t/cli.lua
   plugins [--viewers]             Show plugin selection and diagnostics
   plugins --installable           List optional installs (release launcher)
@@ -515,6 +533,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   unpin ID_OR_NAME                Make temporary
   toggle ID_OR_NAME               Toggle persistence
   stop ID_OR_NAME                 Stop session
+  version [--all] [--json]        Show component versions, including plugins with --all
   --version                       Print the release version and Git revision when available
   --report                        Print a local bug report and optionally open GitHub
   -c, --continue                  Reopen the last closed or detached app viewer
@@ -627,8 +646,54 @@ int Options::execute(Call call, string host, string inherited, const J &cfg, Vie
     viewer_env(cfg);
     return view(call, result, host, prefix, ro);
 }
+static void connect_app(Args args)
+{
+    if (args.front() != "--connect")
+        args.insert(args.begin() + 1, args.front().substr(10));
+    if (args.size() < 3 || !has({"term", "wl"}, args[2]))
+        throw runtime_error("usage: n2t --connect HOST|URI {term [OPTIONS],wl -- COMMAND}");
+    auto &uri = args[1];
+    auto separator = uri.find("://");
+    if (separator == string::npos || uri.rfind("ssh://", 0) == 0) {
+        auto host = separator == string::npos ? uri : uri.substr(6, uri.find('/', 6) - 6);
+        if (host.find('@') != string::npos)
+            login_destination(host + "\n");
+        else if (!valid_host(host))
+            throw runtime_error("invalid SSH destination");
+        if (separator == string::npos)
+            uri = "ssh://" + host;
+    } else if (uri.rfind("unix://", 0) != 0 &&
+               (!has({"tcp", "ws"}, uri.substr(0, separator)) || uri.size() == separator + 3))
+        throw runtime_error("invalid --connect URI");
+    auto path = binary.parent_path() / "n2t-term";
+    if (args[2] == "wl") {
+        if (args.size() < 5 || args[3] != "--" || args[4].empty())
+            throw runtime_error("expected wl -- COMMAND");
+        path = binary.parent_path() / "plugins/n2t-wl";
+        if (!fs::exists(path))
+            path = binary.parent_path() / "n2t-wl";
+    } else {
+        for (size_t i = 3; i < args.size(); ++i) {
+            if (args[i] == "--session")
+                ++i;
+            else if (has({"--connect", "--host"}, args[i].substr(0, args[i].find('='))))
+                throw runtime_error("conflicting destination: " + args[i]);
+        }
+    }
+    args[2] = uri;
+    args[1] = "--connect";
+    args[0] = path;
+    vector<char *> argv;
+    for (auto &arg : args)
+        argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    execv(path.c_str(), argv.data());
+    throw std::system_error(errno, std::generic_category(), path);
+}
 int command(Args argv)
 {
+    if (!argv.empty() && (argv[0] == "--connect" || argv[0].rfind("--connect=", 0) == 0))
+        connect_app(std::move(argv));
     if (argv == Args{"_rpc"}) {
         J result;
         try {
@@ -664,6 +729,8 @@ int command(Args argv)
         help(opts.app, opts.op, opts.rows);
         return 0;
     }
+    if (opts.op == "capabilities")
+        return show_capabilities(opts.paths.empty() ? "" : opts.paths[1], opts.flags.isMember("json"));
     if (opts.op == "config") {
         auto action = opts.paths[0];
         if (action == "default") {
@@ -719,6 +786,26 @@ int command(Args argv)
     unsetenv("N2T_PICKER_PREFIX");
     Call call = [host](string op, J kw) { return request(host, op, kw); };
     auto op = opts.op;
+    if (op == "version") {
+        auto data = call(op, obj({{"all", opts.flags.isMember("all")}}));
+        if (opts.flags.isMember("json"))
+            std::cout << dump(data) << "\n";
+        else {
+            auto print = [](string name, const J &value) {
+                auto version = value.isNull() ? "unavailable" : str(value);
+                if (!printable(name) || !printable(version))
+                    throw runtime_error("invalid version response");
+                std::cout << name << " " << version << "\n";
+            };
+            print("n2t", data["cli"]);
+            for (auto key : {"protocol", "server", "gui", "video", "ghostty_vt"})
+                if (data.isMember(key))
+                    print(key, data[key]);
+            for (auto &id : data["plugins"].getMemberNames())
+                print("plugin " + id, data["plugins"][id]);
+        }
+        return 0;
+    }
     if (op == "plugins") {
         bool viewers_only = opts.flags.isMember("viewers");
         J rows;

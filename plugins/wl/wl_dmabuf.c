@@ -235,6 +235,12 @@ static bool allocate_slot(n2t_wl_dmabuf *ctx, int w, int h) {
     return true;
 }
 
+bool n2t_wl_dmabuf_probe_export(n2t_wl_dmabuf *ctx) {
+    bool ok = allocate_slot(ctx, 64, 64);
+    n2t_wl_dmabuf_retire(ctx);
+    return ok;
+}
+
 int n2t_wl_dmabuf_copy(Buffer *source, n2t_gpu_frame *frame, Buffer **retained,
                        n2t_wl_gpu_trace *trace) {
     if (trace) trace->start = n2t_gpu_now_ns();

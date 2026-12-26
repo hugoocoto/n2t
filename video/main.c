@@ -6,6 +6,7 @@
 #include <libswscale/swscale.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -310,8 +311,16 @@ static unsigned process(struct session *s, struct video_job j, uint8_t *map, AVF
     return pkt->size;
 }
 
-int main(void)
+#ifndef N2T_CLI_VERSION
+#define N2T_CLI_VERSION "unknown"
+#endif
+
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("n2t-video " N2T_CLI_VERSION);
+        return 0;
+    }
     av_log_set_level(AV_LOG_QUIET);
     uint8_t *map = mmap(NULL, VIDEO_CAPACITY, PROT_READ | PROT_WRITE, MAP_SHARED, VIDEO_MEMORY, 0);
     if (map == MAP_FAILED) return 1;

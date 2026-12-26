@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Offline Linux integration test for the self-extracting release launcher.
+# N2T_TEST_VIDEO=1 N2T_TEST_SSH=1 adds a private, pipe-connected OpenSSH server.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
@@ -43,8 +44,8 @@ cat > "$root/app/n2t" <<'EOF'
 set -eu
 dir=${0%/*}
 case "${1:-}" in
-    viewer) exec "$dir/plugins/n2t-sdl" ;;
-    bridge) exec "$dir/n2t-server" ;;
+    viewer) exec "$dir/plugins/n2t-sdl" "${2:-}" ;;
+    bridge) exec "$dir/n2t-server" "${2:-}" ;;
 esac
 [ -L "$dir/runtime" ] && [ -f "$dir/runtime/lib/stub" ] || exit 1
 [ "$N2T_PLUGIN_PATH" = custom ] && [ -z "${LD_LIBRARY_PATH+x}" ] || exit 1
@@ -64,6 +65,38 @@ host=(env -i HOME="$root" PATH="$root/bin" N2T_PLUGIN_PATH=custom)
 url=https://github.com/hugoocoto/n2t/releases/download
 cache=$root/.cache/n2t/bin
 runtime_sha=$(sha256sum < "$assets/$runtime" | cut -d' ' -f1)
+if [[ ${N2T_TEST_SSH:-} == 1 ]]; then
+    N2T_TEST_VIDEO=1
+    # The SSH config embeds this path in ProxyCommand and remote shell commands.
+    [[ $root =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'Use a shell-safe absolute TMPDIR for SSH' >&2; exit 1; }
+    mkdir "$root/remote"
+    for key in host user; do
+        ssh-keygen -q -t ed25519 -N '' -f "$root/$key"
+    done
+    printf 'fixture %s\n' "$(cat "$root/host.pub")" > "$root/known_hosts"
+    cat > "$root/sshd.conf" <<EOF
+HostKey $root/host
+AuthorizedKeysFile $root/user.pub
+AllowUsers $(id -un)
+AuthenticationMethods publickey
+UsePAM no
+DisableForwarding yes
+PermitTTY no
+PermitUserRC no
+LogLevel FATAL
+EOF
+    cat > "$root/ssh.conf" <<EOF
+User $(id -un)
+ProxyCommand $(command -v sshd || echo /usr/sbin/sshd) -i -e -f $root/sshd.conf
+IdentityFile $root/user
+UserKnownHostsFile $root/known_hosts
+GlobalKnownHostsFile none
+StrictHostKeyChecking yes
+IdentityAgent none
+IdentitiesOnly yes
+BatchMode yes
+EOF
+fi
 if [[ ${N2T_TEST_VIDEO:-} == 1 ]]; then
     mkdir "$root/app/plugins"
     cc -Ilibn2t -Iprotocol libn2t/n2t_video.c -pthread -x c - -o "$root/app/n2t-server" <<'EOF'
@@ -71,25 +104,57 @@ if [[ ${N2T_TEST_VIDEO:-} == 1 ]]; then
 #include <stdio.h>
 #include <poll.h>
 #include <string.h>
-int main(void) {
-    if (!n2t_video_available()) return puts("plain") < 0;
+int main(int argc, char **argv) {
+    int decode = argc > 1 && !strcmp(argv[1], "decode");
+    int encode = argc > 1 && !strcmp(argv[1], "encode");
+    if (!n2t_video_available()) {
+        if (decode || encode) return 1;
+        return puts("plain") < 0;
+    }
     n2t_video *v = n2t_video_start();
     unsigned char pixels[128 * 96 * 4];
     memset(pixels, 255, sizeof pixels);
-    if (!v || n2t_video_encode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, sizeof pixels)) return 1;
+    if (!v) return 1;
+    if (decode) {
+        size_t n = fread(pixels, 1, sizeof pixels, stdin);
+        if (!feof(stdin) || n2t_video_decode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, n)) return 1;
+    } else if (n2t_video_encode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, sizeof pixels)) return 1;
     struct pollfd fd = {n2t_video_fd(v), POLLIN, 0};
     const void *packet;
     size_t bytes;
     int rc;
     while (!(rc = n2t_video_finish(v, &packet, &bytes)))
         if (poll(&fd, 1, 50) < 0) return 1;
-    n2t_video_stop(v);
     if (rc < 0 || !bytes) return 1;
+    if (encode && fwrite(packet, 1, bytes, stdout) != bytes) return 1;
+    if (decode && (bytes != sizeof pixels || *(const unsigned char *)packet < 240)) return 1;
+    n2t_video_stop(v);
+    if (encode) return 0;
     puts("video");
 }
 EOF
     cp "$root/app/n2t-server" "$root/app/plugins/n2t-sdl"
 fi
+remote() {
+    ssh -n -F "$root/ssh.conf" fixture \
+        "cd '$root/remote' && exec env -i HOME='$root/remote' PATH='$root/bin:/usr/bin:/bin' '$launcher' $*"
+}
+check_ssh_video() {
+    local home helper=$root/remote/.cache/n2t/video-v1/n2t-video
+    if [[ $version == v2 ]]; then
+        [[ $(remote bridge) == plain ]]
+        remote install video
+        cp "$helper" "$root/remote-video"
+    fi
+    remote bridge encode | "${client[@]}" "$launcher" viewer decode > "$root/decoded"
+    grep -qx video "$root/decoded"
+    cmp "$helper" "$root/remote-video"
+    cmp "$base/video-v1/n2t-video" "$root/good-video"
+    for home in viewer remote; do
+        [[ $(cat "$root/$home/.cache/n2t/bin/$app_sha-$runtime_sha/version") == "$version" ]]
+    done
+    echo "PASS SSH server encode and local viewer decode ($version)"
+}
 header=$'ID\tSTATUS\tPATH\tINSTALL/REINSTALL/UPDATE\tAUTO-UPDATE ON UPGRADE'
 check_catalog() {
     local row="$header"$'\nvideo\t'"$1"$'\t'"$base/video-v1/n2t-video"$'\tn2t install video\tno'
@@ -120,7 +185,11 @@ for tag in "" v2 v3; do
     fi
     [[ $("${host[@]}" "$launcher" "two words") == "$version n2t 1 two words" ]]
     [[ "$cache/$app_sha-$runtime_sha/runtime" -ef "$cache/$runtime_sha" ]]
-    [[ $("${host[@]}" OFFLINE=1 "$launcher" --headless --connect demo) == "$version n2t-term 2 --connect demo" ]]
+    [[ $("${host[@]}" OFFLINE=1 "$launcher" --headless --connect demo) == "$version n2t 3 --connect demo term" ]]
+    [[ $("${host[@]}" "$launcher" --headless --connect=ssh://dev --session phone) == "$version n2t 5 --connect ssh://dev term --session phone" ]]
+    [[ $("${host[@]}" TERMUX_VERSION=1 "$launcher" --connect me@dev term --session phone) == "$version n2t 5 --connect me@dev term --session phone" ]]
+    [[ $("${host[@]}" "$launcher" --connect dev wl -- app) == "$version n2t 5 --connect dev wl -- app" ]]
+    if "${host[@]}" "$launcher" --headless --connect dev wl -- app 2>/dev/null; then exit 1; fi
     [[ $("${host[@]}" N2T_HEADLESS=1 "$launcher") == "$version n2t 1 --help" ]]
     client=("${host[@]}")
     base=$root/.cache/n2t
@@ -159,6 +228,9 @@ for tag in "" v2 v3; do
             check_catalog installed
             cmp "$root/good-video" "$base/video-v1/n2t-video"
             [[ $("${client[@]}" "$launcher" "$role") == video ]]
+            if [[ ${N2T_TEST_SSH:-} == 1 && $role == viewer ]]; then
+                check_ssh_video
+            fi
             if [[ $version == v3 ]]; then
                 tree=$base/bin/$app_sha-$runtime_sha
                 [[ $role == bridge ]] || tree=$tree/plugins
@@ -190,7 +262,7 @@ for tag in "" v2 v3; do
             fi
         done
         rm "$root/pkg/$app" "$root/pkg/$runtime"
-        echo "PASS video discovery on viewer and SSH server ($version)"
+        echo "PASS local video discovery in viewer and server layouts ($version)"
     fi
 done
 echo 'PASS binary updates, shared runtime, warm cache and headless dispatch'

@@ -156,6 +156,8 @@ extern std::map<string, Fd> leases;
 void reap_ssh_leases();
 int ssh_lease_worker(const string &host);
 J request(string host, string op, J kw, bool rpc = false);
+J capabilities();
+int show_capabilities(const string &host, bool json);
 int serve(int);
 int destination(int);
 string config_path();

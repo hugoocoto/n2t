@@ -1,6 +1,6 @@
 CLI_SRC := tools/cli/native
 CLI_OBJ := $(BUILD_DIR)/obj/tools/cli/native
-CLI_COMMON := $(addprefix $(CLI_OBJ)/,support.o catalog.o descriptor.o manager.o connect.o command.o tabs.o picker.o)
+CLI_COMMON := $(addprefix $(CLI_OBJ)/,support.o catalog.o descriptor.o manager.o connect.o command.o capabilities.o tabs.o picker.o)
 CLI_CFLAGS := $(shell $(PKG_CONFIG) --cflags jsoncpp)
 CLI_CFLAGS += -DN2T_BUILD_DIR=\"$(abspath $(BUILD_DIR))\"
 CLI_LIBS := $(shell $(PKG_CONFIG) --libs jsoncpp)
@@ -15,7 +15,8 @@ $(CLI_OBJ)/%.o: $(CLI_SRC)/%.cpp $(CLI_SRC)/cli.mk $(CONFIG) | check-jsoncpp
 	$(CXX) $(CPPFLAGS) $(INCLUDES) $(CLI_CFLAGS) $(N2T_LIB_CFLAGS) $(WARNINGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
 $(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -I$(CLI_OBJ)
-$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o: $(CLI_OBJ)/version.h
+$(CLI_OBJ)/catalog.o: private CLI_CFLAGS += -I$(CLI_OBJ) -I$(GHOSTTY)/include -Ithirdparty/ghostty/include
+$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o $(CLI_OBJ)/catalog.o: $(CLI_OBJ)/version.h
 $(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
 	@mkdir -p $(@D)
 	@version=$$(awk -F'"' '$$2 == "." {print $$4}' $<); test -n "$$version" || exit 1; \

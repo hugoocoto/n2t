@@ -65,6 +65,38 @@ enum n2t_cap {
     N2T_CAP_KEYMAP = 536870912,
 };
 
+#define N2T_FOR_EACH_CAP(X) \
+    X(LZ4) \
+    X(ZSTD) \
+    X(SHM) \
+    X(DRAW_LIST) \
+    X(RASTER_TILE) \
+    X(COMPOSE) \
+    X(SHARING) \
+    X(PUBSUB) \
+    X(POINTER_SOURCE) \
+    X(REMOTE_REPLAY) \
+    X(DRAW_ZSTD) \
+    X(CATALOG) \
+    X(SESSION_LIST) \
+    X(SESSION_WATCH) \
+    X(SESSION_VIEW) \
+    X(SESSION_LAUNCH) \
+    X(SESSION_MANAGE) \
+    X(SESSION_HISTORY) \
+    X(DESKTOP_OUTPUT) \
+    X(DESKTOP_LAYOUT) \
+    X(INPUT_CONTEXT) \
+    X(ZSTD_PREFIX) \
+    X(SHM_REPLAY) \
+    X(VISIBILITY) \
+    X(GPU_LINK) \
+    X(GPU_REPAIR) \
+    X(SCROLL_GESTURES) \
+    X(H264) \
+    X(RGB8_REPLAY) \
+    X(KEYMAP)
+
 enum n2t_pixel_format {
     N2T_PIXEL_FORMAT_RGBA8 = 1,
     N2T_PIXEL_FORMAT_BGRA8 = 2,

@@ -2,6 +2,9 @@
 #include "version.h"
 #include "../../../gui/n2t_gui_defaults.h"
 #include "n2t_client.h"
+extern "C" {
+#include "n2t_video.h"
+}
 #include <fstream>
 #include <sstream>
 #include <memory>
@@ -145,6 +148,26 @@ void discovery(const fs::path &root)
     for (auto &path : {first, second, user, box.root / "n2t"})
         fs::create_directories(path);
     auto d = application(installed(), "board")["descriptor"];
+    REQUIRE(reserved("capabilities"));
+    fails([] { Options({"capabilities", "check"}); }, "expected capabilities");
+    fails([] { Options({"capabilities", "check", "bad host"}); }, "expected capabilities");
+    fails([] { Options({"--host", "dev", "capabilities"}); }, "expected capabilities");
+    auto caps = parse(Process({binary, "capabilities", "--json"}).capture("", 15));
+    REQUIRE(caps["runtime"]["egl_dmabuf_import"] == true);
+    for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT"})
+        REQUIRE(caps["wire"][key] == true);
+    for (auto key : {"egl_dmabuf_import", "wl_dmabuf", "wl_dmabuf_export", "gpu_link",
+                     "h264_encode", "h264_decode"})
+        REQUIRE(caps["runtime"][key].isBool());
+    auto basic = parse(Process({binary, "version", "--json"}).capture("", 5));
+    REQUIRE(basic["cli"] == N2T_CLI_VERSION);
+    REQUIRE(basic["protocol"] == to_string(N2T_VERSION_MAJOR) + "." + to_string(N2T_VERSION_MINOR));
+    REQUIRE(basic["gui"] == local_viewer("sdl")["descriptor"]["version"]);
+    REQUIRE(!basic.isMember("plugins") && !basic.isMember("ghostty_vt"));
+    REQUIRE(Process({binary.parent_path() / "n2t-server", "--version"}).capture("", 5) ==
+            "n2t-server " N2T_CLI_VERSION "\n");
+    REQUIRE(Process({binary, "version"}).capture("", 5).find("n2t " N2T_CLI_VERSION "\n") == 0);
+    fails([] { Options({"version", "extra"}); }, "unexpected argument");
     auto old = env("N2T_PLUGIN_PATH");
     set("N2T_PLUGIN_PATH", first);
     set("XDG_DATA_HOME", data);
@@ -184,6 +207,36 @@ void discovery(const fs::path &root)
         std::ofstream(file) << "#!/bin/sh\n" << body << "\n";
         check(chmod(file.c_str(), 0755));
     };
+    auto cli = box.root / "n2t-cli";
+    fs::copy_file(binary, cli);
+    for (auto app : {"n2t-term", "n2t-wl"})
+        script(box.root / app, R"(printf '%s\n' "${0##*/}" "$@")");
+    REQUIRE(Process({cli, "--connect", "me@dev", "term", "--session", "two words"}).capture("", 5)
+            == "n2t-term\n--connect\nssh://me@dev\n--session\ntwo words\n");
+    REQUIRE(Process({cli, "--connect=dev", "wl", "--", "app", "--host", "other"}).capture("", 5)
+            == "n2t-wl\n--connect\nssh://dev\n--\napp\n--host\nother\n");
+    for (string name : {"--host", "--connect"})
+        REQUIRE(Process({cli, "--connect", "dev", "term", "--session", name}).capture("", 5)
+                == "n2t-term\n--connect\nssh://dev\n--session\n" + name + "\n");
+    for (string uri : {"unix://", "tcp://dev:42", "ssh://dev", "ssh://::1", "ssh://user@::1",
+                       "ws://dev:80/path"})
+        REQUIRE(Process({cli, "--connect", uri, "term"}).capture("", 5)
+                == "n2t-term\n--connect\n" + uri + "\n");
+    {
+        Errors errors;
+        for (Args args : vector<Args>{{"--connect"}, {"--connect", "dev"}, {"--connect=", "term"},
+                                      {"--connect", "bad host", "term"}, {"--connect", "http://dev", "term"},
+                                      {"--connect", "ssh://::1 bad", "term"},
+                                      {"--connect", "ssh://user@-dev", "term"},
+                                      {"--connect", "ssh://::invalid", "term"},
+                                      {"--connect", "dev", "list"}, {"--connect", "dev", "wl", "--"},
+                                      {"--connect", "dev", "term", "--host", "other"},
+                                      {"--connect", "dev", "term", "--session", "--host", "--connect", "other"},
+                                      {"--connect", "dev", "term", "--connect=other"}}) {
+            args.insert(args.begin(), cli);
+            REQUIRE(wait_child(Process(args).spawn()) == 1);
+        }
+    }
     auto path = first / "script";
     script(path, "exit 42");
     Fd verified(check(open(path.c_str(), O_RDONLY | O_CLOEXEC)));
@@ -199,6 +252,26 @@ void discovery(const fs::path &root)
     d["id"] = "static";
     std::ofstream(first / "static.n2t.json") << dump(d);
     fs::create_symlink("static.n2t.json", first / "link.n2t.json");
+    script(first / "n2t-unprobed", fail);
+    auto all = parse(Process({binary, "version", "--all", "--json"}).capture("", 5));
+    REQUIRE(all["plugins"]["static"] == d["version"]);
+    REQUIRE(!all["plugins"].isMember("unprobed") && !fs::exists(marker));
+    auto many = root / "many";
+    fs::create_directory(many);
+    set("N2T_PLUGIN_PATH", many);
+    set("XDG_DATA_HOME", many);
+    for (int i = 0; i < 257; ++i) {
+        auto id = "app" + to_string(i);
+        d["id"] = id;
+        fs::create_hard_link(first / "n2t-static", many / ("n2t-" + id));
+        std::ofstream(many / (id + ".n2t.json")) << dump(d);
+    }
+    fails([] { versions(true); }, "incomplete plugin scan");
+    fs::remove(many / "app256.n2t.json");
+    REQUIRE(versions(true)["plugins"].size() == 256 && !fs::exists(marker));
+    set("XDG_DATA_HOME", data);
+    set("N2T_PLUGIN_PATH", first);
+    fs::remove(first / "n2t-unprobed");
     script(first / "n2t-hang", "sleep 30");
     script(first / "n2t-flood", "head -c 4097 /dev/zero >&2");
     script(first / "n2t-broken", "echo '{invalid}'");
@@ -698,6 +771,10 @@ string draw_text(const uint8_t *data, size_t len)
 
 int gui(Args args)
 {
+    if (args == Args{"--probe-dmabuf"}) {
+        std::cout << "import\n";
+        return 0;
+    }
     if (env("N2T_DESKTOP") != "0") {
         if (env("TEST_SIZE") == "1") {
             REQUIRE(args.size() == 6 && args[2] == "--height" && args[3] == "633" &&
@@ -1217,6 +1294,16 @@ void remote(bool config)
                   {"XDG_RUNTIME_DIR", runtime}};
         return trim(p.capture("", 15));
     };
+    auto info = parse(run({"--host", "me@dev", "version", "--json", "--all"}));
+    REQUIRE(info["cli"] == N2T_CLI_VERSION && info["gui"].isNull());
+    REQUIRE(info["plugins"].isMember("board") && !info["plugins"].isMember("sdl"));
+    auto caps = parse(run({"capabilities", "check", "me@dev", "--json"}));
+    REQUIRE(caps["host"] == "me@dev" && caps["available"]["DRAW_ZSTD"] == true);
+    for (auto key : {"SHM", "SHM_REPLAY", "GPU_LINK", "GPU_REPAIR"}) {
+        REQUIRE(caps["local"]["wire"][key] == true && caps["remote"]["wire"][key] == true);
+        REQUIRE(caps["available"][key] == false);
+    }
+    REQUIRE(run({"capabilities", "check", "me@dev"}).find("SSH") != string::npos);
     auto list = [&] { return parse(run({"list", "--host", "me@dev", "--json"}))["sessions"]; };
     auto launches = [&] {
         std::ifstream in(remote / "requests");
@@ -2812,6 +2899,32 @@ int main(int argc, char **argv)
         signal(SIGPIPE, SIG_IGN);
         Args args(argv + 1, argv + argc);
         auto name = fs::path(argv[0]).filename();
+#ifdef __linux__
+        if (args == Args{"capabilities", "--json"}) {
+            binary = self;
+            return command(args);
+        }
+        if (args == Args{"--check-video"}) {
+            if (!n2t_video_available()) {
+                std::cout << "missing\n";
+                return 0;
+            }
+            auto video = n2t_video_start();
+            REQUIRE(video);
+            unsigned char pixels[128 * 96 * 4];
+            memset(pixels, 255, sizeof pixels);
+            REQUIRE(!n2t_video_encode(video, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, sizeof pixels));
+            const void *packet;
+            size_t bytes;
+            int rc;
+            while (!(rc = n2t_video_finish(video, &packet, &bytes)))
+                readable(n2t_video_fd(video), 100);
+            REQUIRE(rc == 1 && bytes && n2t_video_is_idr(video));
+            n2t_video_stop(video);
+            std::cout << "working\n";
+            return 0;
+        }
+#endif
         if (args == Args{"--check-missing-logger"}) {
             struct stat err{}, null{};
             REQUIRE(!fstat(STDERR_FILENO, &err) && !stat("/dev/null", &null));

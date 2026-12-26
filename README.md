@@ -6,28 +6,13 @@ n2t puts terminals, Wayland/X11 apps and games in shareable tabs on Linux, local
 
 ## Quick start
 
-On a Linux desktop, open a terminal in a writable directory. You'll need `curl`, `sha256sum`, `tar` and `gzip`. This creates a fresh directory for the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) from `main`.
+On a Linux desktop, run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker.
 
 ```sh
-mkdir n2t-nightly && cd ./n2t-nightly &&
-base=https://github.com/hugoocoto/n2t/releases/download/nightly &&
-curl -fLO "$base/n2t" &&
-curl -fLO "$base/n2t.sha256" &&
-sha256sum -c n2t.sha256 &&
-chmod +x n2t &&
-./n2t term --name work
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t && chmod +x n2t && ./n2t
 ```
 
-Expect `n2t: OK`, then a window with a pinned terminal named **work**. The launcher downloads and verifies a matching app and runtime. If unavailable, it tries a [source build](docs/guide.md#building-from-source). If the checksum fails, stop and download both files again.
-
-1. In **work**, run `echo hello`. Press **Ctrl+Space**, release, then press **d** to detach. Leave the shell running.
-2. In your original terminal, still in `n2t-nightly`, reattach with
-
-```sh
-./n2t attach work
-```
-
-You should see `hello` above the prompt. Run `./n2t` without arguments to browse apps and sessions in the picker.
+To verify the launcher before running it, follow the [guide](docs/guide.md#quick-start). The launcher downloads and verifies a matching app and runtime. If unavailable, it tries a [source build](docs/guide.md#building-from-source).
 
 [![n2t demo showing a terminal, PDF, Helium, VLC, and Balatro in live tabs](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.webp)](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.mp4)
 
@@ -52,7 +37,7 @@ n2t server start
 **Phone (Termux)** — follow the [Termux setup](docs/guide.md#termux-and-headless-hosts), then leave this running.
 
 ```sh
-./n2t --headless --connect ssh://user@host --session phone
+./n2t --connect user@host term --session phone
 ```
 
 **Linux server (graphical desktop)** — open the shell running on your phone.

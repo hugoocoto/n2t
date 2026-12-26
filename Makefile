@@ -380,6 +380,9 @@ ifneq ($(OBSOLETE_PLUGINS),)
 endif
 n2t-tabs: $(PLUGIN_STAGE)/n2t-tabs $(PLUGIN_STAGE)/tabs.n2t.json
 include tools/cli/native/cli.mk
+$(OBJ_DIR)/server/main.o $(BUILD_DIR)/n2t-video: $(CLI_OBJ)/version.h
+$(OBJ_DIR)/server/main.o: private DEP_CFLAGS += -include $(CLI_OBJ)/version.h
+$(BUILD_DIR)/n2t-video: private VIDEO_FLAGS += -include $(CLI_OBJ)/version.h
 # Keep the absolute path in cli.mk's compiler definition a single shell argument.
 CLI_CFLAGS := $(subst \"$(abspath $(BUILD_DIR))\",'"$(abspath $(BUILD_DIR))"',$(CLI_CFLAGS))
 include tools/bench/native/bench.mk
@@ -532,7 +535,13 @@ $(TEST_DIR)/test_gui: $(filter-out %/n2t_config.o %/n2t_server_entry.o,$(SERVER_
 VIDEO_PKGS := libavcodec libavutil libswscale
 ifeq ($(shell $(PKG_CONFIG) --exists $(VIDEO_PKGS) && echo yes),yes)
 test: test-gui-video test-video
+ifeq ($(ANDROID_HOST)$(shell command -v zip >/dev/null && command -v unzip >/dev/null && echo yes),yes)
+test-cli-native: test-cli-native-video
 endif
+endif
+.PHONY: test-cli-native-video
+test-cli-native-video: $(TEST_DIR)/test_cli_native $(BUILD_DIR)/video-test/auto/n2t-video
+	bash tests/native/cli_video.sh $^
 .PHONY: n2t-video test-video test-gui-video
 n2t-video: $(PLUGIN_STAGE)/n2t-video
 $(PLUGIN_STAGE)/n2t-video: $(BUILD_DIR)/n2t-video

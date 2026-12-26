@@ -1649,6 +1649,19 @@ static int background_fps(const char *value) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--probe-dmabuf")) {
+#ifdef N2T_WL_HAVE_DMABUF
+        struct wl_display *probe = wl_display_create();
+        if (!probe) return 1;
+        n2t_wl_dmabuf *ctx = n2t_wl_dmabuf_init(probe, true);
+        if (ctx) {
+            puts(n2t_wl_dmabuf_probe_export(ctx) ? "export" : "import");
+            n2t_wl_dmabuf_destroy(ctx);
+        }
+        wl_display_destroy(probe);
+#endif
+        return 0;
+    }
     const char *stages = getenv("N2T_VIDEO_STAGES");
     trace_input = stages && !strcmp(stages, "1");
     const char *background = getenv("N2T_BACKGROUND_FPS");

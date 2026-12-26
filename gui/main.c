@@ -1368,6 +1368,17 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas");
 #else
     a->close_fd = -1;
+    if (argc == 2 && !strcmp(argv[1], "--probe-dmabuf")) {
+#ifdef N2T_GUI_GPU_LINK
+        if (SDL_Init(SDL_INIT_VIDEO)) {
+            SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "opengles2,opengl,software", SDL_HINT_DEFAULT);
+            if (SDL_CreateWindowAndRenderer("n2t", 64, 64, SDL_WINDOW_HIDDEN, &a->window, &a->sdl) &&
+                n2t_gui_gpu_supported(a->sdl))
+                puts("import");
+        }
+#endif
+        return SDL_APP_SUCCESS;
+    }
     if (n2t_gui_config_defaults(cfg) || n2t_gui_config_parse_args(cfg, argc, argv))
         return failure("configuration", -EINVAL);
     const char *path;

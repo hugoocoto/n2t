@@ -1,4 +1,11 @@
 #include "catalog.hpp"
+#include "version.h"
+#if __has_include(<ghostty/vt/version.h>)
+#include <ghostty/vt/version.h>
+#endif
+extern "C" {
+#include "n2t_video.h"
+}
 #include "../../../gui/n2t_gui_defaults.h"
 #include <dirent.h>
 #include <fstream>
@@ -304,7 +311,8 @@ vector<Root> roots(J &rows)
     }
     return result;
 }
-J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &cfg = defaults())
+J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &cfg = defaults(),
+           bool manifests_only = false)
 {
     double deadline = now() + 5;
     J rows = arr();
@@ -315,6 +323,8 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
             try {
                 enumerate(r, claims, rows, deadline);
             } catch (const exception &e) {
+                if (manifests_only)
+                    throw;
                 rows.append(
                     obj({{"tier", r.tier}, {"path", safe(r.path)}, {"reason", safe(e.what())}}));
             }
@@ -336,9 +346,9 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
     for (auto &[id, tiers] : claims)
         if (wanted.empty() || id == wanted)
             ids.push_back(id);
-    auto dir = directory("catalog");
+    auto dir = manifests_only ? "" : directory("catalog");
     auto cursor = dir + "/cursor";
-    if (wanted.empty()) {
+    if (!manifests_only && wanted.empty()) {
         try {
             auto next = str(read_private(cursor, 128));
             std::rotate(ids.begin(), std::lower_bound(ids.begin(), ids.end(), next), ids.end());
@@ -371,18 +381,31 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                         "shadowed; select with plugin_overrides[\"" + id + "\"] = \"" + t + "\"";
                     continue;
                 }
+                string identity = to_string(root->st.st_dev) + ":" +
+                                  to_string(root->st.st_ino) + "/" + t + "/" + pin;
+                Fd executable, sidecar;
                 try {
-                    string identity = to_string(root->st.st_dev) + ":" +
-                                      to_string(root->st.st_ino) + "/" + t + "/" + pin;
-                    auto executable = checked_file(*root, "n2t-" + id, true, identity);
-                    Fd sidecar;
+                    executable = checked_file(*root, "n2t-" + id, true, identity);
                     row["source"] = "manifest";
                     try {
                         sidecar = checked_file(*root, id + ".n2t.json", false, identity);
                     } catch (const std::system_error &e) {
                         if (e.code().value() != ENOENT)
                             throw;
+                        if (manifests_only)
+                            continue;
                         row["source"] = "probe";
+                    }
+                } catch (const exception &e) {
+                    row["reason"] = safe(e.what());
+                    continue;
+                }
+                if (manifests_only && (++reads > 256 || now() >= deadline))
+                    throw runtime_error("incomplete plugin scan");
+                try {
+                    if (manifests_only) {
+                        row["descriptor"] = descriptor(manifest(sidecar), id);
+                        continue;
                     }
                     auto key = digest(path + identity);
                     string cache = dir + "/" + digest(path);
@@ -427,6 +450,10 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                 }
             }
     }
+    if (manifests_only && now() >= deadline)
+        throw runtime_error("incomplete plugin scan");
+    if (manifests_only)
+        return rows;
     if (wanted.empty()) {
         publish(cursor, deferred);
         for (auto &k : cfg.getMemberNames()) {
@@ -469,6 +496,62 @@ string problem(const J &rows, string id)
     return result;
 }
 } // namespace
+
+static J helper_version(string name, int fd)
+{
+    Process p({name, "--version"});
+    p.executable = fd;
+    try {
+        auto output = trim(p.capture("", 2));
+        auto prefix = fs::path(name).filename().string() + " ";
+        if (output.rfind(prefix, 0) == 0 && printable(output))
+            return output.substr(prefix.size());
+    } catch (const exception &) {
+        // Older helpers may not support --version.
+    }
+    return {};
+}
+
+J versions(bool all)
+{
+    J result = obj({{"cli", N2T_CLI_VERSION},
+                    {"protocol", to_string(N2T_VERSION_MAJOR) + "." + to_string(N2T_VERSION_MINOR)},
+                    {"gui", J()}, {"video", J()}, {"server", J()}});
+    try {
+        struct stat st{};
+        check(stat(binary.c_str(), &st));
+        Root root{binary.parent_path(), "standard", st.st_uid, Fd(), true};
+        open_root(root);
+        string identity;
+        auto server = checked_file(root, "n2t-server", true, identity);
+        result["server"] = helper_version("n2t-server", server);
+    } catch (const exception &) {
+        // The standalone server is optional.
+    }
+#ifdef __linux__
+    char path[PATH_MAX];
+    Fd video(n2t_video_open_helper(path, sizeof path));
+    if (video >= 0)
+        result["video"] = helper_version(path, video);
+#endif
+    if (all) {
+        result["plugins"] = obj();
+#ifdef GHOSTTY_VT_VERSION
+        result["ghostty_vt"] = GHOSTTY_VT_VERSION;
+#endif
+    }
+    for (const auto &row : discover(all ? "" : "sdl", nullptr, "", defaults(), true)) {
+        if (!row.isMember("descriptor"))
+            continue;
+        auto id = str(row["id"]);
+        auto &d = row["descriptor"];
+        if (id == "sdl" && d["roles"][0] == "viewer")
+            result["gui"] = d["version"];
+        if (all)
+            result["plugins"][id] = d["version"];
+    }
+    return result;
+}
 
 bool desktop_viewer(const J &viewer)
 {

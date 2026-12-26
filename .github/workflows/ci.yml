@@ -17,7 +17,10 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,6 +43,7 @@ jobs:
           done
 
       - name: Verify executable ZIP
+        if: runner.arch == 'X64'
         run: make package && unzip -tq ./n2t
 
   linux-video:
@@ -76,7 +80,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compile headless apps and portable tests
+      - name: Build headless apps and run portable tests
         run: |
           docker run --rm --security-opt seccomp:unconfined \
             -v "$GITHUB_WORKSPACE:/src:ro" termux/termux-docker:x86_64 \
@@ -86,7 +90,31 @@ jobs:
                 clang make pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
               cp -R /src/* /src/.release-please-manifest.json .
               make -j4 CC=clang CXX=clang++ GHOSTTY="$PREFIX" headless-apps "$@"
+              for test in "$@"; do
+                echo "Running $test"
+                "$test"
+              done
             ' bash $PORTABLE_TESTS
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: "15.1"
+          envs: PORTABLE_TESTS
+          usesh: true
+          prepare: pkg install -y gmake pkgconf lua54 liblz4 zstd libsodium jsoncpp
+          run: |
+            set -eu
+            gmake -j4 CXX=c++ core $PORTABLE_TESTS
+            for test in $PORTABLE_TESTS; do
+              echo "Running $test"
+              "$test"
+            done
 
   macos:
     runs-on: macos-latest
@@ -94,17 +122,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: true
 
       - name: Install build dependencies
         run: |
-          brew install make pkg-config lua lz4 zstd libsodium jsoncpp
+          brew install make pkg-config lua lz4 zstd libsodium jsoncpp libpng sdl3 sdl3_ttf fontconfig zig@0.17
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix zig@0.17)/bin" >> "$GITHUB_PATH"
           echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
 
-      - name: Build core and run portable tests
+      - name: Build apps and run portable, terminal and GUI tests
+        env:
+          SDL_VIDEODRIVER: dummy
         run: |
-          make -j4 core $PORTABLE_TESTS
-          for test in $PORTABLE_TESTS; do
+          tests="$PORTABLE_TESTS tests/bin/test_vt_backend tests/bin/test_gui tests/bin/test_picker"
+          make -j4 headless-apps build/n2t-gui build/n2t-picker $tests tests/bin/test_term
+          for test in $tests; do
             echo "Running $test"
             "$test"
           done
+          tests/bin/test_term build/n2t-term

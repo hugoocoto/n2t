@@ -187,6 +187,13 @@ html { scroll-padding-top: 114px; }
   gap: 10px;
 }
 .showcase-title strong { color: var(--text-strong); }
+.showcase-media { margin: 0; }
+.showcase-link { font-family: var(--mono); font-size: 13.5px; color: var(--accent); }
+.showcase-link:hover { text-decoration: underline; }
+.demo-video { display: block; width: 100%; height: auto; background: var(--bg-deep); }
+.remote-cmds { margin-top: 28px; }
+.remote-cmds .code-block { padding: 14px; background: var(--bg-deep); border: 1px solid var(--border); font-size: 13px; }
+.sec-sub a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .mode-tabs { display: flex; gap: 6px; width: 100%; }
 .mode-btn span { display: block; font-size: 11px; }
 .mode-btn {

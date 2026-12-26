@@ -20,6 +20,7 @@ int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, n2t_wl_buffer *buffer, int x, int y, 
                        uint32_t *dst_rgba, int dst_stride_px, bool *opaque);
 #ifdef N2T_WL_HAVE_DMABUF
 #include "n2t_gpu_link.h"
+bool n2t_wl_dmabuf_probe_export(n2t_wl_dmabuf *ctx);
 
 typedef struct {
     unsigned long long commit, start, finish, done, send, callbacks;

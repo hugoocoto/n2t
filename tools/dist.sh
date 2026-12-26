@@ -171,12 +171,14 @@ cache_directory() {
 }
 
 build_video() {
-    unzip -q "$0" n2t-source/video/main.c n2t-source/libn2t/n2t_video.h \
+    unzip -q "$0" n2t-source/.release-please-manifest.json n2t-source/video/main.c n2t-source/libn2t/n2t_video.h \
         n2t-source/libn2t/n2t_video_internal.h n2t-source/protocol/n2t_proto.h -d "$stage"
     src=$stage/n2t-source
     flags=$("${PKG_CONFIG:-pkg-config}" --cflags --libs libavcodec libavutil libswscale) ||
         binary_error "install pkg-config and libavcodec, libavutil and libswscale development files"
-    "${CC:-cc}" -O2 -I"$src/libn2t" -I"$src/protocol" "$src/video/main.c" -o "$stage/output" $flags
+    release=$(awk -F'"' '$2 == "." {print $4}' "$src/.release-please-manifest.json")
+    test -n "$release" || binary_error "missing video release version"
+    "${CC:-cc}" -O2 -DN2T_CLI_VERSION=\""$release"\" -I"$src/libn2t" -I"$src/protocol" "$src/video/main.c" -o "$stage/output" $flags
 }
 
 optional_installed() {
@@ -233,12 +235,24 @@ fi
 if [ "${N2T_HEADLESS:-}" = 1 ] || [ "$os" = Android ]; then
     target=term
 fi
+case "${1:-}" in
+    --connect=*) destination=${1#*=}; shift; set -- --connect "$destination" "$@" ;;
+esac
+if [ "${1:-}" = --connect ]; then
+    if [ "${3:-}" = term ]; then
+        target=term
+    elif [ "$target" = term ]; then
+        # Older headless launchers accepted terminal flags without the app name.
+        case "${3:-}" in
+            ''|-*) destination=${2:-}; shift; [ "$#" -eq 0 ] || shift
+                   set -- --connect "$destination" term "$@" ;;
+            *) echo 'n2t: headless --connect requires term' >&2; exit 2 ;;
+        esac
+    fi
+fi
 if [ "$target" = term ]; then
     CACHE=$CACHE-term
     [ "$#" -eq 0 ] && set -- --help
-    case "$1" in
-        --connect|--connect=*) app=n2t-term ;;
-    esac
 fi
 install_help() {
     echo 'usage: n2t install NAME

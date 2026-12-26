@@ -13,10 +13,10 @@ Follow the [Linux desktop walkthrough](../README.md#quick-start) for the rolling
 If you downloaded `n2t` and `n2t.sha256` manually from the same release, run this in the directory containing both files. The checksum names `n2t` relative to your working directory.
 
 ```sh
-sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t term --name work
+sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t
 ```
 
-After `n2t: OK`, the launcher prepares the app and opens **work**. Run `echo hello` there. Press **Ctrl+Space**, release, then press **d**. Back in the download directory, run `./n2t attach work` to see the same shell and output. Exiting the shell ends the session. Bare `./n2t` opens the desktop picker.
+After `n2t: OK`, the launcher prepares the app and opens the desktop picker.
 
 Examples below use `n2t` for a CLI on your PATH. Use `./n2t` in the download directory or `build/n2t` from a checkout.
 
@@ -112,9 +112,6 @@ The CLI uses the `lua` executable for optional configuration. The native picker 
 ```sh
 make -j4 programs
 build/n2t
-build/n2t term --name work
-build/n2t list
-build/n2t attach work
 ```
 
 Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL viewer starts in **All**. Choose an app or session to open it in the same window. Run `n2t APP --help` for launch arguments.
@@ -252,6 +249,18 @@ The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman
 On Linux, `n2t-image`, `n2t-pdf`, the server-facing `n2t-picker`, `n2t-tabs` and `n2t-commands` restrict themselves with the Landlock LSM after opening startup resources. They use the kernel’s Landlock ABI to restrict filesystem access, TCP bind and connect (ABI 4+), abstract Unix sockets (6+), pathname Unix sockets (9+) and UDP bind, connect and send (10+). Existing connections remain usable. Unsupported systems skip Landlock.
 
 Image and PDF prompts allow file reads until you select a file. PDF can retain read access to that file for live reload.
+
+### Component versions
+
+Run `./n2t --version` for the one-line CLI build or `./n2t version` for the CLI, protocol, standalone server, SDL GUI and video helper versions. Add `--all` for plugin versions and the Ghostty VT header version when available at compile time. GUI and plugin versions come from validated manifests. This command never launches a viewer or probes a plugin.
+
+Use `./n2t --host me@dev version --all --json` to inspect the remote installation over SSH. JSON uses `null` for unavailable components and maps plugin IDs to versions under `plugins`. Plugins without manifests are omitted.
+
+### Capabilities
+
+Run `./n2t capabilities` to see which features the build understands on the wire (`wire`) and which graphics and video features work in the current environment (`runtime`). Add `--json` for scripts.
+
+`./n2t capabilities check me@dev` compares both hosts. The SSH column (`available` in JSON) estimates what a session can use. SSH excludes shared memory and GPU links. H.264 requires remote encoding and local decoding. Each session negotiates its actual features when it connects.
 
 ### Reporting a bug
 
@@ -424,10 +433,12 @@ Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host.
 To display a shell from Termux or another host on your laptop, enable SSH on the laptop, put `n2t` on its noninteractive PATH and run `n2t server start` there. SSH runs `n2t bridge` on the laptop to relay data to the local server socket. On the sending host, install OpenSSH (`pkg install openssh` on Termux) and run the following command.
 
 ```sh
-n2t-term --connect ssh://user@host
+n2t --connect user@host term --session phone
 ```
 
-Use `build/n2t-term` from a checkout or `./n2t --headless --connect ssh://user@host` with the executable ZIP. In an interactive terminal, SSH can prompt for a host key and password or passphrase without a preconfigured key or SSH profile. Verify the fingerprint before accepting. Keep the command running and attach to the session on the laptop. The shell runs on the sending host.
+Use `host` for your default SSH login or supply a full `ssh://`, `unix://`, `tcp://` or `ws://` URI. The launcher selects the terminal build automatically. The older `./n2t --headless --connect ssh://user@host --session phone` still works. With a desktop build that includes Wayland, use `n2t --connect host wl -- COMMAND` to display a local Wayland app on the server.
+
+In an interactive terminal, SSH can prompt for a host key and password or passphrase without a preconfigured key or SSH profile. Verify the fingerprint before accepting. Keep the command running and run `n2t attach phone` on the laptop. The shell runs on the sending host.
 
 Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
 

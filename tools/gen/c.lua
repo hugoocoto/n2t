@@ -134,6 +134,12 @@ extern "C" {
             h("    N2T_"..e.prefix.."_"..item.name.." = "..item.opcode..",")
         end
         h("};\n")
+        if e.name=="cap" then
+            h("#define N2T_FOR_EACH_CAP(X) \\")
+            for i,item in ipairs(e.entries) do
+                h("    X("..item.name..")"..(i<#e.entries and " \\" or "\n"))
+            end
+        end
     end
     local sig="const char *n2t_opcode_name(uint16_t opcode)"
     h(sig..";\n")

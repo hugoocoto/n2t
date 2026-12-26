@@ -48,7 +48,8 @@ static struct {
     bool use_shm, busy, closed, pointer_inside, focused, throttle, hidden, paused;
 } web = {.buffer = {.fd = -1}, .tile_pixels = WEB_TILE * WEB_TILE, .bg_fps = 2, .throttle = true};
 
-static volatile sig_atomic_t stopping;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handler requires lock-free atomic_int");
+static atomic_int stopping;
 
 static void stop(int sig)
 {

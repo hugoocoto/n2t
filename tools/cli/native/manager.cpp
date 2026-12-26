@@ -1494,6 +1494,13 @@ static void hold_ssh_lease(const string &host, const J &result)
 
 J request(string host, string op, J kw, bool rpc)
 {
+    if (op == "capabilities")
+        return host.empty() ? capabilities() : remote_request(host, obj({{"op", op}}), 20);
+    if (op == "version") {
+        bool all = kw["all"] == true;
+        return host.empty() ? versions(all)
+                            : remote_request(host, obj({{"op", op}, {"all", all}}), 15);
+    }
     if (!has(operations, op))
         throw runtime_error("unknown manager operation: " + op);
     bool closing = op == "present" && kw["close"] == true;

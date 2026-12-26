@@ -8,6 +8,9 @@ typedef struct n2t_video n2t_video;
 /* Trusted sibling or release cache helper with default child handling. */
 int n2t_video_available(void);
 
+/* Return a caller-owned executable fd and optionally its path, or -1. */
+int n2t_video_open_helper(char *path, size_t capacity);
+
 /* Start one n2t-video per session. Caller owns SIGCHLD for this
  * child (no automatic or external reaping). NULL on setup failure. Missing
  * helper or codec can also fail asynchronously. Requires Linux pidfd support

@@ -19,7 +19,8 @@
 
 static int fd_count(void)
 {
-    DIR *d = opendir("/proc/self/fd");
+    DIR *d = opendir("/dev/fd");
+    if (!d) d = opendir("/proc/self/fd");
     assert(d);
     int count = 0;
     while (readdir(d)) count++;
@@ -451,10 +452,11 @@ static void selection_repaint_test(bool foot)
 
 static void live_config_test(void)
 {
-    FILE *f = tmpfile();
+    char path[] = "/tmp/n2t-live-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w+");
     assert(f);
-    char path[64];
-    snprintf(path, sizeof path, "/proc/self/fd/%d", fileno(f));
     struct stat last = {0};
     n2t_live_config cfg;
     assert(fputs("N2T_THEME=bg=112233ff\nN2T_TERM_SELECTION=\nN2T_TERM_FONT_PATH=/a b=c\n"
@@ -472,6 +474,7 @@ static void live_config_test(void)
     assert(!ftruncate(fileno(f), 0) && n2t_live_read(path, &last, &cfg));
     assert(!cfg.theme && !cfg.font_path && !cfg.selection);
     assert(!fclose(f));
+    assert(!unlink(path));
 }
 
 static void theme_frame_test(void)
@@ -1225,7 +1228,12 @@ static void mode_test(void)
     pid_t pid = n2t_term_pid(t);
     screen s = {0};
     until(t, &s, "READY");
-    assert(s.clip && !s.cwd && !strcmp(n2t_term_cwd(t), "/tmp"));
+    assert(s.clip && !s.cwd);
+#ifdef __linux__
+    assert(!strcmp(n2t_term_cwd(t), "/tmp"));
+#else
+    assert(!strcmp(n2t_term_cwd(t), "/"));
+#endif
     assert(!n2t_term_handle_focus(t, true));
     assert(!n2t_term_handle_focus(t, false));
     assert(!n2t_term_paste(t, "x", 1));

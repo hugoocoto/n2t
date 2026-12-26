@@ -13,7 +13,7 @@ bool reserved(const string &id)
 {
     return has({"server", "gui", "list", "attach", "detach", "stop", "pin", "unpin", "toggle",
                 "rename", "connect", "picker", "help", "version", "plugins", "shutdown", "continue",
-                "bridge", "raw", "config"},
+                "bridge", "raw", "config", "capabilities"},
                id);
 }
 
@@ -156,7 +156,7 @@ string usage(const J &d)
     for (auto &a : d["arguments"]) {
         auto name = str(a["name"]), upper = name;
         for (char &c : upper)
-            c = toupper(c);
+            c = toupper((unsigned char)c);
         string syntax;
         if (flag(a, "positional"))
             syntax = upper;

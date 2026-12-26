@@ -117,7 +117,7 @@ static int cached_helper(int dir, const char *path)
     return -1;
 }
 
-static int open_helper(void)
+int n2t_video_open_helper(char *out, size_t capacity)
 {
     struct sigaction action;
     if (sigaction(SIGCHLD, NULL, &action) || action.sa_handler != SIG_DFL || (action.sa_flags & SA_NOCLDWAIT))
@@ -146,12 +146,20 @@ static int open_helper(void)
         close(fd);
         return -1;
     }
+    if (out) {
+        n = readlink(path, out, capacity);
+        if (n <= 0 || (size_t)n >= capacity) {
+            close(fd);
+            return -1;
+        }
+        out[n] = 0;
+    }
     return fd;
 }
 
 int n2t_video_available(void)
 {
-    int fd = open_helper();
+    int fd = n2t_video_open_helper(NULL, 0);
     if (fd < 0) return 0;
     close(fd);
     return 1;
@@ -221,7 +229,7 @@ static int cloexec_from_six(void)
 int n2t_video_reset(n2t_video *v)
 {
     shutdown_video(v);
-    int helper = open_helper();
+    int helper = n2t_video_open_helper(NULL, 0);
     if (helper < 0) return -1;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair)) {

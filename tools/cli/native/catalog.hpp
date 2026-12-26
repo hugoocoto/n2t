@@ -11,6 +11,7 @@ Args split_options(string);
 void launch_settings(J &settings, const J &cfg, const string &id);
 void app_env(Env &vars, const J &cfg, const string &program);
 J launch_arguments(const J &row, const J &plugin, const Args &, Env &);
+J versions(bool all);
 J discover_apps(string priority, const J &cfg);
 J catalog_page(const J &, J rows = {});
 J catalog(Call, string id = "");
