@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #ifdef __GLIBC_PREREQ
 #if __GLIBC_PREREQ(2, 33)
 #include <malloc.h>
@@ -249,15 +250,24 @@ static void test_shared_pixels(void)
 
 static unsigned fd_count(void)
 {
-    DIR *dir = opendir("/dev/fd");
-    CHECK(dir);
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        unsigned count = 0;
+        errno = 0;
+        for (struct dirent *entry; (entry = readdir(dir));)
+            if (entry->d_name[0] != '.')
+                ++count;
+        CHECK(errno == 0);
+        CHECK(closedir(dir) == 0);
+        return count;
+    }
+    struct rlimit lim;
+    int max = getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < 4096
+              ? (int)lim.rlim_cur : 4096;
     unsigned count = 0;
-    errno = 0;
-    for (struct dirent *entry; (entry = readdir(dir));)
-        if (entry->d_name[0] != '.')
+    for (int fd = 0; fd < max; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF)
             ++count;
-    CHECK(errno == 0);
-    CHECK(closedir(dir) == 0);
     return count;
 }
 

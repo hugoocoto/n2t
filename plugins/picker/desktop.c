@@ -8,6 +8,9 @@
 #include <math.h>
 #include "../tabs/launch_defaults.h"
 #include <errno.h>
+#ifndef EREMOTEIO
+#define EREMOTEIO EIO
+#endif
 #include <poll.h>
 #include <sodium.h>
 #include <stdio.h>

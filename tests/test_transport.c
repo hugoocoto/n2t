@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,14 +31,23 @@
 
 static int fd_count(void)
 {
-    DIR *dir = opendir("/dev/fd");
-    CHECK(dir);
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int count = 0;
+        errno = 0;
+        while (readdir(dir))
+            ++count;
+        CHECK(errno == 0);
+        CHECK(closedir(dir) == 0);
+        return count;
+    }
+    struct rlimit lim;
+    int max = getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < 4096
+              ? (int)lim.rlim_cur : 4096;
     int count = 0;
-    errno = 0;
-    while (readdir(dir))
-        ++count;
-    CHECK(errno == 0);
-    CHECK(closedir(dir) == 0);
+    for (int fd = 0; fd < max; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF)
+            ++count;
     return count;
 }
 

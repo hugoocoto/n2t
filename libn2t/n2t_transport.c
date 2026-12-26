@@ -948,12 +948,43 @@ static int ssh_master(char *host, char *option)
     return ssh_run(master + 2, 0, NULL);
 }
 
+#ifdef __ANDROID__
+static int has_path_exec(const char *name)
+{
+    const char *env = getenv("PATH");
+    if (!env) env = "/bin:/usr/bin";
+    for (const char *p = env;; ) {
+        const char *sep = strchr(p, ':');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        const char *dir = len ? p : ".";
+        size_t dlen = len ? len : 1, nlen = strlen(name);
+        if (dlen + 1 + nlen < 4096) {
+            char buf[4096];
+            memcpy(buf, dir, dlen);
+            buf[dlen] = '/';
+            memcpy(buf + dlen + 1, name, nlen + 1);
+            struct stat st;
+            if (stat(buf, &st) == 0 && S_ISREG(st.st_mode) && access(buf, X_OK) == 0)
+                return 1;
+        }
+        if (!sep) return 0;
+        p = sep + 1;
+    }
+}
+#endif
+
 n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
 {
     if (!host || !*host || !remote_cmd || !*remote_cmd) {
         errno = EINVAL;
         return NULL;
     }
+#ifdef __ANDROID__
+    if (!has_path_exec("ssh")) {
+        errno = ENOENT;
+        return NULL;
+    }
+#endif
     char *argv[12] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
     char option[N2T_SOCKET_PATH_CAP];
