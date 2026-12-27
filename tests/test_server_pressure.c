@@ -285,48 +285,137 @@ static void test_video_admission(void)
     n2t_server server = {0};
     client c = {.server = &server};
     uint8_t pixels[128 * 96 * 4];
+    uint8_t dummy_draw[4] = {0};
     n2t_surface f = {.width = 128, .height = 96, .committed.rgba = pixels};
     view v = {.stream = 1, .surface = &f};
     memset(pixels, 255, sizeof pixels);
     uint8_t base[sizeof pixels];
     memcpy(base, pixels, sizeof base);
     replay_delta delta = {.base = base};
+
+    /* Separate ineligible frames from eligible frames with narrow, partial or broad motion. */
+    f.committed.rgba = NULL;
+    video_frame_info info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "no_rgba") && !info.changed);
+    f.committed.rgba = pixels;
+    f.committed.draw_payload = dummy_draw;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "draw") && !info.changed);
+    f.committed.draw_payload = NULL;
+    f.width = 129;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "odd_size") && !info.changed);
+    f.width = 128;
+    f.height = 97;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "odd_size") && !info.changed);
+    f.height = 96;
+    f.width = 126;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_small") && !info.changed);
+    f.width = 4098;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_large") && !info.changed);
+    f.width = 4096;
+    f.height = 2162;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "too_large") && !info.changed);
+    f.width = 128;
+    f.height = 96;
+    delta.base = NULL;
+    info = inspect_video_frame(&f, &delta);
+    CHECK(!info.eligible && !strcmp(info.reason, "no_base") && !info.changed);
+    delta.base = base;
+
+    /* Static content and single row edits stay narrow and never enter video. */
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "narrow") && !info.changed);
+    memset(base, 0, 128 * 6 * 4);
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "narrow") && info.changed == 16);
     memset(base, 0, sizeof base / 4);
-    CHECK(!broad_motion(&f, &delta));
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "partial") && info.changed == 64);
     memset(base, 0, sizeof base / 2);
-    CHECK(broad_motion(&f, &delta));
+    info = inspect_video_frame(&f, &delta);
+    CHECK(info.eligible && !strcmp(info.reason, "broad") && info.changed == 128);
+
+    /* Fast links stay exact for both broad and partial motion. */
     v.attachment = &v.credit;
     v.credit.max_in_flight = 2;
     v.count = 1;
     for (int i = 0; i < 10; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, i & 1, VIDEO_QUEUE_BYTES - 1));
     v.count = 2;
-    CHECK(!video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0));
+    CHECK(v.blocked == 1);
+    v.count = WINDOW;
+    v.credit.max_in_flight = WINDOW + 1;
+    CHECK(video_pressure_motion(&c, &v, true, 0));
+    v.credit.max_in_flight = 2;
+    v.count = 0;
+    CHECK(!video_pressure_motion(&c, &v, true, VIDEO_QUEUE_BYTES));
+    CHECK(!v.blocked);
     v.count = 1;
-    CHECK(!video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0));
+
+    /* Crypto queue accounting crosses VIDEO_QUEUE_BYTES cleanly. */
     c.kind = N2T_CONN_CRYPTO;
-    c.output.len = HIGH_WATER - 100;
+    c.output.len = VIDEO_QUEUE_BYTES - 100 - N2T_CRYPTO_OVERHEAD;
     c.writer.buf.len = 100;
-    CHECK(!video_pressure(&c, &v));
-    CHECK(video_pressure(&c, &v));
+    CHECK(replay_queued(&c) == VIDEO_QUEUE_BYTES);
+    CHECK(!video_pressure_motion(&c, &v, true, replay_queued(&c)));
+    CHECK(video_pressure_motion(&c, &v, true, replay_queued(&c)));
     pixels[sizeof pixels - 1] = 254;
     prepare_video(&c, &v);
     CHECK(!video_starts && !v.encoder && !v.motion);
     pixels[sizeof pixels - 1] = 255;
-    v.count = 0;
+
+    /* Partial motion requires four sustained moving frames plus real delivery pressure. */
+    c.kind = N2T_CONN_RAW;
     c.output.len = c.writer.buf.len = 0;
+    v.retry_at = 0;
+    v.count = 2;
+    for (int i = 0; i < 3; ++i)
+        CHECK(!video_pressure_motion(&c, &v, false, 0));
+    CHECK(video_pressure_motion(&c, &v, false, 0));
+
+    /* Two partial updates and a broad one still need a fourth moving frame. */
+    stop_video(&c, &v);
+    CHECK(!video_pressure_motion(&c, &v, false, 0));
+    CHECK(!video_pressure_motion(&c, &v, false, 0));
+    CHECK(!video_pressure_motion(&c, &v, true, 0));
+    CHECK(video_pressure_motion(&c, &v, true, 0));
+
+    /* An idle gap resets partial motion before admission. */
+    v.count = 1;
+    stop_video(&c, &v);
+    for (int i = 0; i < 3; ++i)
+        CHECK(!video_pressure_motion(&c, &v, false, VIDEO_QUEUE_BYTES));
+    test_ms += VIDEO_IDLE_MS;
+    CHECK(!video_pressure_motion(&c, &v, false, VIDEO_QUEUE_BYTES));
+    CHECK(v.motion == 1 && v.blocked == 1);
+
+    /* Unfinished raster replay contributes to frame age and admission after backoff. */
+    stop_video(&c, &v);
+    v.count = 0;
     v.replay_seq = 1;
+    v.replay_started_at = test_ms - 80;
+    CHECK(exact_frame_age(&v, test_ms) == 80);
+    backoff_video(&c, &v);
     for (int i = 1; i <= 3; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, true, 0));
     int64_t start = test_ms;
     test_ms = v.retry_at;
-    CHECK(!video_pressure(&c, &v));
-    CHECK(!video_pressure(&c, &v));
-    CHECK(video_pressure(&c, &v));
+    CHECK(!video_pressure_motion(&c, &v, true, 0));
+    CHECK(!video_pressure_motion(&c, &v, true, 0));
+    CHECK(video_pressure_motion(&c, &v, true, 0));
     prepare_video(&c, &v);
     CHECK(video_starts == 1 && !v.encoder && !v.motion && !server.encoders);
     for (int i = 0; i < 3; ++i)
-        CHECK(!video_pressure(&c, &v));
+        CHECK(!video_pressure_motion(&c, &v, true, 0));
+    v.replay_seq = 0;
+    v.replay_started_at = 0;
     test_ms = start;
     v.encoding = 3;
     v.encode_at = v.motion_at = test_ms;
@@ -503,6 +592,59 @@ static void test_timed_overlap(void)
     }
     test_ms = start;
     n2t_sharing_free(&r.sharing);
+}
+
+static void test_video_rtt(void)
+{
+    n2t_server server = {0};
+    n2t_surface f = {.surface_id = 1, .width = 128, .height = 96};
+    owned node = {.surface = &f};
+    room r = {.server = &server, .surfaces = &node};
+    n2t_attachment a = {.max_in_flight = 2};
+    view v = {.stream = 1, .room = &r, .surface = &f, .attachment = &a};
+    client c = {.server = &server, .id = 2, .ready = true, .views = &v, .limit = HIGH_WATER,
+                .caps = N2T_CAP_H264 | N2T_CAP_RASTER_TILE | N2T_CAP_REMOTE_REPLAY};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_sharing_set_client(&r.sharing, c.id, N2T_CLIENT_ROLE_VIEWER, 0, 1));
+    CHECK(!n2t_sharing_attach(&r.sharing, 1, c.id));
+    CHECK(!n2t_sharing_set_focus(&r.sharing, 1, c.id, 1));
+    uint8_t base[128 * 96 * 4];
+    replay_delta delta = {.base = base};
+    f.committed.rgba = n2t_pixels_alloc(sizeof base);
+    CHECK(f.committed.rgba);
+    memset(f.committed.rgba, 255, sizeof base);
+
+    /* Drain every frame immediately, but leave one ACK outstanding for 50 ms. */
+    int64_t start = test_ms;
+    FILE *trace = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(trace && saved >= 0);
+    for (unsigned seq = 1; seq <= 5; ++seq) {
+        f.committed_seq = seq;
+        memcpy(base, f.committed.rgba, sizeof base);
+        for (size_t i = 0; i < sizeof base / 4; i += 4)
+            f.committed.rgba[i] = seq;
+        c.trace_video = seq == 5;
+        if (c.trace_video) CHECK(dup2(fileno(trace), STDERR_FILENO) >= 0);
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        if (c.trace_video) CHECK(dup2(saved, STDERR_FILENO) >= 0);
+        CHECK(!v.blocked && !v.encoder && v.count && v.sent[v.count - 1] == seq);
+        n2t_buf_clear(&c.writer.buf);
+        if (seq > 1) CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq - 1, 2}));
+        test_ms += 50;
+    }
+    close(saved);
+    rewind(trace);
+    char line[256];
+    CHECK(fgets(line, sizeof line, trace));
+    CHECK(strstr(line, "n2t-select stream=1 seq=5 writer=1 broad=0 motion=4 blocked=0 "
+                       "pressure=0 prepare=0 eligible=1 reason=partial changed=64 "
+                       "size=128x96 queue=0 age=50 "));
+    fclose(trace);
+    test_ms = start;
+    n2t_pixels_release(f.committed.rgba);
+    n2t_sharing_free(&r.sharing);
+    n2t_frame_writer_free(&c.writer);
 }
 
 static void test_video_recovery(void)
@@ -1841,6 +1983,7 @@ int main(void)
     test_video_admission();
     test_video_overlap();
     test_timed_overlap();
+    test_video_rtt();
     test_video_recovery();
     test_retired_video();
 #endif
