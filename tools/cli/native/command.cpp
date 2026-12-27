@@ -715,6 +715,8 @@ static void connect_app(Args args)
             path = binary.parent_path() / "n2t-wl";
     } else {
         for (size_t i = 3; i < args.size(); ++i) {
+            if (args[i] == "--")
+                break;
             if (args[i] == "--session")
                 ++i;
             else if (has({"--connect", "--host"}, args[i].substr(0, args[i].find('='))))

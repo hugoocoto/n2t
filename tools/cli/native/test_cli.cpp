@@ -217,6 +217,10 @@ void discovery(const fs::path &root)
             == "n2t-term\n--connect\nssh://me@dev\n--session\ntwo words\n");
     REQUIRE(Process({cli, "--connect=dev", "wl", "--", "app", "--host", "other"}).capture("", 5)
             == "n2t-wl\n--connect\nssh://dev\n--\napp\n--host\nother\n");
+    REQUIRE(Process({cli, "--connect=dev", "term", "--", "app", "--host", "other", "--connect=alt"}).capture("", 5)
+            == "n2t-term\n--connect\nssh://dev\n--\napp\n--host\nother\n--connect=alt\n");
+    REQUIRE(Process({cli, "--connect", "dev", "term", "--session", "work", "--", "n2t", "--host", "other", "list"}).capture("", 5)
+            == "n2t-term\n--connect\nssh://dev\n--session\nwork\n--\nn2t\n--host\nother\nlist\n");
     for (string name : {"--host", "--connect"})
         REQUIRE(Process({cli, "--connect", "dev", "term", "--session", name}).capture("", 5)
                 == "n2t-term\n--connect\nssh://dev\n--session\n" + name + "\n");
