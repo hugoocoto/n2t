@@ -200,6 +200,20 @@ static void test_draw(void)
     text = capture(&v, 7);
     assert(!writable(&v) && strstr(text, "Graphical surface"));
     free(text);
+    /* Single byte invalid UTF-8 and raw 8 bit C1 controls must sanitize to '?'. */
+    const n2t_string unsafe[] = {
+        {"\x9b", 1}, {"\x9d", 1}, {"\x80", 1}, {"\xff", 1}, {"\xc2\x9b", 2},
+    };
+    for (size_t i = 0; i < sizeof unsafe / sizeof *unsafe; ++i) {
+        cell dst = {0};
+        put_cell(&dst, (n2t_cell){.grapheme = unsafe[i]});
+        assert(dst.width == 1 && !strcmp(dst.text, "?"));
+    }
+    cell safe = {0};
+    put_cell(&safe, (n2t_cell){.grapheme = {"\xc2\xa0", 2}});
+    assert(safe.width == 1 && !strcmp(safe.text, "\xc2\xa0"));
+    put_cell(&safe, (n2t_cell){.grapheme = {"a\xcc\x81", 3}});
+    assert(safe.width == 1 && !strcmp(safe.text, "a\xcc\x81"));
     n2t_header h = {.opcode = N2T_OP_DRAW_LIST, .target_id = v.surface};
     assert(dispatch(&v, h, bytes, 3, NULL) == -EPROTO);
     n2t_draw_builder_free(&b);

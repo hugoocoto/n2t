@@ -150,6 +150,7 @@ static void put_cell(cell *dst, n2t_cell c)
     unsigned char first = s.data[0];
     if (s.len >= sizeof dst->text || first < 32 || first == 127 ||
         (first == 0xc2 && s.len > 1 && (unsigned char)s.data[1] < 0xa0) ||
+        !n2t_utf8_valid(s.data, s.len) ||
         n2t_utf8_next(s.data, s.len, &width) != s.len) {
         s = (n2t_string){"?", 1};
         width = 1;
