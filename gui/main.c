@@ -6,7 +6,6 @@
 #include "n2t_keymap.h"
 #ifdef __linux__
 #include "n2t_video.h"
-#include <poll.h>
 #define VIDEO_CAPS (N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE)
 #endif
 #include "n2t_gui_config.h"
@@ -26,6 +25,7 @@
 #else
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -62,7 +62,9 @@ typedef struct {
 #ifndef __EMSCRIPTEN__
     gui_upload upload;
     Uint64 notice_until;
-    int close_fd;
+    int close_fd, tab_fd;
+    char tab_frame[4 + 4096 + 1];
+    size_t tab_used;
     bool connecting;
     pthread_t worker;
     atomic_int handshake;
@@ -82,7 +84,9 @@ typedef struct {
     bool desktop, desktop_closed, detached;
     bool desktop_focused, focus_pending, desktop_has_layers, clipboard_bound;
     uint64_t revision, input_epoch, focus_nonce;
-    uint32_t session, root;
+    uint32_t session, root, tab_session;
+    bool tab_read_only;
+    unsigned pending_lists;
     struct { uint32_t id, clients; } *sessions;
     size_t count, next;
     Uint64 retry, next_upload;
@@ -318,6 +322,7 @@ static int request_target(app *a)
         a->detached = false;
         return n2t_client_surface_attach(a->client, a->cfg.surface_id);
     }
+    ++a->pending_lists;
     return n2t_client_session_list(a->client);
 }
 
@@ -332,7 +337,7 @@ static int join_next(app *a)
     }
     a->detached = false;
     a->session = a->sessions[a->next++].id;
-    int rc = n2t_client_session_attach(a->client, a->session, a->cfg.read_only);
+    int rc = n2t_client_session_attach(a->client, a->session, a->cfg.read_only || a->tab_read_only);
     if (!rc && a->cfg.surface_id)
         rc = n2t_client_surface_attach(a->client, a->cfg.surface_id);
     return rc;
@@ -348,11 +353,16 @@ static int select_session(app *a, n2t_bytes records)
         if (!a->sessions) return -ENOMEM;
     }
     const char *name = a->cfg.session_name;
+    const char *resolved = name && !a->tab_session ? getenv("N2T_VIEW_SESSION_ID") : NULL;
     while (records.len) {
         n2t_session_info s;
         int n = n2t_decode_session_info(&s, records.data, records.len);
         if (n <= 0 || !s.session_id) return -EPROTO;
-        bool match = !name || (strlen(name) == s.name.len && !memcmp(name, s.name.data, s.name.len));
+        char id[11];
+        if (resolved) snprintf(id, sizeof id, "%u", s.session_id);
+        bool match = a->tab_session ? s.session_id == a->tab_session :
+            resolved ? !strcmp(resolved, id) :
+            !name || (strlen(name) == s.name.len && !memcmp(name, s.name.data, s.name.len));
         if (match) {
             a->sessions[a->count].id = s.session_id;
             a->sessions[a->count++].clients = s.clients;
@@ -360,6 +370,7 @@ static int select_session(app *a, n2t_bytes records)
         records.data += n;
         records.len -= n;
     }
+    if ((name || a->tab_session) && a->count > 1) return -EINVAL;
     return join_next(a);
 }
 
@@ -484,7 +495,7 @@ static int leave(app *a)
     a->root = a->session = 0;
     a->detached = true;
     a->pressed = 0;
-    a->origin.read_only = a->cfg.read_only;
+    a->origin.read_only = a->cfg.read_only || a->tab_read_only;
     clear_hover(a);
     a->dirty = true;
     SDL_SetWindowTitle(a->window, a->cfg.title);
@@ -553,7 +564,7 @@ static int configure(app *a, uint32_t id, n2t_surface_configure m)
     n2t_##type m; \
     if (n2t_decode_##type(&m, p, len) != (int)len) return -EPROTO
 
-static int sync_clipboard(app *a);
+static int sync_clipboard(app *a, bool paste);
 
 static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 {
@@ -606,7 +617,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         a->desktop_focused = true;
         int layout_rc = sync_keymap(a);
         if (layout_rc) return layout_rc;
-        return a->clipboard.host_changed ? sync_clipboard(a) : 0;
+        return a->clipboard.host_changed ? sync_clipboard(a, false) : 0;
     }
     if (h.opcode == N2T_OP_H264_FRAME) {
 #ifdef __linux__
@@ -675,7 +686,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
                 if (layout_rc) return layout_rc;
             }
             a->dirty = true;
-            return a->clipboard.host_changed ? sync_clipboard(a) : 0;
+            return a->clipboard.host_changed ? sync_clipboard(a, false) : 0;
         }
         case N2T_OP_CLIPBOARD_SET:
             break;
@@ -696,7 +707,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 #ifndef __EMSCRIPTEN__
             n2t_log_msg(N2T_LOG_WARN, "Desktop error (%d)", m.code);
 #endif
-            SDL_Log("Desktop error (%d): %.*s", m.code, (int)m.message.len, m.message.data);
+            SDL_Log("Desktop rejected %s (%d)", n2t_opcode_name(m.failed_opcode), m.code);
             return 0;
         }
         default:
@@ -711,6 +722,11 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
     switch (h.opcode) {
     case N2T_OP_SESSION_LIST_REPLY: {
         DECODE(session_list_reply);
+        /* Only the list requested after the last detach can select the new target. */
+        if (a->tab_session && !a->pending_lists) return -EPROTO;
+        if (a->pending_lists && --a->pending_lists) return 0;
+        /* Lease withdrawal can discard GET replies queued before this barrier. */
+        if (a->detached) a->clipboard.outstanding = 0;
         return select_session(a, m.sessions);
     }
     case N2T_OP_ERROR: {
@@ -721,6 +737,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             return rc ? rc : join_next(a);
         }
         if (m.failed_opcode == N2T_OP_SESSION_ATTACH && !a->cfg.surface_id) {
+            if (a->detached) return 0;
             a->session = 0;
             return join_next(a);
         }
@@ -730,15 +747,14 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 #ifndef __EMSCRIPTEN__
             n2t_log_msg(N2T_LOG_WARN, "Server rejected %s (%d)", n2t_opcode_name(m.failed_opcode), m.code);
 #endif
-            SDL_Log("Server rejected %s (%d): %.*s", n2t_opcode_name(m.failed_opcode),
-                    m.code, (int)m.message.len, m.message.data);
+            SDL_Log("Server rejected %s (%d)", n2t_opcode_name(m.failed_opcode), m.code);
         }
         return 0;
     }
     case N2T_OP_SHARE_POLICY: {
         DECODE(share_policy);
         if (id == a->session) {
-            bool read_only = a->cfg.read_only || m.read_only;
+            bool read_only = a->cfg.read_only || a->tab_read_only || m.read_only;
             if (a->origin.read_only == read_only) return 0;
             invalidate_target(a);
             a->origin.read_only = read_only;
@@ -775,6 +791,15 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         return n2t_gui_renderer_stage_draw_list(r, id, p, len);
     case N2T_OP_RASTER_TILE: {
         DECODE(raster_tile);
+        const n2t_client_info *info = n2t_client_get_info(a->client);
+        /* Raw tiles are also the fallback for SHM replay. */
+        if (h.flags) {
+            uint64_t codec = h.flags == N2T_FLAG_COMPRESSED_LZ4 ? N2T_CAP_LZ4 :
+                             h.flags == N2T_FLAG_COMPRESSED_ZSTD ? N2T_CAP_ZSTD : 0;
+            if (!(info->caps & N2T_CAP_RASTER_TILE) || !(info->caps & codec)) return -EPROTO;
+        }
+        if (len > info->max_payload_len || (uint64_t)m.stride * m.h > info->max_payload_len)
+            return -EMSGSIZE;
         return n2t_gui_renderer_apply_raster_tile(r, id, h.flags, &m);
     }
 #ifndef __EMSCRIPTEN__
@@ -831,9 +856,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         if (!focused || a->origin.read_only ||
             (a->desktop && !a->desktop_focused) ||
             (!a->desktop && (!a->root || id != a->root)) ||
-            (m.mime.len != sizeof mime - 1 && m.mime.len != sizeof "text/plain" - 1) ||
-            memcmp(m.mime.data, mime, m.mime.len) ||
-            !n2t_paste_valid((const char *)m.data.data, m.data.len)) return 0;
+            (!n2t_paste_matches(m, mime) && !n2t_paste_matches(m, "text/plain"))) return 0;
         char *text = SDL_strndup((const char *)m.data.data, m.data.len);
         if (!text) return -ENOMEM;
         invalidate_clipboard(a);
@@ -1052,7 +1075,7 @@ static int flush_pending_move(app *a)
 static int send_clipboard(app *a, const char *text, size_t len)
 {
     size_t overhead = 8 + sizeof mime - 1 + (a->desktop ? 22 : 0);
-    if (len + overhead > n2t_client_get_info(a->client)->max_payload_len) return 0;
+    if (len + overhead > n2t_client_get_info(a->client)->max_payload_len) return -EMSGSIZE;
     n2t_bytes data = {(const uint8_t *)text, (uint32_t)len};
     if (!a->desktop) return n2t_client_clipboard_set(a->client, a->root, mime, data);
     n2t_gui_mapped_event e = {.opcode = N2T_OP_CLIPBOARD_SET,
@@ -1060,28 +1083,34 @@ static int send_clipboard(app *a, const char *text, size_t len)
     return desktop_event(a, &e);
 }
 
-static int sync_clipboard(app *a)
+static int sync_clipboard(app *a, bool paste)
 {
-    if (a->origin.read_only || SDL_GetKeyboardFocus() != a->window) return 0;
+    int cancelled = paste ? 1 : 0;
+    if (a->origin.read_only || SDL_GetKeyboardFocus() != a->window) return cancelled;
     if (a->desktop) {
-        if (!a->desktop_focused || !a->desktop_has_layers) return 0;
+        if (!a->desktop_focused || !a->desktop_has_layers) return cancelled;
         a->clipboard_bound = true;
     }
     uint64_t generation = ++a->clipboard.generation;
-    if (!SDL_HasClipboardText()) {
+    bool available = SDL_HasClipboardText();
+    if (!available && !paste) {
         if (!a->desktop && generation == a->clipboard.generation && SDL_GetKeyboardFocus() == a->window)
             a->clipboard.host_changed = false;
-        return 0;
+        return cancelled;
     }
-    char *text = SDL_GetClipboardText();
+    char *text = available ? SDL_GetClipboardText() : NULL;
     int rc = 0;
-    if (!text || !*text || generation != a->clipboard.generation || SDL_GetKeyboardFocus() != a->window) {
+    if (generation != a->clipboard.generation || SDL_GetKeyboardFocus() != a->window ||
+        (!paste && (!text || !*text))) {
         SDL_free(text);
-        return 0;
+        return cancelled;
     }
-    if (!a->clipboard.pushed || strcmp(text, a->clipboard.pushed)) {
-        size_t n = SDL_strnlen(text, N2T_PASTE_MAX + 1);
-        if (n2t_paste_valid(text, n)) rc = send_clipboard(a, text, n);
+    if (paste || !a->clipboard.pushed || strcmp(text, a->clipboard.pushed)) {
+        size_t n = text ? SDL_strnlen(text, N2T_PASTE_MAX + 1) : 0;
+        bool usable = n2t_paste_valid(text, n);
+        if (usable) rc = send_clipboard(a, text, n);
+        /* Ctrl+V can be a shortcut. Clear stale Wayland text before forwarding it. */
+        if (!usable || rc == -EMSGSIZE) rc = paste ? send_clipboard(a, "", 0) : 0;
         SDL_free(a->clipboard.pushed);
         a->clipboard.pushed = NULL;
     }
@@ -1360,7 +1389,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         /* Other windows can receive the change before they regain focus. */
         a->clipboard_bound = false;
         a->clipboard.host_changed = true;
-        rc = sync_clipboard(a);
+        rc = sync_clipboard(a, false);
     } else if (e.paste) {
         if (a->origin.read_only || (a->desktop && (!a->desktop_focused || !a->desktop_has_layers)) ||
             SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
@@ -1383,11 +1412,13 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
     } else {
         /* Wayland requests the focused surface's clipboard when it receives Ctrl+V. */
         if (a->desktop && e.opcode == N2T_OP_KEY_EVENT && e.key.action == N2T_KEY_ACTION_PRESS &&
-            e.scancode == SDL_SCANCODE_V && e.key.modifiers == N2T_MOD_CTRL)
-            rc = sync_clipboard(a);
+            e.scancode == SDL_SCANCODE_V && e.key.modifiers == N2T_MOD_CTRL) {
+            rc = sync_clipboard(a, true);
+            if (rc > 0) return SDL_APP_CONTINUE;
+        }
         if (!rc) rc = send_event(a, &e);
         if (!rc && e.opcode == N2T_OP_FOCUS_EVENT && e.focus.focused && a->clipboard.host_changed)
-            rc = sync_clipboard(a);
+            rc = sync_clipboard(a, false);
     }
     if (rc == -EMSGSIZE) {
 #ifndef __EMSCRIPTEN__
@@ -1415,6 +1446,48 @@ static int desktop_fd(const char *name, bool nonblock)
     if (errno || *end || fd < 3 || fd > INT_MAX || n2t_configure_fd((int)fd, nonblock))
         return -EINVAL;
     return (int)fd;
+}
+
+/* Tabs sends length-prefixed frames on a stream. Never wait for a partial frame. */
+static int poll_tab(app *a)
+{
+    size_t size = 4;
+    for (;;) {
+        if (a->tab_used >= 4) {
+            uint32_t len;
+            memcpy(&len, a->tab_frame, sizeof len);
+            len = SDL_Swap32LE(len);
+            if (!len || len > sizeof a->tab_frame - 5) return -EPROTO;
+            size = 4 + len;
+        }
+        ssize_t n = recv(a->tab_fd, a->tab_frame + a->tab_used, size - a->tab_used, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+        if (n <= 0) return n ? -errno : -EPIPE;
+        a->tab_used += n;
+        if (a->tab_used < size) return 0;
+        if (size > 4) break;
+    }
+    a->tab_used = 0;
+    a->tab_frame[size] = 0;
+    char *packet = a->tab_frame + 4;
+    if (strncmp(packet, "switch\t", 7)) return 0;
+    char *id = packet + 7, *end;
+    errno = 0;
+    unsigned long session = strtoul(id, &end, 10);
+    if (*id < '1' || *id > '9' || errno || session > UINT32_MAX || *end != '\t' ||
+        memchr(packet, 0, size - 4)) return -EPROTO;
+    /* Skip the display name and program. Only the numeric ID selects a room. */
+    char *program = strchr(end + 1, '\t');
+    char *mode = program ? strchr(program + 1, '\t') : NULL;
+    if (!mode || mode == program + 1 || (mode[1] != '0' && mode[1] != '1') ||
+        mode[2] != '\t' || !mode[3]) return -EPROTO;
+    a->tab_session = (uint32_t)session;
+    a->tab_read_only = mode[1] == '1';
+    int rc = leave(a);
+    if (rc) return rc;
+    a->shm_skip = true;
+    SDL_ClearComposition(a->window);
+    return request_target(a);
 }
 
 static int handshake(app *a)
@@ -1610,6 +1683,10 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         return failure("desktop close socket", -EINVAL);
     n2t_desktop_title_fd = desktop_fd("N2T_DESKTOP_TITLE_FD", true);
     if (n2t_desktop_title_fd < -1) return failure("desktop title socket", -EINVAL);
+    if (a->close_fd < 0) {
+        a->tab_fd = desktop_fd("N2T_TAB_FD", true);
+        if (a->tab_fd < -1) return failure("tab socket", -EINVAL);
+    }
     /* SDL would turn termination signals into a clean quit event. */
     if (a->close_fd >= 0)
         SDL_SetHintWithPriority(SDL_HINT_NO_SIGNAL_HANDLERS, "1", SDL_HINT_OVERRIDE);
@@ -1693,6 +1770,10 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 {
     app *a = appstate;
 #ifndef __EMSCRIPTEN__
+    if (!a->desktop && a->tab_fd >= 3) {
+        int rc = poll_tab(a);
+        if (rc) return failure("tab switch", rc);
+    }
     if (a->live_path && SDL_GetTicks() >= a->next_check) {
         a->next_check = SDL_GetTicks() + 500;
         reload_look(a);
@@ -1840,6 +1921,34 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     return SDL_APP_CONTINUE;
 }
 
+#ifndef __EMSCRIPTEN__
+static void request_close(int fd)
+{
+    Uint64 deadline = SDL_GetTicks() + 1000;
+    struct pollfd peer = {.fd = fd, .events = POLLOUT};
+    for (;;) {
+        Uint64 now = SDL_GetTicks();
+        if (now >= deadline) return;
+        if (peer.events == POLLOUT) {
+            ssize_t n = send(fd, "C", 1, N2T_SEND_FLAGS | MSG_DONTWAIT);
+            if (n == 1) {
+                peer.events = POLLIN;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (!n || (errno != EAGAIN && errno != EWOULDBLOCK)) return;
+        }
+        int rc = poll(&peer, 1, (int)(deadline - now));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return;
+        if (peer.events == POLLOUT) continue;
+        char ack;
+        if (recv(fd, &ack, 1, MSG_DONTWAIT) >= 0 ||
+            (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return;
+    }
+}
+#endif
+
 void SDL_AppQuit(void *appstate, SDL_AppResult result)
 {
     (void)result;
@@ -1848,17 +1957,14 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 #ifndef __EMSCRIPTEN__
     upload_close(&a->upload);
     SDL_free(a->upload.data);
+    if (a->tab_fd >= 3) close(a->tab_fd);
     if (n2t_desktop_title_fd >= 0) {
         close(n2t_desktop_title_fd);
         n2t_desktop_title_fd = -1;
     }
     if (a->close_fd >= 0) {
-        if (a->desktop && !a->desktop_closed && result == SDL_APP_SUCCESS &&
-            send(a->close_fd, "C", 1, N2T_SEND_FLAGS) == 1) {
-            char ack;
-            while (recv(a->close_fd, &ack, 1, 0) < 0 && errno == EINTR) {
-            }
-        }
+        if (a->desktop && !a->desktop_closed && result == SDL_APP_SUCCESS)
+            request_close(a->close_fd);
         close(a->close_fd);
     }
     cancel_handshake(a);

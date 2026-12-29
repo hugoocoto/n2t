@@ -2,11 +2,17 @@
 #include "n2t_keymap.h"
 #include <errno.h>
 
+static bool valid_ws_flags(const n2t_header *h)
+{
+    return !(h->flags & N2T_FLAG_HAS_FD) && (h->opcode != N2T_OP_DRAW_LIST || !h->flags) &&
+           !!(h->flags & N2T_FLAG_END_OF_FRAME) == (h->opcode == N2T_OP_FRAME_COMMIT);
+}
+
 int n2t_wasm_ws_message(n2t_frame_reader *rx, const uint8_t *data, size_t len)
 {
     n2t_header h;
     if (n2t_decode_header(&h, data, len) < 0 || h.payload_len != len - N2T_HEADER_SIZE ||
-        (h.flags & N2T_FLAG_HAS_FD)) return -EPROTO;
+        !valid_ws_flags(&h)) return -EPROTO;
     return n2t_frame_reader_feed(rx, data, len);
 }
 
@@ -93,7 +99,7 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **p, size_
     *fd = -1;
     int rc = n2t_frame_reader_pop(&c->rx, h, p, len);
     if (rc == 1) c->received_bytes += N2T_HEADER_SIZE + *len;
-    if (rc == 1 && ((h->flags & N2T_FLAG_HAS_FD) || *len > c->info.max_payload_len))
+    if (rc == 1 && (!valid_ws_flags(h) || *len > c->info.max_payload_len))
         return -EPROTO;
     return rc;
 }
@@ -266,8 +272,15 @@ int n2t_client_send_focus(n2t_client *c, uint32_t id, bool focused)
 }
 int n2t_client_clipboard_get(n2t_client *c, uint32_t id, const char *mime)
 {
-    n2t_clipboard_get m = {{mime, strlen(mime)}};
-    SEND(CLIPBOARD_GET, clipboard_get, &m);
+    size_t len = strlen(mime);
+    if (c->info.max_payload_len < 4 || len > c->info.max_payload_len - 4) return -EMSGSIZE;
+    n2t_clipboard_get m = {{mime, len}};
+    size_t size = 4 + len;
+    uint8_t *buf = malloc(size);
+    if (!buf) return -ENOMEM;
+    int rc = queue(c, N2T_OP_CLIPBOARD_GET, id, buf, n2t_encode_clipboard_get(buf, size, &m));
+    free(buf);
+    return rc;
 }
 #undef SEND
 

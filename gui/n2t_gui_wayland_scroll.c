@@ -25,7 +25,7 @@ typedef struct seat {
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_callback *pending;
-    bool focused;
+    bool focused, resolved;
     float x, y;
     uint16_t active;
     scroll_frame frame;
@@ -37,14 +37,28 @@ static struct wl_surface *surface;
 static seat *seats;
 static SDL_WindowID window_id;
 static Uint32 frame_type;
-static SDL_AtomicInt ready_pointers;
+static SDL_AtomicInt fallback;
+
+/* SDL combines mouse IDs, so every seat must use the same source of deltas. */
+static void update_fallback(void)
+{
+    bool ready = false;
+    for (seat *s = seats; s; s = s->next) {
+        if (!s->resolved) {
+            ready = false;
+            break;
+        }
+        if (s->pointer) ready = true;
+    }
+    SDL_SetAtomicInt(&fallback, !ready);
+}
 
 /* Filter at enqueue time. By SDL_AppEvent the pointer may already have left. */
 static bool SDLCALL filter(void *data, SDL_Event *event)
 {
     (void)data;
     return event->type != SDL_EVENT_MOUSE_WHEEL || event->wheel.windowID != window_id ||
-           event->wheel.which != 0 || !SDL_GetAtomicInt(&ready_pointers);
+           event->wheel.which != 0 || SDL_GetAtomicInt(&fallback);
 }
 
 static void focus(seat *s, bool on)
@@ -143,6 +157,8 @@ static void frame(void *data, struct wl_pointer *p)
     scroll_frame f = s->frame;
     s->frame = (scroll_frame){0};
     if (!s->focused || s->pending) return;
+    /* SDL supplies motion during fallback, but cannot end a native gesture. */
+    if (SDL_GetAtomicInt(&fallback)) f = (scroll_frame){.stops = f.stops & s->active};
     float dx = f.x.ticks, dy = -f.y.ticks;
     uint16_t flags = n2t_gui_wayland_scroll_flags(&s->active, f.sourced, f.finger, f.stops, dx, dy);
     if (!dx && !dy && !(flags & (N2T_SCROLL_STOP_X | N2T_SCROLL_STOP_Y))) return;
@@ -167,7 +183,8 @@ static void pointer_ready(void *data, struct wl_callback *callback, uint32_t ser
     seat *s = data;
     wl_callback_destroy(callback);
     s->pending = NULL;
-    SDL_AddAtomicInt(&ready_pointers, 1);
+    s->resolved = true;
+    update_fallback();
 }
 
 static const struct wl_callback_listener ready_listener = {pointer_ready};
@@ -177,24 +194,33 @@ static void capabilities(void *data, struct wl_seat *proxy, uint32_t caps)
     seat *s = data;
     if (caps & WL_SEAT_CAPABILITY_POINTER) {
         if (s->pointer) return;
+        s->resolved = false;
+        update_fallback();
         s->pointer = wl_seat_get_pointer(proxy);
         if (!s->pointer) return;
         s->pending = wl_display_sync(display);
-        if (!s->pending) {
+        if (!s->pending || wl_pointer_add_listener(s->pointer, &pointer_listener, s) ||
+            wl_callback_add_listener(s->pending, &ready_listener, s)) {
+            if (s->pending) wl_callback_destroy(s->pending);
+            s->pending = NULL;
             wl_pointer_release(s->pointer);
             s->pointer = NULL;
-            return;
         }
-        wl_pointer_add_listener(s->pointer, &pointer_listener, s);
-        wl_callback_add_listener(s->pending, &ready_listener, s);
-    } else if (s->pointer) {
+        return;
+    }
+    if (s->pointer) {
+        if (s->active) {
+            s->frame = (scroll_frame){.stops = s->active};
+            frame(s, s->pointer);
+        }
         if (s->pending) wl_callback_destroy(s->pending);
-        else SDL_AddAtomicInt(&ready_pointers, -1);
         s->pending = NULL;
         focus(s, false);
         wl_pointer_release(s->pointer);
         s->pointer = NULL;
     }
+    s->resolved = true;
+    update_fallback();
 }
 
 static void seat_name(void *data, struct wl_seat *proxy, const char *name)
@@ -209,22 +235,19 @@ static void global(void *data, struct wl_registry *r, uint32_t name,
 {
     (void)data;
     if (strcmp(interface, wl_seat_interface.name)) return;
-    /* SDL combines mouse IDs, so mixed unsupported seats require SDL fallback. */
-    if (version < 5) {
-        n2t_gui_wayland_scroll_quit();
-        return;
-    }
     seat *s = calloc(1, sizeof *s);
-    if (!s) return;
-    s->seat = wl_registry_bind(r, name, &wl_seat_interface, SDL_min(version, 9u));
-    if (!s->seat) {
-        free(s);
+    if (!s) {
+        n2t_gui_wayland_scroll_quit();
         return;
     }
     s->name = name;
     s->next = seats;
     seats = s;
-    wl_seat_add_listener(s->seat, &seat_listener, s);
+    update_fallback();
+    /* Unsupported seats keep SDL fallback active until removal. */
+    if (version < 5) return;
+    s->seat = wl_registry_bind(r, name, &wl_seat_interface, SDL_min(version, 9u));
+    if (s->seat) wl_seat_add_listener(s->seat, &seat_listener, s);
 }
 
 static void remove_global(void *data, struct wl_registry *r, uint32_t name)
@@ -235,7 +258,7 @@ static void remove_global(void *data, struct wl_registry *r, uint32_t name)
         if (s->name != name) continue;
         *link = s->next;
         capabilities(s, s->seat, 0);
-        wl_seat_release(s->seat);
+        if (s->seat) wl_seat_release(s->seat);
         free(s);
         return;
     }
@@ -255,6 +278,7 @@ void n2t_gui_wayland_scroll_init(SDL_Window *window)
     registry = wl_display_get_registry(display);
     if (!registry) return;
     window_id = SDL_GetWindowID(window);
+    update_fallback();
     SDL_SetEventFilter(filter, NULL);
     wl_registry_add_listener(registry, &registry_listener, NULL);
 }

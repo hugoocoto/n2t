@@ -24,6 +24,7 @@ extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
 #include <fontconfig/fontconfig.h>
 #endif
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -1200,10 +1201,11 @@ int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_
 {
     if (!r || !id || !t || !t->pixels.data) return -EINVAL;
     surface *s = lookup(r, id, false);
-    bool skip = s && oversized(s->width, s->height);
+    bool configured = s && s->width;
     SDL_PixelFormat fmt = pixel_format(t->format);
     if (!valid_layout(t->w, t->h, t->stride, fmt) ||
-        !fits(t->x, t->y, t->w, t->h, skip ? s->width : MAX_SIDE, skip ? s->height : MAX_SIDE))
+        !fits(t->x, t->y, t->w, t->h, configured ? s->width : MAX_SIDE,
+              configured ? s->height : MAX_SIDE))
         return -EINVAL;
     if (t->stride > N2T_MAX_PAYLOAD_LEN / t->h || t->pixels.len > N2T_MAX_PAYLOAD_LEN)
         return -EMSGSIZE;
@@ -1221,7 +1223,7 @@ int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_
         src = decoded;
     } else if (t->pixels.len != size)
         return -EINVAL;
-    if (skip) {
+    if (s && oversized(s->width, s->height)) {
         free(decoded);
         return 0;
     }
@@ -1269,6 +1271,7 @@ int n2t_gui_renderer_apply_shm_damage(n2t_gui_renderer *r, uint32_t id, const n2
     surface *s = lookup(r, id, false);
     if (!s || !s->snapshot.map.size || s->snapshot.info.buffer_id != d->buffer_id) return -ENOENT;
     const n2t_shm_attach *a = &s->snapshot.info;
+    if (s->width != a->width || s->height != a->height) return -EINVAL;
     if (!d->sequence || !fits(d->x, d->y, d->w, d->h, a->width, a->height)) return -EINVAL;
     SDL_PixelFormat fmt = pixel_format(a->format);
     int rc = grow(s, (int)a->width, (int)a->height);
@@ -1608,14 +1611,17 @@ static bool rounded(SDL_Renderer *s, n2t_draw_rounded_rect d, int64_t ox, int64_
 
 static bool line(SDL_Renderer *s, n2t_draw_line l, int64_t ox, int64_t oy)
 {
-    float x = (float)ox + l.x1, y = (float)oy + l.y1, u = (float)ox + l.x2, v = (float)oy + l.y2;
+    double x = (double)ox + l.x1, y = (double)oy + l.y1;
+    double u = (double)ox + l.x2, v = (double)oy + l.y2;
     if (!color(s, l.color)) return false;
     if (l.width <= 1) return SDL_RenderLine(s, x, y, u, v);
-    float dx = u - x, dy = v - y, len = SDL_sqrtf(dx * dx + dy * dy);
+    double dx = (double)l.x2 - l.x1, dy = (double)l.y2 - l.y1;
+    double len = SDL_sqrt(dx * dx + dy * dy), half = l.width / 2.0;
+    double a = len ? dy / len * half : half, b = len ? -dx / len * half : half;
+    if (fmax(fabs(x), fabs(u)) + fabs(a) > FLT_MAX ||
+        fmax(fabs(y), fabs(v)) + fabs(b) > FLT_MAX) return false;
     if (len == 0)
-        return SDL_RenderFillRect(s,
-                                  &(SDL_FRect){x - l.width / 2, y - l.width / 2, l.width, l.width});
-    float a = dy / len * l.width / 2, b = -dx / len * l.width / 2;
+        return SDL_RenderFillRect(s, &(SDL_FRect){x - half, y - half, l.width, l.width});
     SDL_FColor c;
     if (!SDL_GetRenderDrawColorFloat(s, &c.r, &c.g, &c.b, &c.a)) return false;
     SDL_Vertex vertices[] = {{{x + a, y + b}, c, {0, 0}},

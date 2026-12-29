@@ -79,6 +79,7 @@ typedef struct {
 } target;
 typedef struct {
     n2t_desktop_placement stack[MAX_STACK];
+    uint64_t since[MAX_STACK]; /* First revision with this placement, generation and mode. */
     unsigned count, layers; /* The host overlay follows the manager-owned stack. */
     bool on_press;
     target focus;
@@ -88,7 +89,6 @@ typedef struct {
     uint32_t manager, last_stream, overlay_session;
     n2t_desktop_output_size size;
     bool focused, dirty;
-    size_t partial; /* Bytes remaining in a partially written message. */
     layout current;
     target capture, hover, pinch;
     unsigned pending_stops;
@@ -129,7 +129,7 @@ typedef struct view {
     n2t_surface_configure deferred_resize;
     n2t_scene_regions replay;
     unsigned region, cropped_mask;
-    uint32_t pointer_surface; /* Tracked pointer or legacy pinch destination. */
+    uint32_t pointer_surface, pointer_buttons;
     uint8_t *replay_rgba;
     bool acked, window_ack, dirty, initial, geometry_pending, pinching;
     struct view *next;
@@ -178,8 +178,6 @@ typedef struct admission {
 typedef struct {
     pid_t pid;
     int stderr_fd;
-    char stderr_buf[201];
-    size_t stderr_len;
     client *producer;
     uint32_t requester, request;
     uint16_t op, reason, startup_error;
@@ -218,16 +216,23 @@ typedef struct {
     size_t bytes, start, marker, end;
 } publication;
 
+typedef struct preview_selection {
+    room *room;
+    struct preview_selection *next;
+} preview_selection;
+
 struct client {
     publication snapshots[SHM_SLOTS];
-    size_t partial; /* Raw preview recipients without a desktop. */
-    uint32_t last_snapshot;
+    size_t partial; /* Bytes remaining in a partially written publication. */
+    uint32_t last_snapshot, partial_target;
+    uint16_t partial_opcode;
     n2t_desktop *desktop;
     bool desktop_pending;
     uint32_t output_id;
     uint64_t desktop_id;
     uint64_t window;
     admission *auth;
+    uint16_t attaching; /* Provisional direct view mode during acquire(). */
     room *producer;
     uint32_t last_request, watch, capture_request, capture_session;
     uint64_t sequence;
@@ -267,12 +272,14 @@ struct client {
     uint64_t caps;
     bool ready;
     n2t_string name;
+    preview_selection *previews;
     view *views;
     client *next;
 };
 
 struct n2t_server {
     uint64_t last_desktop, last_generation, focus_order;
+    int64_t next_lease;
     admission *grants;
     bool reclaim_pending;
     history *slots;
@@ -364,6 +371,7 @@ void n2t_server_desktop_overlay(n2t_server *s, uint64_t ui_view_id, bool visible
 }
 
 static bool source_room(client *, room *);
+static bool granted(client *, room *, uint16_t);
 static uint16_t stream_mode(client *, view *);
 static bool stream_visible(client *, view *);
 static view *eligible(client *, layout *, target);
@@ -687,19 +695,21 @@ static void cancel_pointer(room *r, client *c, view *v)
     if (!id)
         return;
     v->pointer_surface = 0;
+    v->pointer_buttons = 0;
     v->pinching = false;
     n2t_surface *f = n2t_session_find_surface(r->session, id);
     if (!f)
         return;
     client *owner = lookup(r->server, f->owner_client_id);
     owned *seat = shared_pointer(owner, r, f);
-    if (seat) {
-        forward_pointer(owner, seat, id, c->id,
-                        (n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
-    } else if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE)) {
+    if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE)) {
+        if (seat && seat->pointer_client == c->id)
+            seat->pointer_client = 0;
         n2t_cursor_presence m = {.client_id = c->id, .color = cursor_color(c->id)};
         SEND(owner, CURSOR_PRESENCE, id, cursor_presence, &m);
-    }
+    } else if (seat)
+        forward_pointer(owner, seat, id, c->id,
+                        (n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
 }
 
 static void cancel_pointer_subtree(room *r, client *c, const n2t_surface *root,
@@ -1764,6 +1774,25 @@ static uint16_t presentation(room *r, client *c)
     return 0;
 }
 
+/* Window selections survive surface replacement but confer no access on their own. */
+static preview_selection **find_preview(client *c, room *r)
+{
+    preview_selection **it = &c->previews;
+    while (*it && (*it)->room != r)
+        it = &(*it)->next;
+    return it;
+}
+
+static void forget_preview(client *c, room *r)
+{
+    preview_selection **it = find_preview(c, r);
+    if (*it) {
+        preview_selection *old = *it;
+        *it = old->next;
+        free(old);
+    }
+}
+
 static bool previewing(room *r, client *c)
 {
     if (!c->auth)
@@ -1783,7 +1812,7 @@ static int attach_one(room *r, client *c, n2t_surface *f)
     view *v = calloc(1, sizeof *v);
     if (!v)
         return -ENOMEM;
-    if (previewing(r, c)) {
+    if (c->attaching == N2T_VIEW_MODE_PREVIEW || previewing(r, c)) {
         /* Preview credit is private to the stream, outside interactive membership. */
         v->credit = (n2t_attachment){.read_only = true, .max_in_flight = 1};
         v->attachment = &v->credit;
@@ -1809,12 +1838,17 @@ static int attach_one(room *r, client *c, n2t_surface *f)
     while (*tail)
         tail = &(*tail)->next;
     *tail = v;
-    update_visibility(r, f);
+    if (!c->attaching)
+        update_visibility(r, f);
     /* A viewer selecting this subtree needs its configure before any
      * descendant placements, even when an ancestor fills the queue. */
     send_geometry(c, f);
     v->initial = true;
-    deliver(c, v, SNAPSHOT, NULL);
+    /* A direct join can revoke the writer's GPU link only after the lease binds. */
+    if (c->attaching && surface_record(r, f)->gpu_link)
+        v->dirty = true;
+    else
+        deliver(c, v, SNAPSHOT, NULL);
     return 0;
 }
 
@@ -2103,6 +2137,7 @@ static void detach(room *r, client *c, n2t_surface *f, bool destroying)
         free(v);
     }
     if (!f) {
+        forget_preview(c, r);
         n2t_sharing_remove_client(&r->sharing, c->id);
         n2t_pubsub_remove_client(&r->broker, c->id);
         n2t_session_detach_client(r->session, c->id, 0);
@@ -2165,19 +2200,32 @@ static void destroy_surface(room *r, n2t_surface *f)
         return -EPROTO;                                                                            \
     }
 
+static n2t_session *managed_by_name(n2t_server *s, const char *name)
+{
+    for (room *r = s->rooms; r; r = r->next)
+        if (r->app && !strcmp(name, r->session->name))
+            return r->session;
+    return NULL;
+}
+
 static int new_room(client *c, const char *name, process *app, room **out)
 {
     n2t_server *s = c->server;
+    if (app && managed_by_name(s, name))
+        return -EEXIST;
     room *r = calloc(1, sizeof *r);
-    if (!r) {
+    if (!r)
         return -ENOMEM;
-    }
-    int rc = n2t_session_store_create(&s->store, name, &r->session);
-
+    char *label = app ? strdup(name) : NULL;
+    int rc = app && !label ? -ENOMEM :
+             n2t_session_store_create(&s->store, app ? NULL : name, &r->session);
     if (rc) {
+        free(label);
         free(r);
         return rc;
     }
+    if (app)
+        r->session->name = label;
     ++s->num_sessions;
     r->app = app;
     r->session->managed = app != NULL;
@@ -2440,13 +2488,13 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
         DECODE(session_create);
         if (m.session_id || !n2t_valid_text(m.name))
             return -EPROTO;
-        if (s->num_sessions >= s->cfg.max_sessions ||
-            (uint64_t)s->list_bytes + 12 + m.name.len > c->limit)
+        uint64_t required = c->desktop_id ? len : (uint64_t)s->list_bytes + 12 + m.name.len;
+        if (s->num_sessions >= s->cfg.max_sessions || required > c->limit)
             return -ENOSPC;
-        char *name = strndup(m.name.data, m.name.len);
-        if (!name) return -ENOMEM;
+        char *name = c->desktop_id ? NULL : strndup(m.name.data, m.name.len);
+        if (!c->desktop_id && !name) return -ENOMEM;
         room *r;
-        int rc = new_room(c, c->desktop_id ? NULL : name, NULL, &r);
+        int rc = new_room(c, name, NULL, &r);
         free(name);
         if (rc) return rc;
         m.session_id = r->session->session_id;
@@ -2514,7 +2562,7 @@ static bool receives_surfaces(room *r, client *c)
         return true;
     if (!previewing(r, c))
         return false;
-    if (c->auth)
+    if (c->auth || *find_preview(c, r))
         return true;
     /* A window can cover several rooms. Only follow the picker's selected streams. */
     for (view *v = c->views; v; v = v->next)
@@ -2604,8 +2652,22 @@ static int session_request(room *r, client *c, uint16_t op, const uint8_t *p, si
         if (m.read_only > 1)
             return -EPROTO;
         uint16_t mode = presentation(r, c);
-        if (mode == N2T_VIEW_MODE_PREVIEW)
-            return attach_roots(r, c);
+        if (mode == N2T_VIEW_MODE_PREVIEW) {
+            preview_selection **it = find_preview(c, r);
+            if (*it)
+                return attach_roots(r, c);
+            preview_selection *selection = malloc(sizeof *selection);
+            if (!selection)
+                return -ENOMEM;
+            int rc = attach_roots(r, c);
+            if (rc || c->dead || c->closing)
+                free(selection);
+            else {
+                *selection = (preview_selection){.room = r};
+                *it = selection;
+            }
+            return rc;
+        }
         return join(r, c, m.read_only || (r->app && c->window && mode != N2T_VIEW_MODE_WRITER));
     }
     if (!n2t_session_attachment(s, c->id, 0) &&
@@ -3036,27 +3098,39 @@ static void input_source(client *v, client *owner, uint32_t id, uint16_t kind)
     }
 }
 
-/* Gesture owners without source tags (Wayland) have one pointer per surface. */
+/* Pointer tags identify button owners, but scroll has no tag without INPUT_CONTEXT. */
 static owned *shared_pointer(client *owner, room *r, n2t_surface *f)
 {
     if (!owner || !(owner->caps & N2T_CAP_SCROLL_GESTURES) ||
-        (owner->caps & (N2T_CAP_INPUT_CONTEXT | N2T_CAP_POINTER_SOURCE)))
+        (owner->caps & N2T_CAP_INPUT_CONTEXT))
         return NULL;
     return surface_record(r, f);
+}
+
+static bool pointer_at(const owned *seat, uint32_t source, n2t_pointer_event m)
+{
+    return seat->pointer_client == source && seat->pointer_x == m.x && seat->pointer_y == m.y;
 }
 
 static void forward_pointer(client *owner, owned *seat, uint32_t id, uint32_t source,
                             n2t_pointer_event m)
 {
-    if (seat) {
-        if (m.action == N2T_POINTER_ACTION_LEAVE) {
-            if (seat->pointer_client != source)
-                return;
+    bool tagged = owner && (owner->caps & N2T_CAP_POINTER_SOURCE);
+    bool visible = m.action != N2T_POINTER_ACTION_LEAVE;
+    if (seat && !visible) {
+        if (seat->pointer_client == source) {
             seat->pointer_client = 0;
             /* Detach can cancel a pointer after the input batch has flushed. */
-            SEND(owner, POINTER_EVENT, id, pointer_event, &m);
-            return;
+            if (!tagged)
+                SEND(owner, POINTER_EVENT, id, pointer_event, &m);
         }
+        if (!tagged)
+            return;
+    } else if (seat && tagged && m.action == N2T_POINTER_ACTION_RELEASE) {
+        /* A handoff can cancel the grab even if this source later regained hover. */
+        if (seat->pointer_client == source && !pointer_at(seat, source, m))
+            seat->pointer_x = NAN;
+    } else if (seat) {
         if (seat->pointer_client && seat->pointer_client != source) {
             client *prev = lookup(owner->server, seat->pointer_client);
             if (prev && prev->desktop) {
@@ -3067,12 +3141,20 @@ static void forward_pointer(client *owner, owned *seat, uint32_t id, uint32_t so
                     if (v->pointer_surface == id)
                         v->pinching = false;
             }
-            SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event,
-                      &(n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
+            if (!tagged)
+                SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event,
+                          &(n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
         }
+        /* A tagged producer can ignore a button without moving its hover. */
+        bool uncertain = tagged && m.action == N2T_POINTER_ACTION_PRESS && !pointer_at(seat, source, m);
         seat->pointer_client = source;
-        seat->pointer_x = m.x;
+        seat->pointer_x = uncertain ? NAN : m.x;
         seat->pointer_y = m.y;
+    }
+    if (tagged) {
+        n2t_cursor_presence src = {
+            .client_id = source, .x = m.x, .y = m.y, .color = cursor_color(source), .visible = visible};
+        SEND_WITH(send_input, owner, CURSOR_PRESENCE, id, cursor_presence, &src);
     }
     SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event, &m);
 }
@@ -3084,18 +3166,28 @@ static bool positions_pointer(n2t_scroll_event m)
            ((m.modifiers <= 15 || (m.modifiers & N2T_SCROLL_FINGER)) && (m.dx || m.dy));
 }
 
+static view *pointer_view(client *c, room *r, uint32_t id)
+{
+    for (view *v = c->views; v; v = v->next)
+        if (v->room == r && v->pointer_surface == id)
+            return v;
+    return NULL;
+}
+
 static void track_pointer(client *c, view *v, uint32_t id, bool visible)
 {
     /* Input through an ancestor and through the leaf shares one stream. */
-    if (v->pointer_surface != id)
-        for (view *other = c->views; other; other = other->next)
-            if (other->pointer_surface == id) {
-                other->pointer_surface = 0;
-                other->pinching = false;
-            }
+    view *other = v->pointer_surface == id ? NULL : pointer_view(c, v->room, id);
+    if (other) {
+        v->pointer_buttons = other->pointer_buttons;
+        other->pointer_buttons = 0;
+        other->pointer_surface = 0;
+        other->pinching = false;
+    }
     if (!visible)
         v->pinching = false;
-    v->pointer_surface = visible ? id : 0;
+    /* A paired boundary LEAVE keeps a tagged grab alive until release or cancellation. */
+    v->pointer_surface = visible || v->pointer_buttons ? id : 0;
 }
 
 static void send_scroll(client *v, client *owner, uint32_t id, n2t_scroll_event m)
@@ -3215,12 +3307,12 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
         bool tagged = owner && (owner->caps & N2T_CAP_POINTER_SOURCE);
         if (seat || tagged || !visible)
             track_pointer(c, v, f->surface_id, visible);
-        if (tagged) {
-            n2t_cursor_presence source = {
-                .client_id = c->id, .x = m.x, .y = m.y, .color = color, .visible = visible
-            };
-            SEND_WITH(send_input, owner, CURSOR_PRESENCE, f->surface_id, cursor_presence,
-                      &source);
+        if (tagged && m.button && m.button <= 32) {
+            uint32_t bit = 1u << (m.button - 1);
+            if (m.action == N2T_POINTER_ACTION_PRESS)
+                v->pointer_buttons |= bit;
+            else if (m.action == N2T_POINTER_ACTION_RELEASE)
+                v->pointer_buttons &= ~bit;
         }
         forward_pointer(owner, seat, f->surface_id, c->id, m);
         return 0;
@@ -3229,16 +3321,20 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
         DECODE(scroll_event);
         if (!valid_scroll(c, m))
             return -EPROTO;
+        /* The last move may have hit this leaf through a scaled ancestor. */
+        view *tracking = pointer_view(c, r, id);
+        if (tracking)
+            v = tracking;
         if ((m.modifiers & (N2T_SCROLL_PINCH_UPDATE | N2T_SCROLL_PINCH_END)) && !v->pinching)
             return 0;
         scroll = m;
-        const n2t_cursor_presence *pos = n2t_sharing_get_presence(sh, id, c->id);
+        const n2t_cursor_presence *pos = n2t_sharing_get_presence(sh, v->surface->surface_id, c->id);
         if (pos && pos->visible) {
             positioned = true;
-            int rc = n2t_scene_hit_test(f, pos->x, pos->y, &f, &position.x, &position.y);
+            int rc = n2t_scene_hit_test(v->surface, pos->x, pos->y, &f, &position.x, &position.y);
             if (v->pointer_surface && (rc || v->pointer_surface != f->surface_id)) {
                 cancel_pointer(r, c, v);
-                if (!positions_pointer(m))
+                if (v->surface->surface_id != id || !positions_pointer(m))
                     return 0;
             }
             if (rc)
@@ -3262,8 +3358,7 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
                 return 0;
             if (positions_pointer(scroll)) {
                 track_pointer(c, v, f->surface_id, true);
-                if (seat->pointer_client != c->id || seat->pointer_x != position.x ||
-                    seat->pointer_y != position.y)
+                if (!pointer_at(seat, c->id, position))
                     forward_pointer(owner, seat, f->surface_id, c->id, position);
             } else if (seat->pointer_client != c->id || v->pointer_surface != f->surface_id)
                 return 0;
@@ -3542,7 +3637,7 @@ static uint64_t management_caps(client *c)
     return bits & g->caps;
 }
 
-static void failure_detail(client *c, uint32_t id, uint16_t op, int code, const char *line)
+static void failure(client *c, uint32_t id, uint16_t op, int code)
 {
     static const char *const messages[] = {"",
                                            "Operation not negotiated",
@@ -3567,8 +3662,6 @@ static void failure_detail(client *c, uint32_t id, uint16_t op, int code, const 
     if (code < 1 || code > N2T_MGMT_CODE_INTERNAL)
         code = N2T_MGMT_CODE_INTERNAL;
     n2t_mgmt_error m = {id, op, code, text(messages[code])};
-    if (code == N2T_MGMT_CODE_EARLY_EXIT && line && *line && n2t_valid_text(text(line)))
-        m.message = text(line);
     if (c->limit < 12) {
         report(c, op, -EMSGSIZE, true);
         return;
@@ -3576,11 +3669,6 @@ static void failure_detail(client *c, uint32_t id, uint16_t op, int code, const 
     if (m.message.len > c->limit - 12)
         m.message.len = c->limit - 12;
     SEND_VAR(c, MGMT_ERROR, 0, mgmt_error, &m, 12 + m.message.len);
-}
-
-static void failure(client *c, uint32_t id, uint16_t op, int code)
-{
-    failure_detail(c, id, op, code, NULL);
 }
 
 static bool visible(client *c, room *r)
@@ -3790,6 +3878,13 @@ static bool surface_allowed(room *r, client *c, uint16_t op)
            ((op >= N2T_OP_KEY_EVENT && op <= N2T_OP_CLIPBOARD_GET) || op == N2T_OP_KEYMAP);
 }
 
+static bool session_target(uint16_t op)
+{
+    return op == N2T_OP_SESSION_ATTACH || op == N2T_OP_SESSION_DETACH ||
+           op == N2T_OP_SURFACE_CREATE || op == N2T_OP_SHARE_POLICY ||
+           (op >= N2T_OP_EVENT_SUBSCRIBE && op <= N2T_OP_EVENT_PUBLISH);
+}
+
 /* Count the complete publication as one message, including during partial writes. */
 static size_t queued_frame_size(client *c, size_t pos, n2t_header *h, publication **group)
 {
@@ -3803,24 +3898,183 @@ static size_t queued_frame_size(client *c, size_t pos, n2t_header *h, publicatio
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             publication *p = &c->snapshots[i];
             if (p->end && p->start == pos) {
+                if (!p->id || p->stream != h->target_id || p->end > b->len ||
+                    p->end <= pos + N2T_HEADER_SIZE + h->payload_len)
+                    return 0;
                 *group = p;
                 return p->end - pos;
             }
         }
         return 0;
     }
-    return N2T_HEADER_SIZE + h->payload_len;
+    size_t len = N2T_HEADER_SIZE + h->payload_len;
+    if (h->opcode == N2T_OP_H264_FRAME) {
+        const uint8_t *frame = n2t_buf_peek(b) + pos;
+        n2t_header next;
+        n2t_h264_frame video;
+        n2t_frame_commit commit;
+        if (n2t_decode_h264_frame(&video, frame + N2T_HEADER_SIZE, h->payload_len) != (int)h->payload_len ||
+            n2t_decode_header(&next, frame + len, left - len) != N2T_HEADER_SIZE ||
+            next.opcode != N2T_OP_FRAME_COMMIT || next.target_id != h->target_id ||
+            next.flags != N2T_FLAG_END_OF_FRAME || next.payload_len > left - len - N2T_HEADER_SIZE ||
+            n2t_decode_frame_commit(&commit, frame + len + N2T_HEADER_SIZE, next.payload_len) !=
+                (int)next.payload_len || commit.sequence != video.sequence)
+            return 0;
+        len += N2T_HEADER_SIZE + next.payload_len;
+    }
+    return len;
 }
 
-/* Queue cleanup alone preserves framing. Revocation cannot finish a partial write. */
-static void prune_preview(client *c, room *r)
+/* A legacy list can include a managed room solely through its window grant. */
+static bool prune_listing(uint8_t *frame, n2t_header *h, uint32_t session)
+{
+    uint8_t *payload = frame + N2T_HEADER_SIZE;
+    n2t_session_list_reply reply;
+    if (n2t_decode_session_list_reply(&reply, payload, h->payload_len) != (int)h->payload_len)
+        return false;
+    for (size_t pos = 4; pos < h->payload_len;) {
+        n2t_session_info row;
+        int n = n2t_decode_session_info(&row, payload + pos, h->payload_len - pos);
+        if (n <= 0)
+            return false;
+        if (row.session_id == session) {
+            h->payload_len -= n;
+            memmove(payload + pos, payload + pos + n, h->payload_len - pos);
+            /* The sessions byte string starts with its little-endian length. */
+            for (unsigned i = 0; i < 4; ++i)
+                payload[i] = (uint8_t)((h->payload_len - 4) >> (8 * i));
+            return n2t_encode_header(frame, N2T_HEADER_SIZE, h) == N2T_HEADER_SIZE;
+        }
+        pos += n;
+    }
+    return true;
+}
+
+static bool queued_stream_allowed(client *c, room *r, uint32_t stream)
+{
+    if (!stream || (c->desktop && !c->auth))
+        return false;
+    for (view *v = c->views; v; v = v->next)
+        if (v->stream == stream)
+            return c->desktop ? stream_mode(c, v) != 0 : v->room != r;
+    return false;
+}
+
+static bool queued_clipboard_allowed(client *c, uint32_t surface)
+{
+    /* Clipboard feedback addresses the producer surface, independently of stream IDs. */
+    view *v = surface && c->auth ? focused_writer(c, surface) : NULL;
+    return v && n2t_sharing_can_push_clipboard(&v->room->sharing, surface, c->id);
+}
+
+static bool partial_allowed(client *c, room *r)
+{
+    switch (c->partial_opcode) {
+    case N2T_OP_CLIPBOARD_SET:
+        return c->desktop && queued_clipboard_allowed(c, c->partial_target);
+    case N2T_OP_SURFACE_CONFIGURE:
+    case N2T_OP_SURFACE_TITLE:
+    case N2T_OP_COMPOSE_EMBED:
+    case N2T_OP_COMPOSE_REMOVE:
+        /* Only direct viewers use the surface (parent for composition) as the stream. */
+        return !c->desktop && queued_stream_allowed(c, r, c->partial_target);
+    case N2T_OP_SHM_ATTACH:
+    case N2T_OP_GPU_LINK:
+    case N2T_OP_H264_FRAME:
+    case N2T_OP_DRAW_LIST:
+    case N2T_OP_RASTER_TILE:
+    case N2T_OP_FRAME_COMMIT:
+        return queued_stream_allowed(c, r, c->partial_target);
+    default:
+        return false;
+    }
+}
+
+static bool queued_layer_allowed(client *c, view *root, uint32_t placement, uint64_t revision)
+{
+    layout *l = &c->desktop->current;
+    for (unsigned i = 0; i < l->layers; ++i) {
+        n2t_desktop_placement *p = &l->stack[i];
+        if (p->id == placement && p->session_id == root->room->session->session_id &&
+            p->surface_id == root->surface->surface_id && p->generation == root->surface->generation &&
+            revision >= l->since[i] && p->mode && granted(c, root->room, p->mode))
+            return true;
+    }
+    return false;
+}
+
+/* Preserve the original scene revision and its position ahead of frame data. */
+static bool prune_scene(client *c, uint8_t *frame, n2t_header *h)
+{
+    uint8_t *payload = frame + N2T_HEADER_SIZE;
+    n2t_desktop_scene scene;
+    uint8_t layers[MAX_STACK * 40], nodes[MAX_NODES * 44];
+    if (!c->auth || h->target_id ||
+        n2t_decode_desktop_scene(&scene, payload, h->payload_len) != (int)h->payload_len ||
+        scene.layers.len > sizeof layers || scene.nodes.len > sizeof nodes)
+        return false;
+    uint32_t streams[MAX_NODES];
+    view *roots[MAX_NODES];
+    unsigned count = 0, a = 0, b = 0;
+    /* A resize replaces a stream, but its server-wide creation generation survives. */
+    for (size_t pos = 0; pos < scene.nodes.len; pos += 44) {
+        n2t_desktop_node node;
+        if (n2t_decode_desktop_node(&node, scene.nodes.data + pos, scene.nodes.len - pos) != 44 ||
+            !node.generation || !node.stream_id)
+            return false;
+        view *v = c->views;
+        while (v && v->surface->generation != node.generation)
+            v = v->next;
+        if (!v || !stream_mode(c, v))
+            continue;
+        if (node.parent_stream_id) {
+            unsigned i = 0;
+            while (i < count && streams[i] != node.parent_stream_id)
+                ++i;
+            if (i == count) {
+                /* An unprovable ancestor requires a fresh declaration before replay. */
+                if (node.stream_id == v->stream) {
+                    new_stream(c, v);
+                    c->desktop_pending = true;
+                }
+                continue;
+            }
+        }
+        roots[count] = node.parent_stream_id ? NULL : v;
+        streams[count++] = node.stream_id;
+        memcpy(nodes + b, scene.nodes.data + pos, 44);
+        b += 44;
+    }
+    for (size_t pos = 0; pos < scene.layers.len; pos += 40) {
+        n2t_desktop_layer layer;
+        if (n2t_decode_desktop_layer(&layer, scene.layers.data + pos, scene.layers.len - pos) != 40)
+            return false;
+        for (unsigned i = 0; i < count; ++i)
+            if (streams[i] == layer.root_stream_id && roots[i] &&
+                queued_layer_allowed(c, roots[i], layer.placement_id, scene.revision)) {
+                memcpy(layers + a, scene.layers.data + pos, 40);
+                a += 40;
+                break;
+            }
+    }
+    scene.layers = (n2t_bytes){layers, a};
+    scene.nodes = (n2t_bytes){nodes, b};
+    int len = n2t_encode_desktop_scene(payload, h->payload_len, &scene);
+    if (len < 0)
+        return false;
+    h->payload_len = len;
+    return n2t_encode_header(frame, N2T_HEADER_SIZE, h) == N2T_HEADER_SIZE;
+}
+
+/* A partial publication must finish intact or the connection must close. */
+static void prune_output(client *c, room *r)
 {
     n2t_buf *b = outbox(c);
     if (!b->len)
         return;
     uint8_t *data = b->data + b->off;
-    size_t kept = c->desktop ? c->desktop->partial : c->partial;
-    if (r && kept) {
+    size_t kept = c->partial;
+    if (kept > b->len || (r && kept && !partial_allowed(c, r))) {
         c->dead = true;
         return;
     }
@@ -3832,25 +4086,45 @@ static void prune_preview(client *c, room *r)
             c->dead = true;
             return;
         }
-        if (h.target_id && h.opcode != N2T_OP_SURFACE_DESTROY) {
-            view *v = c->views;
-            while (v && v->stream != h.target_id)
-                v = v->next;
-            if (!v || (v->room == r && (!c->desktop || !stream_mode(c, v)))) {
-                if (group)
-                    retire_snapshot(c, group);
+        if (session_target(h.opcode)) {
+            if (r && h.target_id == r->session->session_id) {
                 pos += len;
                 continue;
             }
+        } else if (c->desktop && h.opcode == N2T_OP_CLIPBOARD_SET) {
+            if (!queued_clipboard_allowed(c, h.target_id)) {
+                pos += len;
+                continue;
+            }
+        } else if (h.target_id && h.opcode != N2T_OP_SURFACE_DESTROY &&
+                   !queued_stream_allowed(c, r, h.target_id)) {
+            if (group)
+                retire_snapshot(c, group);
+            pos += len;
+            continue;
         }
         if (group) {
             group->start = kept;
             group->marker -= pos - kept;
             group->end -= pos - kept;
         }
+        size_t keep = len;
+        if (r && c->desktop && h.opcode == N2T_OP_DESKTOP_SCENE) {
+            if (!prune_scene(c, data + pos, &h)) {
+                c->dead = true;
+                return;
+            }
+            keep = N2T_HEADER_SIZE + h.payload_len;
+        } else if (r && r->app && h.opcode == N2T_OP_SESSION_LIST_REPLY) {
+            if (!prune_listing(data + pos, &h, r->session->session_id)) {
+                c->dead = true;
+                return;
+            }
+            keep = N2T_HEADER_SIZE + h.payload_len;
+        }
         if (kept != pos)
-            memmove(data + kept, data + pos, len);
-        kept += len;
+            memmove(data + kept, data + pos, keep);
+        kept += keep;
         pos += len;
     }
     /* Advance replay watermarks past discarded bytes. */
@@ -3863,7 +4137,11 @@ static void detach_presentation(room *r, client *owner)
     if (owner && owner->window)
         for (client *v = r->server->clients; v; v = v->next)
             if (!v->auth && v->window == owner->window) {
-                prune_preview(v, r);
+                prune_output(v, r);
+                if (r->app && r->app->reason)
+                    for (view *s = v->views; s; s = s->next)
+                        if (s->room == r && s->attachment != &s->credit)
+                            send_payload(v, N2T_OP_SURFACE_DESTROY, s->stream, NULL, 0);
                 detach(r, v, NULL, false);
             }
 }
@@ -3872,19 +4150,12 @@ static client *detach_lease(room *r, lease *l)
 {
     /* A closing control can still have a live presentation peer. */
     client *owner = client_by_id(r->server, l->client_id);
-    bool preview = l->mode == N2T_VIEW_MODE_PREVIEW;
-    /* Full window viewers stay attached through the producer's SURFACE_DESTROY. */
-    if (preview || !r->app || !r->app->reason)
-        detach_presentation(r, owner);
-    if (owner && preview && !owner->auth->grant.control_only)
-        prune_preview(owner, r);
-    if (owner && owner->desktop) {
+    detach_presentation(r, owner);
+    if (owner && !owner->auth->grant.control_only)
+        prune_output(owner, r);
+    if (owner && owner->desktop)
         owner->desktop->dirty = true;
-        if (!preview && outbox(owner)->len)
-            for (view *v = owner->views; v; v = v->next)
-                if (v->room == r && !stream_mode(owner, v))
-                    owner->dead = true;
-    } else if (owner)
+    else if (owner)
         detach(r, owner, NULL, false);
     return owner;
 }
@@ -4065,7 +4336,14 @@ n2t_desktop_status n2t_server_desktop_status(const n2t_server *s, uint64_t manag
     return (n2t_desktop_status){0};
 }
 
-static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew, n2t_string prefix)
+static void track_deadline(n2t_server *s, const lease *l)
+{
+    if (l->deadline && (!s->next_lease || l->deadline < s->next_lease))
+        s->next_lease = l->deadline;
+}
+
+static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
+                   n2t_string prefix, bool reuse)
 {
     admission *a = c->auth;
     if ((mode == N2T_VIEW_MODE_WRITER &&
@@ -4090,12 +4368,15 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
             renew->mode != mode || (renew->deadline && now_ms() >= renew->deadline))
             return N2T_MGMT_CODE_LEASE_GONE;
     }
+    bool handoff = false;
     for (lease *l = r->leases; !renew && l; l = l->next)
         if (l->view_id == view_id && (!bound->desktop || l->mode == mode)) {
-            if (!c->desktop_id || l->handoff != a->grant.view_id || l->client_id != bound->id ||
-                (l->deadline && now_ms() >= l->deadline))
+            bool reselect = reuse && l->desktop && mode != N2T_VIEW_MODE_PREVIEW &&
+                            desktop_output(c->server, a->grant.desktop_view_id) == bound;
+            if (!c->desktop_id || (!reselect && l->handoff != a->grant.view_id) ||
+                l->client_id != bound->id || (l->deadline && now_ms() >= l->deadline))
                 return N2T_MGMT_CODE_CONFLICT;
-            l->handoff = 0;
+            handoff = true;
             renew = l;
         }
     if (!bound->desktop && (mode == N2T_VIEW_MODE_SPECTATOR || mode == N2T_VIEW_MODE_PREVIEW)) {
@@ -4135,24 +4416,40 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
             free(l);
         return N2T_MGMT_CODE_INTERNAL;
     }
+    size_t queued = outbox(c)->len;
+    n2t_session_view_reply reply = {
+        id, data, mode, {l ? l->token : NULL, mode ? 24 : 0}, timed ? 45 : 0, prefix};
+    SEND_VAR(c, SESSION_VIEW_REPLY, 0, session_view_reply, &reply, size);
+    free((void *)data.data);
+    bool direct = !a->grant.control_only && !bound->desktop && bind;
+    bool cancelled = r->cancelled;
+    int rc = N2T_MGMT_CODE_INTERNAL;
+    if (c->dead || c->closing)
+        goto failed;
+    if (direct) {
+        c->attaching = mode;
+        int error = full ? join(r, c, mode != N2T_VIEW_MODE_WRITER) : attach_roots(r, c);
+        c->attaching = 0;
+        if (error || c->dead || c->closing)
+            goto failed;
+    }
     if (r->app && r->app->continuation) {
         history *h = r->app->continuation;
-        int rc = replace_history(h, r, mode, prefix, (n2t_bytes){0});
-        if (rc) {
-            free(l);
-            free((void *)data.data);
-            return rc;
-        }
-        prefix = text(h->prefix);
+        rc = replace_history(h, r, mode, prefix, (n2t_bytes){0});
+        if (rc)
+            goto failed;
         l->revision = h->revision;
     }
+    if (handoff)
+        renew->handoff = 0;
     if (mode) {
         if (!renew) {
             l->next = r->leases;
             r->leases = l;
         } else if (bind) {
-            client *old = lookup(c->server, l->client_id);
+            client *old = client_by_id(c->server, l->client_id);
             if (old) {
+                detach_presentation(r, old);
                 detach(r, old, NULL, false);
                 old->dead = true;
             }
@@ -4173,24 +4470,36 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
             r->expires = 0;
         l->client_id = bound->id;
         l->deadline = timed ? now_ms() + 45000 : 0;
+        track_deadline(c->server, l);
         l->confirmed = !timed || renew;
     }
-    n2t_session_view_reply reply = {
-        id, data, mode, {l ? l->token : NULL, mode ? 24 : 0}, timed ? 45 : 0, prefix};
-    SEND_VAR(c, SESSION_VIEW_REPLY, 0, session_view_reply, &reply, size);
-    free((void *)data.data);
     if (bound->desktop && mode && (bind || confirm)) bound->desktop->dirty = true;
-    if (!a->grant.control_only && !bound->desktop && bind &&
-        (full ? join(r, c, mode != N2T_VIEW_MODE_WRITER) : attach_roots(r, c)))
-        c->dead = true;
+    if (direct)
+        for (view *v = c->views; v; v = v->next)
+            if (v->room == r)
+                update_visibility(r, v->surface);
     if (!renew && full && (!r->app || r->app->published))
         changed(r, N2T_SESSION_CHANGE_UPDATED, 0);
     return 0;
+
+failed:
+    /* Admitted clients use raw queues, still untouched by flush. */
+    if (direct) {
+        /* These views have never voted on size or been advertised as visible. */
+        detach(r, c, NULL, true);
+        r->cancelled = cancelled;
+        for (unsigned i = 0; i < SHM_SLOTS; ++i)
+            if (c->snapshots[i].end && c->snapshots[i].start >= queued)
+                retire_snapshot(c, &c->snapshots[i]);
+    }
+    outbox(c)->len = queued;
+    if (!renew)
+        free(l);
+    return rc;
 }
 
-static int result(client *c, uint32_t id, room *r)
+static int result(client *c, uint32_t id, n2t_managed_info row)
 {
-    n2t_managed_info row = describe(r);
     if (row_size(row) + 8 > c->limit)
         return N2T_MGMT_CODE_LIMIT;
     n2t_session_result reply = {id, encode_row(row, NULL)};
@@ -4198,7 +4507,7 @@ static int result(client *c, uint32_t id, room *r)
         return N2T_MGMT_CODE_INTERNAL;
     SEND_VAR(c, SESSION_RESULT, 0, session_result, &reply, reply.row.len + 8);
     free((void *)reply.row.data);
-    return 0;
+    return c->dead || c->closing ? N2T_MGMT_CODE_INTERNAL : 0;
 }
 
 static void stop_process(room *r, uint16_t reason, client *c, uint32_t request)
@@ -4330,7 +4639,7 @@ static void name_from_title(room *r, n2t_string title)
     if (!label_ok(text(label)))
         return;
     for (unsigned n = 2;; ++n) {
-        n2t_session *other = n2t_session_find_by_name(&r->server->store, label);
+        n2t_session *other = managed_by_name(r->server, label);
         if (other == r->session)
             return;
         if (!other)
@@ -4355,12 +4664,14 @@ static int rename_room(client *c, room *r, n2t_session_rename q)
         return N2T_MGMT_CODE_DENIED;
     if (!label_ok(q.name))
         return N2T_MGMT_CODE_INVALID_ARGUMENT;
-    if (55u + q.name.len + r->app->launch.plugin_id.len > c->limit)
+    n2t_managed_info row = describe(r);
+    row.name = q.name;
+    if (row_size(row) + 8 > c->limit)
         return N2T_MGMT_CODE_LIMIT;
     char *name = strndup(q.name.data, q.name.len);
     if (!name)
         return N2T_MGMT_CODE_INTERNAL;
-    n2t_session *other = n2t_session_find_by_name(&c->server->store, name);
+    n2t_session *other = managed_by_name(c->server, name);
     if (other && other != r->session) {
         free(name);
         return N2T_MGMT_CODE_CONFLICT;
@@ -4372,16 +4683,22 @@ static int rename_room(client *c, room *r, n2t_session_rename q)
         free(name);
         return N2T_MGMT_CODE_LIMIT;
     }
+    int rc = n2t_decode_session_launch(&m, recipe.data, recipe.len) == (int)recipe.len
+                 ? result(c, q.request_id, row) : N2T_MGMT_CODE_INTERNAL;
+    if (rc) {
+        free((void *)recipe.data);
+        free(name);
+        return rc;
+    }
     free((void *)r->app->recipe.data);
     r->auto_named = false;
     r->app->recipe = recipe;
-    n2t_decode_session_launch(&r->app->launch, recipe.data, recipe.len);
+    r->app->launch = m;
     free(r->session->name);
     r->session->name = name;
-    int rc = result(c, q.request_id, r);
     if (!other)
         changed(r, N2T_SESSION_CHANGE_RENAMED, 0);
-    return rc;
+    return 0;
 }
 
 static bool next_arg(n2t_bytes *args, n2t_string *value)
@@ -4593,8 +4910,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
                                   q->argv.len != m.argv.len ||
                                   (m.argv.len && memcmp(q->argv.data, m.argv.data, m.argv.len))))
                 continue;
-            n2t_server_desktop_handoff(s, g->desktop_view_id, r->session->session_id, g->view_id);
-            return acquire(c, r, m.request_id, m.mode, NULL, text(NULL));
+            return acquire(c, r, m.request_id, m.mode, NULL, text(NULL), true);
         }
     }
     if (g->folder_picker && term) {
@@ -4606,7 +4922,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
             strcpy(label, "root");
         size_t base = strlen(label);
         for (unsigned n = 2; !label[strspn(label, "0123456789")] ||
-                             n2t_session_find_by_name(&s->store, label); ++n)
+                             managed_by_name(s, label); ++n)
             if ((size_t)snprintf(label + base, sizeof label - base, "-%u", n) >= sizeof label - base)
                 return N2T_MGMT_CODE_INVALID_ARGUMENT;
         m.name = text(label);
@@ -4619,7 +4935,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
             if ((size_t)snprintf(label, sizeof label, "%.*s-%u", (int)m.plugin_id.len,
                                  m.plugin_id.data, n++) >= sizeof label)
                 return N2T_MGMT_CODE_INVALID_ARGUMENT;
-        } while (n2t_session_find_by_name(&s->store, label));
+        } while (managed_by_name(s, label));
         if (!label_ok(text(label)))
             return N2T_MGMT_CODE_INVALID_ARGUMENT;
         /* Keep terminal recipes unnamed so history relaunches also follow the foreground. */
@@ -4638,13 +4954,13 @@ static int launch(client *c, n2t_session_launch m, history *slot)
             label[--out] = 0;
         if (out && label_ok(text(label))) {
             for (unsigned n = 2;
-                 !label[strspn(label, "0123456789")] || n2t_session_find_by_name(&s->store, label);
+                 !label[strspn(label, "0123456789")] || managed_by_name(s, label);
                  ++n)
                 snprintf(label + out, sizeof label - out, "-%u", n);
         } else {
             do
                 snprintf(label, sizeof label, "session-%08x", randombytes_random());
-            while (n2t_session_find_by_name(&s->store, label));
+            while (managed_by_name(s, label));
         }
         m.name = text(label);
     } else {
@@ -4753,13 +5069,6 @@ static void drain_stderr(process *app, bool reaped)
         char label[64];
         snprintf(label, sizeof label, "plugin[%ld]", (long)app->pid);
         n2t_log_write_raw(label, buf, (size_t)n);
-        for (ssize_t i = 0; i < n && app->stderr_len < sizeof app->stderr_buf - 1; ++i) {
-            if (buf[i] == '\n' || buf[i] == '\r' || !buf[i]) {
-                app->stderr_len = sizeof app->stderr_buf - 1;
-                break;
-            }
-            app->stderr_buf[app->stderr_len++] = buf[i];
-        }
     }
 }
 
@@ -4808,25 +5117,32 @@ static void free_management(room *r)
     free(app);
 }
 
+static void expire_leases(n2t_server *s, int64_t now)
+{
+    s->next_lease = 0;
+    for (room *r = s->rooms; r; r = r->next) {
+        if (r->app && r->app->reason)
+            continue;
+        for (lease **it = &r->leases; *it;) {
+            if ((*it)->deadline && (*it)->deadline <= now) {
+                lose(r, it);
+                continue;
+            }
+            track_deadline(s, *it);
+            it = &(*it)->next;
+        }
+    }
+}
+
 static int service_management(n2t_server *s, int timeout, bool after_poll)
 {
     int64_t now = now_ms();
+    expire_leases(s, now);
     int64_t next = INT64_MAX;
     room **link = &s->rooms;
     while (*link) {
         room *r = *link;
         process *app = r->app;
-        if (!app || !app->reason) {
-            for (lease **it = &r->leases; *it;) {
-                if ((*it)->deadline && (*it)->deadline <= now) {
-                    lose(r, it);
-                    continue;
-                }
-                if ((*it)->deadline && (*it)->deadline < next)
-                    next = (*it)->deadline;
-                it = &(*it)->next;
-            }
-        }
         if (!app) {
             link = &r->next;
             continue;
@@ -4853,7 +5169,7 @@ static int service_management(n2t_server *s, int timeout, bool after_poll)
             else if (publishing) {
                 history *h = app->continuation;
                 error =
-                    acquire(c, r, app->request, app->launch.mode, NULL, text(h ? h->prefix : NULL));
+                    acquire(c, r, app->request, app->launch.mode, NULL, text(h ? h->prefix : NULL), false);
                 if (!error) {
                     if (h) {
                         h->pending = false;
@@ -4886,12 +5202,12 @@ static int service_management(n2t_server *s, int timeout, bool after_poll)
         }
         if (!app->pid) {
             if (app->startup_error && c)
-                failure_detail(c, app->request, app->op, app->startup_error, app->stderr_buf);
+                failure(c, app->request, app->op, app->startup_error);
             if (app->published) {
                 if (app->reason == N2T_END_REASON_CLOSED && c)
                     SEND(c, SESSION_RELEASED, 0, session_released, &app->released);
                 if (app->reason == N2T_END_REASON_STOPPED && c) {
-                    int rc = result(c, app->request, r);
+                    int rc = result(c, app->request, describe(r));
                     if (rc)
                         failure(c, app->request, N2T_OP_SESSION_STOP, rc);
                 }
@@ -4918,6 +5234,8 @@ static int service_management(n2t_server *s, int timeout, bool after_poll)
             link = &r->next;
         }
     }
+    if (s->next_lease && s->next_lease < next)
+        next = s->next_lease;
     int64_t left = next - now_ms();
     if (left < INT32_MAX && (timeout < 0 || left < timeout))
         return left > 0 ? (int)left : 0;
@@ -5019,11 +5337,11 @@ static int execute_request(client *c, uint16_t op, n2t_request *q)
         return 0;
     }
     case N2T_OP_SESSION_CONTINUE:
-        return acquire(c, r, q->id, h->mode, NULL, text(h->prefix));
+        return acquire(c, r, q->id, h->mode, NULL, text(h->prefix), false);
     case N2T_OP_SESSION_ATTACH_MANAGED:
         if (!m->session_attach_managed.mode)
             return N2T_MGMT_CODE_INVALID_ARGUMENT;
-        return acquire(c, r, q->id, m->session_attach_managed.mode, NULL, text(NULL));
+        return acquire(c, r, q->id, m->session_attach_managed.mode, NULL, text(NULL), false);
     case N2T_OP_SESSION_RENEW:
     case N2T_OP_SESSION_RELEASE: {
         client *bound = (c->caps & N2T_CAP_DESKTOP_LAYOUT) ? output(c) : c;
@@ -5040,7 +5358,7 @@ static int execute_request(client *c, uint16_t op, n2t_request *q)
             return N2T_MGMT_CODE_LEASE_GONE;
         if (op == N2T_OP_SESSION_RELEASE)
             return release_view(c, r, it, m->session_release);
-        return acquire(c, r, q->id, m->session_renew.mode, l, text(NULL));
+        return acquire(c, r, q->id, m->session_renew.mode, l, text(NULL), false);
     }
     }
     if (!r->app)
@@ -5060,15 +5378,20 @@ static int execute_request(client *c, uint16_t op, n2t_request *q)
     uint16_t action = m->session_set_persist.action;
     bool pin = action == N2T_PERSIST_ACTION_TOGGLE ? !r->pinned : action == N2T_PERSIST_ACTION_PIN;
     bool update = r->pinned != pin;
-    r->pinned = pin;
+    room proposed = *r;
+    proposed.pinned = pin;
     if (pin)
-        r->expires = 0;
+        proposed.expires = 0;
     else if (update)
-        grace(r, now_ms());
-    int rc = result(c, q->id, r);
+        grace(&proposed, now_ms());
+    int rc = result(c, q->id, describe(&proposed));
+    if (rc)
+        return rc;
+    r->pinned = pin;
+    r->expires = proposed.expires;
     if (update)
         changed(r, N2T_SESSION_CHANGE_PINNED, 0);
-    return rc;
+    return 0;
 }
 
 static int management(client *c, uint16_t op, const uint8_t *p, size_t len)
@@ -5206,12 +5529,8 @@ static void pointer_to(client *v, view *s, n2t_pointer_event m)
 {
     uint32_t id = s->surface->surface_id;
     bool visible = m.action != N2T_POINTER_ACTION_LEAVE;
-    n2t_cursor_presence src = {
-        .client_id = v->id, .x = m.x, .y = m.y, .color = cursor_color(v->id), .visible = visible};
-    n2t_sharing_update_presence(&s->room->sharing, id, v->id, m.x, m.y, src.color, visible);
+    n2t_sharing_update_presence(&s->room->sharing, id, v->id, m.x, m.y, cursor_color(v->id), visible);
     client *owner = input_owner(v, s, N2T_OP_POINTER_EVENT);
-    if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE))
-        SEND_WITH(send_input, owner, CURSOR_PRESENCE, id, cursor_presence, &src);
     forward_pointer(owner, shared_pointer(owner, s->room, s->surface), id, v->id, m);
 }
 
@@ -5552,6 +5871,14 @@ static void initial_return(client *v)
     }
 }
 
+static bool is_overlay(const layout *l, uint32_t placement)
+{
+    for (unsigned i = 0; i < l->count; i++)
+        if (l->stack[i].id == placement)
+            return l->stack[i].overlay && !l->stack[i].modal;
+    return false;
+}
+
 /* Reserve all streams and memberships before touching focus or viewport votes. */
 static int install(client *v, layout *next, uint16_t op, uint32_t request)
 {
@@ -5622,12 +5949,32 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
     bool focus_changed = !same(next->focus, d->current.focus);
     if (focus_changed || (d->capture.surface && !eligible(v, next, d->capture)))
         cancel_desktop(v, focus_changed);
+    else if (d->capture.surface && d->capture.placement != next->focus.placement &&
+             !is_overlay(next, d->capture.placement)) {
+        leave(v, true);
+        d->buttons = 0;
+        d->capture = (target){0};
+        d->capture_epoch = 0;
+    }
     /* Uncaptured gesture endings from the previous revision will be discarded. */
     else if ((!d->buttons && (d->pending_stops || d->pinch.surface)) ||
-             (d->hover.surface && !eligible(v, next, d->hover)))
+             (d->hover.surface && (!eligible(v, next, d->hover) ||
+              (d->hover.placement != next->focus.placement && !is_overlay(next, d->hover.placement)))))
         leave(v, false);
     layout previous = d->current;
     d->current = *next;
+    /* Scene layers omit the mode. Reusing an ID must not reauthorize an older placement. */
+    for (unsigned i = 0; i < next->layers; ++i) {
+        n2t_desktop_placement *p = &next->stack[i];
+        d->current.since[i] = d->revision + 1;
+        for (unsigned j = 0; j < previous.layers; ++j) {
+            n2t_desktop_placement *q = &previous.stack[j];
+            if (p->id == q->id && p->generation == q->generation && p->mode == q->mode) {
+                d->current.since[i] = previous.since[j];
+                break;
+            }
+        }
+    }
     finish_nodes(v, true);
     if (d->focused && next->focus.surface && !d->focus_order) {
         view *s = by_target(v, next->focus);
@@ -5698,14 +6045,6 @@ static void refresh_desktops(n2t_server *s)
             if (install(v, &next, 0, 0))
                 v->dead = true;
         }
-}
-
-static bool is_overlay(const layout *l, uint32_t placement)
-{
-    for (unsigned i = 0; i < l->count; i++)
-        if (l->stack[i].id == placement)
-            return l->stack[i].overlay && !l->stack[i].modal;
-    return false;
 }
 
 static target hit(client *v, target held, float x, float y, float *local_x, float *local_y)
@@ -5925,8 +6264,9 @@ static int desktop_input(client *v, n2t_desktop_input input)
                 bool position = seat ? positions_pointer(scroll) : begin || started;
                 if (displaced && !position)
                     return 0;
-                if (position &&
-                    (displaced || !same(t, d->hover) || d->x != pointer.x || d->y != pointer.y)) {
+                bool moved = seat ? !pointer_at(seat, v->id, pointer)
+                                  : d->x != pointer.x || d->y != pointer.y;
+                if (position && (!same(t, d->hover) || moved)) {
                     d->hover = t;
                     d->x = pointer.x;
                     d->y = pointer.y;
@@ -6217,9 +6557,7 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
     if (op == N2T_OP_SESSION_LIST_REPLY || op == N2T_OP_VISIBILITY_EVENT ||
         op == N2T_OP_CURSOR_PRESENCE || op == N2T_OP_CLIPBOARD_DATA)
         return -EPROTO;
-    bool session = op == N2T_OP_SESSION_ATTACH || op == N2T_OP_SESSION_DETACH ||
-                   op == N2T_OP_SURFACE_CREATE || op == N2T_OP_SHARE_POLICY ||
-                   op >= N2T_OP_EVENT_SUBSCRIBE;
+    bool session = session_target(op);
     for (room **link = &c->server->rooms; *link; link = &(*link)->next) {
         room *r = *link;
         if ((r->private_id && c->producer != r) || (c->producer && c->producer != r) ||
@@ -6594,14 +6932,40 @@ static ssize_t read_stream(client *c, uint8_t *buf, size_t len)
 {
     if (!(n2t_transport_capabilities(c->transport) & N2T_TRANSPORT_CAP_FD_PASSING))
         return n2t_transport_read(c->transport, buf, len);
-    /* No control buffer: the kernel discards any unexpected rights and
-     * sets MSG_CTRUNC, which a plain read() would silently overlook. */
     struct iovec iov = {buf, len};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
-    ssize_t n = recvmsg(n2t_transport_get_fd(c->transport), &msg, 0);
+    int flags = 0;
+#ifdef __linux__
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    msg.msg_control = control.bytes;
+    msg.msg_controllen = sizeof control.bytes;
+    flags = MSG_CMSG_CLOEXEC;
+#endif
+    ssize_t n = recvmsg(n2t_transport_get_fd(c->transport), &msg, flags);
     if (n < 0)
         return -errno;
-    if (msg.msg_flags & MSG_CTRUNC)
+#ifdef __linux__
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 0x04
+#endif
+    /* Even truncated control data can install descriptors in the visible prefix. */
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
+        if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS &&
+            h->cmsg_len == CMSG_LEN(sizeof(struct ucred)))
+            continue;
+        if (h->cmsg_level == SOL_SOCKET && (h->cmsg_type == SCM_RIGHTS || h->cmsg_type == SCM_PIDFD))
+            for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= h->cmsg_len; off += sizeof(int)) {
+                int fd;
+                memcpy(&fd, CMSG_DATA(h) + off, sizeof fd);
+                close(fd);
+            }
+        msg.msg_flags |= MSG_CTRUNC;
+    }
+#endif
+    if (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))
         return -EPROTO;
     return n;
 }
@@ -6643,48 +7007,80 @@ static void read_client(client *c)
     }
 }
 
-static bool flush(client *c, bool writable)
+/* Dispatch, encoding or descriptor delivery can cross a lease deadline. */
+static void check_output(client *c, bool delivering)
 {
+    n2t_server *s = c->server;
+    while (delivering && s && (c->auth || c->window) && s->next_lease) {
+        int64_t now = now_ms();
+        if (now < s->next_lease)
+            break;
+        expire_leases(s, now);
+    }
+    /* Expiry notifications can themselves overflow a watching control's queue. */
+    if (c->window && !c->auth)
+        for (client *owner = c->server->clients; owner; owner = owner->next)
+            if (owner->window == c->window && owner->auth && (owner->closing || owner->dead)) {
+                for (room *r = c->server->rooms; r; r = r->next)
+                    lost_client(r, owner);
+                owner->window = 0;
+            }
     if (c->desktop_id && c->auth->grant.preview_only && !output(c))
         c->dead = true;
+}
+
+static bool flush(client *c, bool writable)
+{
     if (c->kind == N2T_CONN_CRYPTO)
         wrap_writer(c);
     n2t_buf *b = outbox(c);
+    check_output(c, writable && b->len);
     if (b->len && !c->dead) {
         if (!writable)
             return false;
+        for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+            publication *p = &c->snapshots[i];
+            if (!p->id || p->fd < 0 || p->marker)
+                continue;
+            int rc = n2t_transport_send_fd(c->transport, p->fd);
+            if (rc != 1) {
+                if (rc != -EAGAIN && rc != -EINTR)
+                    c->dead = true;
+                return false;
+            }
+            close(p->fd);
+            p->fd = -1;
+            check_output(c, true);
+            if (c->dead || !b->len)
+                return false;
+            break;
+        }
+        /* Expiry after descriptor delivery can shrink the queue and move later markers. */
         size_t limit = b->len;
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             publication *p = &c->snapshots[i];
-            if (!p->id || p->fd < 0)
-                continue;
-            if (!p->marker) {
-                int rc = n2t_transport_send_fd(c->transport, p->fd);
-                if (rc != 1) {
-                    if (rc != -EAGAIN && rc != -EINTR)
-                        c->dead = true;
-                    return false;
-                }
-                close(p->fd);
-                p->fd = -1;
-            } else if (p->marker < limit)
+            if (p->id && p->fd >= 0 && p->marker < limit)
                 limit = p->marker;
         }
         ssize_t n = n2t_transport_write(c->transport, n2t_buf_peek(b), limit);
         if (n > 0) {
             if (c->desktop || c->auth || c->window) {
-                size_t *partial = c->desktop ? &c->desktop->partial : &c->partial;
-                size_t end = (size_t)n == b->len ? b->len : *partial;
+                size_t end = (size_t)n == b->len ? b->len : c->partial;
                 while (end < (size_t)n) {
+                    n2t_header h;
                     publication *group;
-                    size_t len = queued_frame_size(c, end, &(n2t_header){0}, &group);
+                    size_t len = queued_frame_size(c, end, &h, &group);
                     if (!len) {
                         c->dead = true;
                         return false;
                     }
                     end += len;
+                    if (end > (size_t)n) {
+                        c->partial_opcode = h.opcode;
+                        c->partial_target = h.target_id;
+                    }
                 }
-                *partial = end - n;
+                c->partial = end - n;
             }
             for (unsigned i = 0; i < SHM_SLOTS; ++i) {
                 publication *p = &c->snapshots[i];
@@ -6765,11 +7161,13 @@ static void destroy_room(room **link)
         r->server->list_bytes -= 12 + (r->session->name ? strlen(r->session->name) : 0);
         changed(r, N2T_SESSION_CHANGE_EXITED, N2T_END_REASON_APP_EXIT);
     }
-    for (client *c = r->server->clients; c; c = c->next)
+    for (client *c = r->server->clients; c; c = c->next) {
+        forget_preview(c, r);
         if (c->capture_session == r->session->session_id) {
             failure(c, c->capture_request, N2T_OP_SESSION_CAPTURE, N2T_MGMT_CODE_NOT_FOUND);
             c->capture_request = c->capture_session = 0;
         }
+    }
     free_management(r);
     n2t_session_destroy(&r->server->store, r->session->session_id);
     n2t_pubsub_free(&r->broker);
@@ -7188,7 +7586,11 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
             }
 #endif
         int rd = c->dead || c->closing ? -1 : n2t_transport_get_fd(c->transport);
-        int wr = !c->dead && outbox(c)->len ? n2t_transport_get_write_fd(c->transport) : -1;
+        int output_fd = n2t_transport_get_write_fd(c->transport);
+        int wr = !c->dead && outbox(c)->len ? output_fd : -1;
+        /* Watch output errors while paused. An input pipe reports HUP even with events zero. */
+        if (rd >= 0 && c->pressure_until)
+            rd = output_fd;
         /* Slot zero belongs to the wake pipe and denotes an inactive direction. */
         c->read_slot = c->write_slot = 0;
         if (rd >= 0) {
@@ -7196,10 +7598,6 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
             if (c->deferred && !c->pressure_until)
                 timeout_ms = 0;
             short events = c->pressure_until ? 0 : POLLIN;
-#ifdef POLLRDHUP
-            if (c->pressure_until)
-                events = POLLRDHUP;
-#endif
             c->read_slot = k;
             fds[k++] = (struct pollfd){rd, events, 0};
         }
@@ -7263,9 +7661,6 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
             short closed = POLLERR | POLLNVAL | POLLHUP;
             short events = fds[c->read_slot].revents;
             if (c->pressure_until) {
-#ifdef POLLRDHUP
-                closed |= POLLRDHUP;
-#endif
                 if (events & closed)
                     c->dead = true;
             } else if (c->deferred || (events & (POLLIN | closed))) {

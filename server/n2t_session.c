@@ -33,7 +33,7 @@ n2t_session *n2t_session_find_by_name(const n2t_session_store *store, const char
     if (!store || !name || !*name)
         return NULL;
     for (n2t_session *s = store->sessions; s; s = s->next)
-        if (s->name && !strcmp(name, s->name))
+        if (!s->managed && s->name && !strcmp(name, s->name))
             return s;
     return NULL;
 }
@@ -62,7 +62,6 @@ int n2t_session_store_create(n2t_session_store *store, const char *name, n2t_ses
         free(s);
         return rc;
     }
-    s->created_at = time(NULL);
     s->resize_policy = N2T_RESIZE_POLICY_ACTIVE_CLIENT;
     s->store = store;
     s->next = store->sessions;

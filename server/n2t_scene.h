@@ -59,7 +59,6 @@ typedef struct n2t_surface {
     float scale;
     uint64_t committed_seq;
     uint64_t raster_base_seq; /* Prior commit usable with committed.raster_damage, or zero. */
-    uint32_t flags;
     n2t_scene_frame committed, pending;
     n2t_scene_buffer *buffers;
     uint64_t pending_damage_seq;

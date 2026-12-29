@@ -32,8 +32,6 @@ void n2t_sharing_detach(n2t_sharing_state *state, uint32_t surface_id, uint32_t 
 
 int n2t_sharing_can_send_input(const n2t_sharing_state *state, uint32_t surface_id,
                                uint32_t client_id);
-int n2t_sharing_can_write_clipboard(const n2t_sharing_state *state, uint32_t surface_id,
-                                    uint32_t client_id);
 int n2t_sharing_can_read_clipboard(const n2t_sharing_state *state, uint32_t surface_id,
                                    uint32_t client_id);
 int n2t_sharing_can_push_clipboard(const n2t_sharing_state *state, uint32_t surface_id,

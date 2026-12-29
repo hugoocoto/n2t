@@ -150,11 +150,6 @@ int n2t_sharing_can_send_input(const n2t_sharing_state *state, uint32_t sid, uin
     return a && !s->read_only && !a->viewer->read_only;
 }
 
-int n2t_sharing_can_write_clipboard(const n2t_sharing_state *state, uint32_t sid, uint32_t id)
-{
-    return n2t_sharing_can_send_input(state, sid, id);
-}
-
 int n2t_sharing_can_read_clipboard(const n2t_sharing_state *state, uint32_t sid, uint32_t id)
 {
     attachment *a = member(find_surface(state, sid), id);
@@ -182,7 +177,7 @@ int n2t_sharing_can_push_clipboard(const n2t_sharing_state *state, uint32_t sid,
 int n2t_sharing_clipboard_set(n2t_sharing_state *state, uint32_t sid, uint32_t id,
                               const n2t_clipboard_set *msg)
 {
-    if (!n2t_sharing_can_write_clipboard(state, sid, id))
+    if (!n2t_sharing_can_send_input(state, sid, id))
         return -EACCES;
     if (!msg || !msg->mime.len || !msg->mime.data || (msg->data.len && !msg->data.data))
         return -EINVAL;

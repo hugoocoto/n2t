@@ -533,9 +533,11 @@ void n2t_scene_destroy(n2t_surface *s)
     *s = (n2t_surface){0};
 }
 
+enum { MAX_DEPTH = 64 };
+
 static bool fits_depth(const n2t_surface *s, unsigned depth)
 {
-    if (depth > 64)
+    if (depth > MAX_DEPTH)
         return false;
     for (const n2t_surface *c = s->first_child; c; c = c->next)
         if (!fits_depth(c, depth + 1))
@@ -622,10 +624,10 @@ size_t n2t_scene_collect_visible(n2t_surface *root, n2t_surface **out, size_t ca
 /* Scaling can round an interior point up to the exclusive edge. */
 static float local_coordinate(double value, uint32_t dimension)
 {
-    float coord = (float)value;
+    float coord = (float)fmin(fmax(value, 0), dimension);
     if (coord >= (float)dimension)
         return nextafterf((float)dimension, 0.0f);
-    return fmaxf(coord, 0.0f);
+    return coord;
 }
 
 int n2t_scene_hit_test(n2t_surface *s, float x, float y, n2t_surface **out_surface,
@@ -696,6 +698,8 @@ bool n2t_scene_layer(const n2t_surface *s, const n2t_desktop_placement *p, bool 
 int n2t_scene_map(n2t_surface *root, const n2t_desktop_layer *l, float x, float y,
                   n2t_surface *capture, n2t_surface **leaf, float *local_x, float *local_y)
 {
+    if (!isfinite(x) || !isfinite(y))
+        return -EINVAL;
     double u = ((double)x - l->content_x) * root->width / l->content_w;
     double v = ((double)y - l->content_y) * root->height / l->content_h;
     if (!capture) {
@@ -705,51 +709,94 @@ int n2t_scene_map(n2t_surface *root, const n2t_desktop_layer *l, float x, float 
         return n2t_scene_hit_test(root, local_coordinate(u, root->width),
                                   local_coordinate(v, root->height), leaf, local_x, local_y);
     }
-    /* Walk from the captured leaf back to the root, composing the inverse map. */
-    double sx = 1, sy = 1, dx = 0, dy = 0;
+    /* Match hit-test rounding inside the root, but extrapolate during drags outside it. */
+    if (u >= 0 && u < root->width)
+        u = local_coordinate(u, root->width);
+    if (v >= 0 && v < root->height)
+        v = local_coordinate(v, root->height);
+    n2t_surface *path[MAX_DEPTH];
+    unsigned depth = 0;
     for (n2t_surface *s = capture; s != root; s = s->parent) {
-        if (!s->parent)
+        if (!s->parent || depth == MAX_DEPTH)
             return -ENOENT;
-        sx *= (double)s->width / s->placement.w;
-        sy *= (double)s->height / s->placement.h;
-        dx -= sx * s->placement.x;
-        dy -= sy * s->placement.y;
+        path[depth++] = s;
+    }
+    while (depth) {
+        n2t_surface *s = path[--depth];
+        u = (u - s->placement.x) * s->width / s->placement.w;
+        v = (v - s->placement.y) * s->height / s->placement.h;
     }
     *leaf = capture;
-    *local_x = local_coordinate(u * sx + dx, capture->width);
-    *local_y = local_coordinate(v * sy + dy, capture->height);
+    *local_x = local_coordinate(u, capture->width);
+    *local_y = local_coordinate(v, capture->height);
     return 0;
 }
 
-/* Intersect before each transform so an embedded child cannot paint outside
- * its parent. Keep fractional edges until the final outward rounding. */
+/* Keep the exact fraction in mixed radix, one digit per scale. Rounding even
+ * one edge before a later magnification can change visibility at a clip. */
+typedef struct {
+    int64_t whole;
+    uint32_t digit[MAX_DEPTH], base[MAX_DEPTH];
+    unsigned count;
+} edge;
+
+static void project_edge(edge *e, int32_t offset, uint32_t size, uint32_t extent)
+{
+    if (e->whole < 0 || e->whole >= extent) {
+        e->whole = (int64_t)offset + (e->whole < 0 ? 0 : size);
+        e->count = 0;
+        return;
+    }
+    /* Multiply from the least significant digit, then divide by extent. */
+    uint64_t carry = 0;
+    for (unsigned i = 0; i < e->count; ++i) {
+        carry += (uint64_t)e->digit[i] * size;
+        e->digit[i] = carry % e->base[i];
+        carry /= e->base[i];
+    }
+    carry += (uint64_t)e->whole * size;
+    e->whole = (int64_t)offset + (int64_t)(carry / extent);
+    if (e->count || carry % extent) {
+        e->digit[e->count] = carry % extent;
+        e->base[e->count++] = extent;
+    }
+}
+
+static int64_t edge_ceil(const edge *e)
+{
+    for (unsigned i = 0; i < e->count; ++i)
+        if (e->digit[i])
+            return e->whole + 1;
+    return e->whole;
+}
+
 bool n2t_scene_project(const n2t_surface *s, const n2t_desktop_layer *l, n2t_scene_rect damage,
                        n2t_scene_rect *out)
 {
-    double x = damage.x, y = damage.y, right = x + damage.w, bottom = y + damage.h;
-    for (;;) {
-        x = fmax(x, 0);
-        y = fmax(y, 0);
-        right = fmin(right, s->width);
-        bottom = fmin(bottom, s->height);
-        if (x >= right || y >= bottom)
+    if (!damage.w || !damage.h || !l->content_w || !l->content_h)
+        return false;
+    edge left = {.whole = damage.x}, top = {.whole = damage.y};
+    edge end_x = {.whole = (int64_t)damage.x + damage.w};
+    edge end_y = {.whole = (int64_t)damage.y + damage.h};
+    for (unsigned depth = 0; s; s = s->parent, ++depth) {
+        if (depth == MAX_DEPTH || left.whole >= s->width || top.whole >= s->height ||
+            edge_ceil(&end_x) <= 0 || edge_ceil(&end_y) <= 0)
             return false;
         int32_t dx = s->parent ? s->placement.x : l->content_x;
         int32_t dy = s->parent ? s->placement.y : l->content_y;
-        double w = s->parent ? s->placement.w : l->content_w;
-        double h = s->parent ? s->placement.h : l->content_h;
-        x = dx + x * w / s->width;
-        y = dy + y * h / s->height;
-        right = dx + right * w / s->width;
-        bottom = dy + bottom * h / s->height;
-        if (!s->parent)
-            break;
-        s = s->parent;
+        uint32_t w = s->parent ? s->placement.w : l->content_w;
+        uint32_t h = s->parent ? s->placement.h : l->content_h;
+        if (!w || !h)
+            return false;
+        project_edge(&left, dx, w, s->width);
+        project_edge(&end_x, dx, w, s->width);
+        project_edge(&top, dy, h, s->height);
+        project_edge(&end_y, dy, h, s->height);
     }
-    x = fmax(floor(x), l->visible_x);
-    y = fmax(floor(y), l->visible_y);
-    right = fmin(ceil(right), (double)l->visible_x + l->visible_w);
-    bottom = fmin(ceil(bottom), (double)l->visible_y + l->visible_h);
+    int64_t x = fmax(left.whole, l->visible_x);
+    int64_t y = fmax(top.whole, l->visible_y);
+    int64_t right = fmin(edge_ceil(&end_x), (int64_t)l->visible_x + l->visible_w);
+    int64_t bottom = fmin(edge_ceil(&end_y), (int64_t)l->visible_y + l->visible_h);
     if (x >= right || y >= bottom)
         return false;
     *out = (n2t_scene_rect){x, y, right - x, bottom - y};

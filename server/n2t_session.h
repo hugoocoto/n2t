@@ -1,7 +1,6 @@
 #ifndef N2T_SESSION_H
 #define N2T_SESSION_H
 
-#include <time.h>
 #include "n2t_scene.h"
 
 typedef struct n2t_attachment {
@@ -18,7 +17,6 @@ typedef struct n2t_session_store n2t_session_store;
 typedef struct n2t_session {
     uint32_t session_id, root_surface_id;
     char *name;
-    time_t created_at;
     bool default_read_only, managed;
     uint8_t resize_policy;
     uint32_t fixed_w, fixed_h;
@@ -42,9 +40,6 @@ n2t_session *n2t_session_find_by_id(const n2t_session_store *, uint32_t id);
 n2t_session *n2t_session_find_by_name(const n2t_session_store *, const char *name);
 /* Legacy list excludes managed rooms. Returns the visible count with borrowed names. */
 size_t n2t_session_store_list(const n2t_session_store *, n2t_session_info *out, size_t capacity);
-/* The unqualified names also denote generated wire typedefs in C. */
-#define n2t_session_create(...) n2t_session_store_create(__VA_ARGS__)
-#define n2t_session_list(...) n2t_session_store_list(__VA_ARGS__)
 int n2t_session_destroy(n2t_session_store *, uint32_t id);
 int n2t_session_add_surface(n2t_session *, uint32_t owner, const n2t_surface_create *,
                             n2t_surface **out);

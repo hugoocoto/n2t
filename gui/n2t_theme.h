@@ -127,7 +127,9 @@ static inline n2t_theme n2t_theme_env(void)
 }
 
 #ifndef __EMSCRIPTEN__
+#include <fcntl.h>
 #include <stdio.h>
+#include <unistd.h>
 #include "n2t_stat_internal.h"
 
 typedef struct {
@@ -137,17 +139,28 @@ typedef struct {
 
 static inline int n2t_live_read(const char *path, struct stat *last, n2t_live_config *cfg)
 {
+    if (!path) return 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
     struct stat st;
-    if (!path || stat(path, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || (size_t)st.st_size >= sizeof cfg->data) return 0;
-    if (st.st_ino == last->st_ino && st.st_size == last->st_size &&
-        st.st_mtim.tv_sec == last->st_mtim.tv_sec &&
-        st.st_mtim.tv_nsec == last->st_mtim.tv_nsec) return 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    size_t n = fread(cfg->data, 1, (size_t)st.st_size, f);
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size >= sizeof cfg->data ||
+        (st.st_dev == last->st_dev && st.st_ino == last->st_ino && st.st_size == last->st_size &&
+         st.st_mtim.tv_sec == last->st_mtim.tv_sec && st.st_mtim.tv_nsec == last->st_mtim.tv_nsec)) {
+        close(fd);
+        return 0;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return 0;
+    }
+    char data[sizeof cfg->data];
+    size_t n = fread(data, 1, sizeof data, f);
+    bool complete = feof(f) && !ferror(f) && n == (size_t)st.st_size;
     fclose(f);
-    if (n != (size_t)st.st_size || memchr(cfg->data, 0, n)) return 0;
+    if (!complete || memchr(data, 0, n)) return 0;
+    memcpy(cfg->data, data, n);
     cfg->data[n] = 0;
     cfg->gui_colors = cfg->term_colors = NULL;
     cfg->theme = cfg->selection = cfg->font_path = cfg->font_size = cfg->hide_mouse = NULL;
