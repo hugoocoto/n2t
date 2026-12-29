@@ -1,11 +1,13 @@
 """Run with python3 tools/bench/test-endurance-monitor.py."""
 import errno
+import json
 import runpy
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-monitor = runpy.run_path(str(Path(__file__).with_name("endurance-monitor.py")))
+driver = str(Path(__file__).with_name("endurance-monitor.py"))
+monitor = runpy.run_path(driver)
 sample = monitor["sample"]
 with tempfile.TemporaryDirectory() as tmp:
     group = Path(tmp)
@@ -42,3 +44,24 @@ with tempfile.TemporaryDirectory() as tmp:
     (group / "hold").touch()
     row = sample(group, group, "gpu")
     assert row["hold"] and row["frames"] == 1 and row["captures"] == 0
+
+    for job in ("terminal", "gpu"):
+        (group / f"{job}.log").write_text(f"work={group}\n")
+    log = group / "app.log"
+    log.write_text("a\nb\nc\n")
+
+    def between_polls():
+        # Truncate and refill the same inode beyond the previous end of file.
+        log.write_text("one\ntwo\nthree\nfour\n")
+        yield
+        (group / "cgroup.events").unlink()
+        yield
+
+    with patch("sys.argv", [driver, "test", tmp]), \
+            patch("subprocess.check_output", return_value="/test"), \
+            patch("pathlib.Path", side_effect=lambda p: group if p == "/sys/fs/cgroup/test" else Path(p)), \
+            patch("time.sleep", side_effect=between_polls()), patch("builtins.print") as output:
+        runpy.run_path(driver, run_name="__main__")
+    rows = [json.loads(call.args[0]) for call in output.call_args_list]
+    edits = [(row["entries"], row["edit"]) for row in rows if "entries" in row]
+    assert edits == [(3, "c"), (4, "four")], edits

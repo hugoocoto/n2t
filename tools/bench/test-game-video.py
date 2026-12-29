@@ -5,6 +5,7 @@ import os
 import runpy
 from pathlib import Path
 import select
+import signal
 import struct
 import tempfile
 import subprocess as sp
@@ -19,6 +20,47 @@ PAIRS = list(product(ENCODERS, ("software", "vaapi", "cuda")))
 
 
 class VideoMatrix(unittest.TestCase):
+    def test_fragmented_ssh_replay_timeout(self):
+        replay = runpy.run_path("tools/bench/game-transport.py")["replay"]
+        sender = Mock()
+        sender.poll.return_value = None
+        header = struct.pack("!QQ", 10, 20)
+        sender.stdout.read.side_effect = [b"R", header[:5], header[5:], b"frame"]
+        sender.stdin.write.side_effect = len
+        ready = ([sender.stdout], [], [])
+        writable = ([], [sender.stdin], [])
+        with patch.object(sp, "Popen", return_value=sender), patch("os.set_blocking"), \
+                patch.object(select, "select", side_effect=[
+                    ready, writable, ready, ready, ready, writable, ([], [], [])]), \
+                self.assertRaisesRegex(TimeoutError, "SSH replay read timed out"):
+            replay(Path("."), [b"frame", b"next"], 1, 0)
+        self.assertEqual(sender.stdin.write.call_count, 2)
+        self.assertEqual(len(sender.stdin.write.call_args.args[0]), 8)  # First frame acknowledged.
+        sender.stdin.close.assert_called_once()
+        sender.stdout.close.assert_called_once()
+        sender.terminate.assert_called_once()
+        sender.wait.assert_called_once_with(timeout=1)
+
+    def test_partial_production_compare(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "game").write_text("surface 1 0 10\n")
+            (root / "server").write_text("n2t-bench-seconds 5\n")
+            (root / "gui").touch()
+            raw = dict(key=[], frame=[[10, 1, 0]], bytes=[[1, 0, 0]])
+            (root / "viewer").write_text(json.dumps(dict(
+                mode="viewer", production=True, complete=False, raw=raw, timed_out=True, gui_exit=1)))
+            argv = [DRIVER, "compare", "--game-trace", str(root / "game"), "--viewer-json", str(root / "viewer"),
+                    "--server-log", str(root / "server"), "--gui-log", str(root / "gui")]
+            with patch("sys.argv", argv), patch("builtins.print") as output, self.assertRaises(SystemExit) as status:
+                runpy.run_path(DRIVER, run_name="__main__")
+            self.assertEqual(status.exception.code, 1)
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(report["viewer_ticks"], 1)
+            self.assertFalse(report["viewer_complete"])
+            self.assertIn("missing viewer response summary", report["errors"])
+            self.assertNotIn("measurement", report)
+
     @patch.dict(os.environ)
     def test_routes(self):
         os.environ.pop("SDL_FRAMEBUFFER_ACCELERATION", None)
@@ -39,7 +81,8 @@ class VideoMatrix(unittest.TestCase):
                 build = Path("/remote") if remote else Path("build").resolve()
                 prefix = (["ssh", "-F", Path("/config"), "-S", "none", "-T", "-oBatchMode=yes",
                            "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",
-                           "-oClearAllForwardings=yes", "--", "fixture"] if remote else [])
+                           "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oForwardX11=no",
+                           "-oIdentityAgent=none", "-oIdentitiesOnly=yes", "--", "fixture"] if remote else [])
                 if source == "synthetic":
                     expected = [build / "game-video", "host", encoder]
                 else:
@@ -55,8 +98,25 @@ class VideoMatrix(unittest.TestCase):
                 self.assertEqual(env["SDL_RENDER_DRIVER"], renderer)
                 self.assertEqual(env.get("SDL_FRAMEBUFFER_ACCELERATION"), "0" if renderer == "software" else None)
 
+    def test_viewer_ssh_wrapper(self):
+        argv = [DRIVER, "viewer", "--host", "fixture", "--config", "/config", "--remote", "/remote"]
+
+        def viewer(*args, **kwargs):
+            command = Path("ssh").read_text().splitlines()[-1].split()
+            for option in ("ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no",
+                           "IdentityAgent=none", "IdentitiesOnly=yes"):
+                self.assertIn("-o" + option, command)
+            return Mock(returncode=1)
+
+        with patch("sys.argv", argv), patch("builtins.print"), patch("shutil.which", return_value="/usr/bin/ssh"), \
+                patch.object(sp, "check_output", return_value=""), patch.object(sp, "run"), \
+                patch.object(sp, "Popen", viewer), patch.object(Path, "exists", return_value=False), \
+                self.assertRaises(SystemExit) as status:
+            runpy.run_path(str(Path(DRIVER).resolve()), run_name="__main__")
+        self.assertEqual(status.exception.code, 1)
+
     def test_video_host(self):
-        for encoder, status in product(ENCODERS, (0, 1, 70, 71)):
+        for encoder, status in product(ENCODERS, (0, 1, 70, 71, -signal.SIGPIPE, 243)):
             launches = []
 
             def launch(command, **kwargs):
@@ -69,7 +129,7 @@ class VideoMatrix(unittest.TestCase):
                     patch.object(sp, "run", launch):
                 with self.assertRaises(SystemExit) as result:
                     runpy.run_path(str(Path(DRIVER).resolve()), run_name="__main__")
-                self.assertEqual(result.exception.code, status)
+                self.assertEqual(result.exception.code, 71 if status == -signal.SIGPIPE else status)
                 _, server, bridge, host = launches
                 self.assertEqual([Path(cmd[0]).name for cmd, _ in launches],
                                  ["cc", "n2t-server", "n2t-wl", "game-video"])
@@ -80,13 +140,20 @@ class VideoMatrix(unittest.TestCase):
                 self.assertEqual(env.get("LIBGL_ALWAYS_SOFTWARE"), "1" if encoder == "libx264" else None)
 
     def test_live_pairs(self):
+        driver = runpy.run_path(DRIVER)
+        binary = Path("build/game-video").resolve()
         for encoder, decoder in PAIRS:
-            with self.subTest(encoder=encoder, decoder=decoder):
-                if (encoder == "h264_vaapi" or decoder == "vaapi") and not any(
-                        Path("/dev/dri").glob("renderD*")):
-                    self.skipTest("VAAPI render node unavailable")
-                if (encoder == "h264_nvenc" or decoder == "cuda") and not Path("/dev/nvidiactl").exists():
-                    self.skipTest("NVIDIA device unavailable")
+            with self.subTest(encoder=encoder, decoder=decoder), tempfile.TemporaryDirectory() as work:
+                details = dict(probes=[])
+                packet = None
+                for role, codec in (("encoder", encoder), ("decoder", decoder)):
+                    env = driver["trial_environment"](work) if role == "decoder" else None
+                    packet = driver["probe"](role, codec, (), [binary, "probe-" + role],
+                                             details, input=packet, env=env, cwd=work)
+                    record = details["probes"][-1]
+                    if record.get("exit") == driver["CODEC_ERROR"] and codec not in ("libx264", "software"):
+                        self.skipTest(f"{codec} unavailable")
+                    self.assertIsNotNone(packet, record)
                 trial = sp.run(["python3", DRIVER, "video", "--encoder", encoder, "--decoder", decoder],
                                capture_output=True, text=True, timeout=35)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
@@ -105,12 +172,12 @@ class AutoVideo(unittest.TestCase):
             probes.append(command)
             if command[-2] == "probe-decoder":
                 self.assertEqual(kwargs["input"], packet)
-                self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", kwargs["env"])
+                self.assertEqual("LIBGL_ALWAYS_SOFTWARE" in kwargs["env"], command[-1] == "software")
             self.assertEqual(kwargs["timeout"], 10)
             code = next(codes)
             if isinstance(code, Exception):
                 raise code
-            return sp.CompletedProcess(command, code, packet if command[-2] == "probe-encoder" else b"", b"unavailable")
+            return sp.CompletedProcess(command, code, packet if command[-2] == "probe-encoder" else b"", b"private endpoint details")
 
         def launch(command, **kwargs):
             launches.append(command)
@@ -148,7 +215,8 @@ class AutoVideo(unittest.TestCase):
             self.assertEqual((len(probes), launches), (1, []))
         for codes in ([sp.TimeoutExpired("encoder", 10)], [0, sp.TimeoutExpired("decoder", 10)]):
             result, probes, launches = self.drive(["--encoder", "auto", "--decoder", "auto"], codes, [])
-            self.assertIn("timed out", result["probes"][-1]["error"])
+            self.assertEqual(result["probes"][-1]["error"], "timed out")
+            self.assertIsNone(result["probes"][-1]["exit"])
             self.assertEqual((len(probes), launches), (len(codes), []))
 
     def test_timeout_prevents_retry(self):
@@ -195,7 +263,8 @@ class AutoVideo(unittest.TestCase):
         self.assertEqual(first["codec_errors"], ["encoder", "decoder"])
 
     def test_trace_faults(self):
-        for fault in ("bad", "key 1 1", "frame x 2 0", "key 1 2 1",
+        for fault in ("bad", "key 1 1", "frame x 2 0", "key 1 2 1", "key 1 1 2",
+                      "key 3 1 1\nkey 2 2 2", "key 2 1 2\nkey 3 2 1",
                       "key 5 1 5\nframe 2 2 1", "bytes 5 0 0\nbytes 4 0 0"):
             trace = f"frame 1 1 0\n{fault}\nframe 3 3 0\n"
             trial, _, launches = self.drive(["--encoder", "auto", "--decoder", "auto"],
@@ -295,8 +364,8 @@ class HostTimeout(unittest.TestCase):
     def test_keys_without_ack(self):
         host = self.host()
         for _ in range(3):
-            size, code = struct.unpack("!II", self.startup_read(host.stdout, 8))
-            self.assertEqual(len(self.startup_read(host.stdout, size)), size)
+            size, _ = struct.unpack("!II", self.startup_read(host.stdout, 8))
+            self.startup_read(host.stdout, size)
         start = time.monotonic()
         for key in range(1, 5):
             time.sleep(0.5)

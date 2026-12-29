@@ -20,14 +20,33 @@ jobs:
         with:
           node-version: 24
       - name: Check every new commit
+        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
-            BASE=origin/main
-          fi
           npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund @commitlint/cli@21.3.0 @commitlint/config-conventional@21
           echo "module.exports = { extends: ['@commitlint/config-conventional'], defaultIgnores: false }" > "$RUNNER_TEMP/commitlint.cjs"
-          "$RUNNER_TEMP/node_modules/.bin/commitlint" --config "$RUNNER_TEMP/commitlint.cjs" \
-            --from "$BASE" --to "$HEAD_SHA" --verbose
+          lint=("$RUNNER_TEMP/node_modules/.bin/commitlint" --config "$RUNNER_TEMP/commitlint.cjs" --verbose)
+          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE=origin/main
+          elif [[ $GITHUB_EVENT_NAME == push ]] && ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            # A force-push can orphan the old tip, even with a full checkout.
+            if ! git fetch --no-tags origin "$BASE"; then
+              commits=$(jq -er --arg head "$HEAD_SHA" '
+                select(.after == $head and (.commits | type == "array")) |
+                (.commits | length) as $n |
+                if (.size // $n) != $n or ($n >= 2048 and .size == null)
+                then error("incomplete push commit list") else .commits end |
+                map(.id) | select(all(.[]; test("^[0-9a-f]{40}$"))) |
+                select(length == 0 or index($head) != null) | join("\n")
+              ' "$GITHUB_EVENT_PATH")
+              for sha in $commits; do
+                git merge-base --is-ancestor "$sha" "$HEAD_SHA"
+                git log -1 --format=%B "$sha" | "${lint[@]}"
+              done
+              exit 0
+            fi
+          fi
+          git rev-parse --verify "$BASE^{commit}"
+          "${lint[@]}" --from "$BASE" --to "$HEAD_SHA"

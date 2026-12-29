@@ -250,6 +250,10 @@ struct FD {
     }
     ~FD() { reset(); }
 };
+inline FD duplicate(int f)
+{
+    return FD(fcntl(f, F_DUPFD_CLOEXEC, 3));
+}
 struct Pipe {
     FD rd, wr;
     Pipe()
@@ -258,6 +262,10 @@ struct Pipe {
         checked(pipe2(f, O_CLOEXEC));
         rd = FD(f[0]);
         wr = FD(f[1]);
+        if (rd <= STDERR_FILENO)
+            rd = duplicate(rd);
+        if (wr <= STDERR_FILENO)
+            wr = duplicate(wr);
     }
 };
 inline void nonblock(int fd)
@@ -267,7 +275,12 @@ inline void nonblock(int fd)
 inline void wait_io(int fd, short events, double end)
 {
     pollfd p{fd, events, 0};
-    while (!checked(poll(&p, 1, remaining(end)))) {
+    for (;;) {
+        int rc = poll(&p, 1, remaining(end));
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (checked(rc))
+            return;
     }
 }
 inline ssize_t read_some(int fd, char *b, size_t n, double end = 1e100)
@@ -302,7 +315,12 @@ inline void send_all(int fd, string_view s)
         s.remove_prefix(n);
     }
 }
+struct TrialChildren {
+    TrialChildren();
+    ~TrialChildren();
+};
 struct Child {
+    TrialChildren trial;
     pid_t pid = -1;
     FD in, out;
     fs::path log;
@@ -342,11 +360,12 @@ struct Child {
                     _exit(126);
             if (dup2(a.rd, 0) < 0 || dup2(b.wr, 1) < 0)
                 _exit(126);
-            if (merge)
-                dup2(1, 2);
-            else if (!errors.empty()) {
+            if (merge) {
+                if (dup2(1, 2) < 0)
+                    _exit(126);
+            } else if (!errors.empty()) {
                 int e = open(errors.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                if (e < 0 || dup2(e, 2) < 0)
+                if (e < 0 || (e == 2 ? fcntl(e, F_SETFD, 0) : dup2(e, 2)) < 0)
                     _exit(126);
             }
             execvpe(av[0], av.data(), ep.data());
@@ -365,10 +384,11 @@ struct Child {
         return s;
     }
     int status = -1;
+    pid_t reap(int flags) noexcept;
     bool done()
     {
-        if (pid > 0 && checked(waitpid(pid, &status, WNOHANG)) > 0)
-            pid = -1;
+        if (pid > 0)
+            checked(reap(WNOHANG));
         return pid < 0;
     }
     void wait()
@@ -454,10 +474,6 @@ inline FD accept_one(int f)
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return s;
-}
-inline FD duplicate(int f)
-{
-    return FD(fcntl(f, F_DUPFD_CLOEXEC, 3));
 }
 inline void wait_socket(fs::path p, Child &server)
 {

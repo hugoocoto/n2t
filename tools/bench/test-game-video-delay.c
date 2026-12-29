@@ -2,6 +2,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
 #include <SDL3/SDL.h>
+#undef NDEBUG
 #include <assert.h>
 
 static AVCodecContext *encoder;
@@ -49,6 +50,7 @@ static void check_pending_and_free(AVCodecContext **ctx)
     if (*ctx == encoder) {
         // Only the offline check flushes the encoder. No more records go on the wire.
         AVPacket *packet = av_packet_alloc();
+        assert(packet);
         assert(avcodec_send_frame(encoder, NULL) == 0);
         assert(avcodec_receive_packet(encoder, packet) == 0);
         assert(packet->pts == last_pts);

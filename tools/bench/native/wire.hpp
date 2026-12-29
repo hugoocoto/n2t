@@ -1,6 +1,7 @@
 #pragma once
 #include "relay.hpp"
 #include "n2t_proto.h"
+#include <sstream>
 #include <zstd.h>
 using Id = uint32_t;
 constexpr Id W = 256, H = 192, LW = 1024, LH = 768;
@@ -167,6 +168,12 @@ struct Peer {
                 "expected key " + to_string(k));
     }
 };
+inline pair<double, Num> key_progress(Direction &downstream, const function<double()> &clock)
+{
+    lock_guard g(downstream.lock);
+    downstream.check();
+    return {clock(), downstream.total};
+}
 inline Id setup(Peer &v, Peer &p, string name, Id w, Id h)
 {
     Id id = v.session(name);
@@ -309,6 +316,43 @@ struct Rig {
     array<Peer, 4> peers;
     array<Direction, 8> legs;
     int port = 0;
+    fs::path listener_fd, listener_socket;
+    bool find_listener(pid_t pid)
+    {
+        auto proc = fs::path("/proc") / to_string(pid);
+        ifstream table(proc / "net/tcp");
+        require(bool(table), "TCP benchmarks need readable Linux procfs");
+        ostringstream address;
+        address << uppercase << hex << setfill('0') << setw(8) << htonl(INADDR_LOOPBACK)
+                << ':' << setw(4) << port;
+        string line, field, local_address, state, inode;
+        while (getline(table, line)) {
+            istringstream row(line);
+            if (!(row >> field >> local_address >> field >> state) || state != "0A" ||
+                local_address != address.str())
+                continue;
+            // /proc/PID/net/tcp covers the namespace. Require a matching open child FD.
+            require(bool(row >> field >> field >> field >> field >> field >> inode),
+                    "invalid TCP listener record");
+            auto link = "socket:[" + inode + "]";
+            for (auto &entry : fs::directory_iterator(proc / "fd")) {
+                error_code ec;
+                if (fs::read_symlink(entry.path(), ec) == link) {
+                    listener_fd = entry.path();
+                    listener_socket = link;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    FD connect_server()
+    {
+        auto connection = tcp(port);
+        require(fs::read_symlink(listener_fd) == listener_socket && !server->done(),
+                "server TCP listener changed");
+        return connection;
+    }
     double rtt, rate;
     Rig(string binary, bool pipes, double ms, double mbps, bool costs = false, int count = 2,
         bool local_plugin = false)
@@ -338,22 +382,16 @@ struct Rig {
             }
         } else {
             FD reservation(listen_tcp(port));
-            reservation.reset();
+            require(find_listener(getpid()), "cannot verify reserved TCP listener");
             auto cfg = tmp.path / "config.lua";
             save(cfg, "Config = {}\n");
+            reservation.reset();
             server = make_unique<Child>(Strings{binary, "--config", cfg, "--socket",
                                                 tmp.path / "server.sock", "--tcp-bind", "127.0.0.1",
                                                 "--tcp-port", to_string(port)});
-            while (!server->done()) {
+            while (!server->done() && !find_listener(server->pid)) {
                 remaining(deadline);
-                try {
-                    tcp(port);
-                    break;
-                } catch (system_error &e) {
-                    if (e.code().value() != ECONNREFUSED)
-                        throw;
-                    usleep(10000);
-                }
+                usleep(10000);
             }
             require(!server->done(), "server startup failed");
         }
@@ -368,7 +406,7 @@ struct Rig {
             return 0;
         }
         if (direct) {
-            peers[i] = Peer(tcp(port));
+            peers[i] = Peer(connect_server());
             return 0;
         }
         int front;
@@ -378,7 +416,7 @@ struct Rig {
         connected = now();
         double ms = (connected - t) * 1000;
         auto client = accept_one(listener);
-        auto back = tcp(port);
+        auto back = connect_server();
         legs[2 * i].start(duplicate(client), duplicate(back), rtt, rate);
         legs[2 * i + 1].start(move(back), move(client), rtt, rate);
         return ms;

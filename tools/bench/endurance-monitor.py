@@ -28,7 +28,46 @@ def read_events(fd):
     return {"cgroup": events}
 
 
-def sample(group, work, name):
+def work_directory(path):
+    with path.open() as log:
+        line = log.readline()
+    if not line.startswith("work=") or not line.endswith("\n") or not line[5:].strip():
+        raise ValueError("waiting for work directory")
+    return Path(line[5:-1])
+
+
+def progress(path):
+    r"""Count only complete records across successive samples.
+
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as work:
+    ...     path = Path(work) / "viewer"
+    ...     _ = path.write_bytes(b"first\nsec")
+    ...     assert progress(path) == (1, "first")
+    ...     with path.open("ab") as log:
+    ...         _ = log.write(b"ond\n")
+    ...     assert progress(path) == (2, "second")
+    ...     _ = path.write_bytes(b"a\nb\n")
+    ...     assert progress(path) == (2, "b")
+    ...     _ = path.rename(path.with_suffix(".old"))
+    ...     _ = path.write_bytes(b"replacement\n")
+    ...     assert progress(path) == (1, "replacement")
+    """
+    with path.open("rb") as log:
+        # A writer may truncate and refill the same inode between samples.
+        count = 0
+        last = None
+        for line in log:
+            if not line.endswith(b"\n"):
+                break
+            last = line
+            count += 1
+        if last is None:
+            raise ValueError("empty progress log")
+        return count, last.decode().rstrip("\r\n")
+
+
+def sample(group, work, name, service_log=None):
     result = {"mono": time.monotonic(), "boot": time.clock_gettime(time.CLOCK_BOOTTIME),
               "job": name, "processes": {}}
     try:
@@ -51,14 +90,16 @@ def sample(group, work, name):
                     int(status.get("VmRSS", "0").split()[0]), len(list((proc / "fd").iterdir()))]
             except (ProcessLookupError, FileNotFoundError):
                 continue
+        if service_log is not None:
+            work = work_directory(service_log)
+        path = work / ("app.log" if name == "terminal" else "viewer")
+        count, last = progress(path)
         if name == "terminal":
-            edits = (work / "app.log").read_text().splitlines()
-            result.update(edit=edits[-1], entries=len(edits))
+            result.update(edit=last, entries=count)
         else:
-            frames = (work / "viewer").read_text().splitlines()
-            result.update(frames=len(frames), last=frames[-1], hold=(work / "hold").exists(),
+            result.update(frames=count, last=last, hold=(work / "hold").exists(),
                           captures=(work / "captured").stat().st_size)
-    except (OSError, IndexError) as error:
+    except (OSError, IndexError, ValueError) as error:
         result["error"] = str(error)
     return result
 
@@ -73,13 +114,11 @@ if __name__ == "__main__":
             text=True).strip()
         if not group.startswith("/") or group == "/":
             sys.exit(f"Missing cgroup for {unit}")
-        with (directory / f"{name}.log").open() as log:
-            work = Path(log.readline().strip().removeprefix("work="))
-        jobs[name] = Path("/sys/fs/cgroup" + group), work
+        jobs[name] = Path("/sys/fs/cgroup" + group)
 
     while jobs:
-        for name, (group, work) in list(jobs.items()):
-            row = sample(group, work, name)
+        for name, group in list(jobs.items()):
+            row = sample(group, None, name, directory / f"{name}.log")
             print(json.dumps(row), flush=True)
             if "cgroup_errno" in row:
                 del jobs[name]

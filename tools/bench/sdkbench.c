@@ -1,19 +1,12 @@
 #define _GNU_SOURCE
-#include <assert.h>
-
 #include <sys/socket.h>
 #include "n2t_client.c" /* Exercise the private HTTP exchange without TCP or a peer thread. */
+#undef NDEBUG
+#include <assert.h>
 
 static struct {
     int reads, polls, writes, recvs, peeks, peek_bytes, blocked, written;
 } io;
-
-static ssize_t record_write(ssize_t n)
-{
-    if (n < 0 && errno == EAGAIN) io.blocked++;
-    if (n > 0) io.written += (int)n;
-    return n;
-}
 
 ssize_t __real_writev(int, const struct iovec *, int);
 ssize_t __wrap_writev(int fd, const struct iovec *v, int n)
@@ -22,7 +15,10 @@ ssize_t __wrap_writev(int fd, const struct iovec *v, int n)
     struct iovec part = *v;
     if (part.iov_len > 1024) part.iov_len = 1024;
     io.writes++;
-    return record_write(__real_writev(fd, &part, 1));
+    ssize_t rc = __real_writev(fd, &part, 1);
+    if (rc < 0 && errno == EAGAIN) io.blocked++;
+    if (rc > 0) io.written += (int)rc;
+    return rc;
 }
 
 ssize_t __real_recv(int, void *, size_t, int);
@@ -87,8 +83,7 @@ static void trial(const char *name, enum transport transport, int count)
     assert(c);
     char request[1024], key[25], accept[1024];
     uint8_t reply[N2T_WS_MAX_HTTP], payload[64];
-    size_t req_len = 0, bytes;
-    int len = 0;
+    size_t req_len, bytes;
     if (count < 0) {
         assert(!n2t_ws_build_client_request("localhost", "/", (uint8_t[16]){0}, key,
                                             request, sizeof request, &req_len));
@@ -102,7 +97,7 @@ static void trial(const char *name, enum transport transport, int count)
             assert(!n2t_client_send_text(c, 1, body));
         }
         n2t_key_event event = {4, 0, N2T_KEY_ACTION_PRESS};
-        len = n2t_encode_key_event(payload, sizeof payload, &event);
+        int len = n2t_encode_key_event(payload, sizeof payload, &event);
         assert(len > 0);
         n2t_client *peer = n2t_client_from_transport(b);
         assert(peer && !n2t_client_send_key(peer, 1, &event));

@@ -86,9 +86,11 @@ HAVE_GUI_WAYLAND_SCROLL := $(shell $(PKG_CONFIG) --atleast-version=1.22 wayland-
 ifndef HAVE_GUI_WAYLAND_SCROLL
 TEST_SRCS := $(filter-out tests/test_wayland_scroll.c,$(TEST_SRCS))
 endif
-TEST_OBJS := $(call objects,$(TEST_SRCS))
+TEST_OBJS := $(call objects,$(TEST_SRCS)) $(OBJ_DIR)/tests/test_picker_integration.o
 $(GUI_OBJS) $(PLUGIN_OBJS) $(TEST_OBJS): private DEP_CFLAGS += -Igui -Iplugins/term -Iplugins/imgui
-TESTS := $(patsubst tests/%.c,$(TEST_DIR)/%,$(TEST_SRCS))
+# Some assertions perform test setup, including in release builds.
+$(TEST_OBJS): private override CFLAGS += -UNDEBUG
+TESTS := $(patsubst $(OBJ_DIR)/tests/%.o,$(TEST_DIR)/%,$(TEST_OBJS))
 
 .PHONY: all test asan clean gen docs cloc check-deps check-program-deps check-lua FORCE
 .DEFAULT_GOAL := all
@@ -98,16 +100,19 @@ ifdef N2T_ALLOW_SANDBOX_SKIP
 export N2T_ALLOW_SANDBOX_SKIP
 endif
 
-$(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
-test: all
-	@set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
+test_setup = set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
 	for v in $$(env | sed -n 's/^\(N2T_[A-Za-z0-9_]*\)=.*/\1/p'); do \
 		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \
 	done; \
-	export XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg"; \
+	export XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg"
+
+$(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
+test: all
+	@$(test_setup); \
 	for t in $(TESTS); do echo "Running $$t"; \
 		case "$$t" in \
 			*/test_term) "$$t" "$(BUILD_DIR)/n2t-term" ;; \
+			*/test_picker_integration) N2T_FOLDER_ROOTS="$$cfg" "$$t" "$(BUILD_DIR)/n2t-picker" ;; \
 			*/test_tabs_plugin) "$$t" "$(BUILD_DIR)/n2t-tabs" "$(BUILD_DIR)/n2t-picker" ;; \
 			*) "$$t" ;; \
 		esac; done
@@ -184,7 +189,7 @@ $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o $(OBJ_D
 $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o $(OBJ_DIR)/plugins/term/n2t_term.o: private DEP_CFLAGS += -I$(GHOSTTY)/include
 $(OBJ_DIR)/plugins/term/vt_backend.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags libpng)
 $(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test_image.o: private DEP_CFLAGS += -DN2T_HAVE_LIBPNG $(shell $(PKG_CONFIG) --cflags libpng)
-$(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
+$(OBJ_DIR)/gui/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
 
 CONFIG_VARS += HAVE_GUI_WAYLAND_SCROLL
 ifdef HAVE_GUI_WAYLAND_SCROLL
@@ -270,6 +275,7 @@ $(TEST_DIR)/test_files $(BUILD_DIR)/n2t-files: $(OBJ_DIR)/plugins/picker/picker_
 $(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/probe-x11.so: tests/capture_probe.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEP_CFLAGS) -std=gnu11 -shared -fPIC $< -o $@ -ldl
+$(BUILD_DIR)/probe-wl.so: $(CONFIG)
 
 ifdef HAVE_WL
 WL_DIR := $(OBJ_DIR)/plugins/wl
@@ -328,15 +334,20 @@ check-pdf:
 $(call objects,$(wildcard plugins/pdf/*.c) tests/test_pdf.c): | check-pdf
 $(TEST_DIR)/test_pdf $(BUILD_DIR)/n2t-pdf: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(PDF_PKGS))
 ifneq ($(HAVE_CEF),)
+CONFIG_VARS += CEF_INCLUDE CEF_API_VERSION CEF_LIB
 $(eval $(call plugin,web))
 $(OBJ_DIR)/plugins/web/main.o $(OBJ_DIR)/tests/test_web.o: private DEP_CFLAGS += -isystem $(CEF_INCLUDE) -DCEF_API_VERSION=$(CEF_API_VERSION) -DWEB_CEF_DIR='"$(CEF_LIB)"'
 $(TEST_DIR)/test_web $(BUILD_DIR)/n2t-web: private DEP_LIBS += -L$(CEF_LIB) -Wl,-rpath,$(CEF_LIB) -lcef
 endif
-$(BUILD_DIR)/n2t-picker $(TEST_DIR)/test_picker: $(WIDGET_OBJ)
+$(BUILD_DIR)/n2t-picker $(TEST_DIR)/test_picker $(TEST_DIR)/test_picker_integration: $(WIDGET_OBJ)
 $(BUILD_DIR)/n2t-picker: $(OBJ_DIR)/plugins/tabs/tabs_core.o
-$(TEST_DIR)/test_picker: $(OBJ_DIR)/plugins/picker/picker_core.o
-$(BUILD_DIR)/n2t-picker: $(PICKER_OBJS) $(OBJ_DIR)/plugins/picker/main.o $(OBJ_DIR)/gui/n2t_gui_render.o
-$(BUILD_DIR)/n2t-picker: private DEP_LIBS += $(SDL_LIBS)
+$(TEST_DIR)/test_picker $(TEST_DIR)/test_picker_integration: $(OBJ_DIR)/plugins/picker/picker_core.o
+$(TEST_DIR)/test_picker_integration: $(OBJ_DIR)/plugins/picker/catalog.o $(SERVER_CORE) | $(BUILD_DIR)/n2t-picker
+$(OBJ_DIR)/tests/test_picker_integration.o: tests/test_picker.c Makefile $(CONFIG)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DEP_CFLAGS) $(INCLUDES) $(N2T_LIB_CFLAGS) -std=gnu11 $(WARNINGS) $(CFLAGS) \
+		-DN2T_PICKER_INTEGRATION -MD -MP -c $< -o $@
+$(BUILD_DIR)/n2t-picker: $(PICKER_OBJS) $(OBJ_DIR)/plugins/picker/main.o
 PROGRAMS += $(BUILD_DIR)/n2t-picker
 $(eval $(call plugin,term))
 $(TEST_DIR)/test_term: private DEP_LIBS += $(VT_LIBS)
@@ -404,8 +415,6 @@ include tools/cli/native/cli.mk
 $(OBJ_DIR)/server/main.o $(BUILD_DIR)/n2t-video: $(CLI_OBJ)/version.h
 $(OBJ_DIR)/server/main.o: private DEP_CFLAGS += -include $(CLI_OBJ)/version.h
 $(BUILD_DIR)/n2t-video: private VIDEO_FLAGS += -include $(CLI_OBJ)/version.h
-# Keep the absolute path in cli.mk's compiler definition a single shell argument.
-CLI_CFLAGS := $(subst \"$(abspath $(BUILD_DIR))\",'"$(abspath $(BUILD_DIR))"',$(CLI_CFLAGS))
 include tools/bench/native/bench.mk
 include tests/native/smoke.mk
 include tests/native/connect.mk
@@ -526,15 +535,18 @@ smoke-viewer-close: $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server gui bo
 # Frozen releases live under build/dist. Only remove generated outputs.
 clean:
 	$(RM) -r $(OBJ_DIR) $(CONFIG) $(FONTCONFIG_STAMP) $(CORE_LIB) $(N2T_LIB) $(ALL_STAGED) $(PROGRAMS) $(BUILD_DIR)/n2t-web $(TESTS) \
-		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t_config.lua wasm) \
+		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t_config.lua probe-wl.so probe-x11.so wasm) \
 		$(addprefix $(BUILD_DIR)/,n2t-video plugins/n2t-video video-helper video-test video-profile game-video) \
-		$(addprefix $(TEST_DIR)/,bench native smoke_host test_cli_native)
+		$(addprefix $(TEST_DIR)/,bench native smoke_host test_cli_native test_popout)
 
 .PHONY: test-clean
 test-clean:
 	@set -e; paths=$$($(MAKE) --no-print-directory -s clean RM=echo); \
 	case " $$paths " in *" $(BUILD_DIR)/obj "*) ;; *) exit 1 ;; esac; \
-	for file in n2t-video plugins/n2t-video video-helper video-test video-profile game-video; do \
+	for file in test_cli_native test_popout; do \
+		case " $$paths " in *" $(TEST_DIR)/$$file "*) ;; *) exit 1 ;; esac; \
+	done; \
+	for file in probe-wl.so probe-x11.so n2t-video plugins/n2t-video video-helper video-test video-profile game-video; do \
 		case " $$paths " in *" $(BUILD_DIR)/$$file "*) ;; *) exit 1 ;; esac; \
 	done; \
 	for path in $$paths; do case "$$path" in \
@@ -620,6 +632,8 @@ test-gui-video: $(BUILD_DIR)/video-test/test_gui
 bench-gui-video: $(BUILD_DIR)/video-test/test_gui
 	$< bench-video
 
+$(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback test-video test-video-calibration: private override CFLAGS += -UNDEBUG
+$(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback: Makefile libn2t/n2t_fd_internal.h
 $(BUILD_DIR)/video-test/check: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
 	mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid -o $@
@@ -660,7 +674,7 @@ test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-v
 	(cd "$$dir" && ./test_server blur && ./test_server resize && ./test_server timeout)
 
 .PHONY: bench-video-helper bench-video-pairs
-$(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-helper: tools/bench/video-helper.c gui/n2t_gui_video.h tools/bench/game-scene.h libn2t/n2t_video.c libn2t/n2t_video.h libn2t/n2t_video_internal.h protocol/n2t_proto.h
+$(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-helper: libn2t/n2t_fd_internal.h tools/bench/video-helper.c gui/n2t_gui_video.h tools/bench/game-scene.h libn2t/n2t_video.c libn2t/n2t_video.h libn2t/n2t_video_internal.h protocol/n2t_proto.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol $(VIDEO_FLAGS) tools/bench/video-helper.c libn2t/n2t_video.c -pthread -o $@ $$($(PKG_CONFIG) --cflags --libs sdl3) -lm
 bench-video-helper: $(BUILD_DIR)/video-helper $(BUILD_DIR)/n2t-video

@@ -11,7 +11,8 @@ BACKENDS = ("NVIDIA", "VAAPI", "software")
 
 
 def sample(log, expected):
-    changes = [line for line in log.splitlines() if line.startswith("frame=")]
+    records = log.splitlines()
+    changes = [line for line in records if line.startswith("frame=")]
     if len(changes) != 1:
         raise ValueError("missing or changing decoder")
     for backend in BACKENDS:
@@ -22,7 +23,7 @@ def sample(log, expected):
     if expected != "auto" and backend != expected:
         raise ValueError("strict decoder mismatch")
     jobs = " ".join(f"{name} {120 if name == backend else 0}" for name in BACKENDS)
-    paths = [line for line in log.splitlines() if line.startswith("renderer=")]
+    paths = [line for line in records if line.startswith("renderer=")]
     match = re.fullmatch(r"renderer=(\S+) formats=([0-3]) output=(RGBA|NV12|IYUV)", paths[0]) if len(paths) == 1 else None
     if not match:
         raise ValueError("missing or changing renderer")
@@ -36,7 +37,7 @@ def sample(log, expected):
         raise ValueError("missing readback")
 
     def timing(stage, suffix):
-        lines = [line for line in log.splitlines() if line.startswith(stage + " ms ")]
+        lines = [line for line in records if line.startswith(stage + " ms ")]
         pattern = stage + r" ms p50 (\d+\.\d+) p95 (\d+\.\d+)"
         match = re.fullmatch(pattern + suffix, lines[0]) if len(lines) == 1 else None
         if not match:

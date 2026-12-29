@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
 #include "n2t_ws.h"
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <poll.h>

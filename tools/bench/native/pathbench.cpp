@@ -175,11 +175,13 @@ J measure(string binary, double ms, double rate, Settings a)
                 ack(seq);
             return make_pair(f.end, end);
         });
-        for (Id k = 4; k < 12; k++) {
+        for (Id k = 4; k < 11; k++) {
             p.expect_key(k, id);
             row["plugin_arrival_ms"].append((now() - start) * 1000);
         }
-        auto delivered = legs[1].count();
+        p.expect_key(11, id);
+        auto [arrived, delivered] = key_progress(legs[1], now);
+        row["plugin_arrival_ms"].append((arrived - start) * 1000);
         if (echo)
             send_all(p.wr, update.request(id, seq + 1));
         auto [done, end] = drain.get();

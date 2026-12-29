@@ -4,14 +4,13 @@ import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 
 CATEGORIES = ("Production", "Tests", "Benchmarks", "Examples", "Generated", "Dependencies", "Support")
-EXTENSIONS = ".c .h .cpp .hpp .inc .lua .zig .in .sh .qml .html .css .mk .yml".split()
+EXTENSIONS = ".c .h .cpp .hpp .inc .lua .zig .in .sh .py .qml .html .css .mk .yml".split()
 SCRIPTS = {
     "tools/n2t-gen",
     "examples/external-app/n2t-counter",
@@ -25,15 +24,18 @@ def classify(p):
         return "Dependencies", p.rsplit("/", 1)[0]
     if p.startswith("protocol/n2t_proto."):
         return "Generated", "protocol"
-    if p.startswith(("tests/", "protocol/tests/", "tools/bench/smoke-")) or p in {
-        "tools/cli/native/test_cli.cpp", "tools/bench/native/gpu-marker.c"
-    }:
+    if (p.startswith(("tests/", "protocol/tests/", "tools/bench/smoke-", "tools/cli/native/test_"))
+            or p.startswith("tools/bench/test-") and p.endswith(".py")
+            or p == "tools/bench/native/gpu-marker.c"):
         return "Tests", "tests" if p.startswith("tests/") else "/".join(p.split("/")[:2])
     if p.startswith("tools/bench/"):
         return "Benchmarks", "tools/bench"
     if p.startswith(("examples/", "contrib/")):
         return "Examples", p.split("/")[0]
-    if p.startswith(("site/", ".github/")) or p in {"Makefile", "tools/dist.sh"} or p.endswith(".mk"):
+    if p.startswith(("site/", ".github/")) or p.endswith(".mk") or p in {
+        "Makefile", "tools/dist.sh", "tools/build-ghostty.sh", "tools/package-binaries.sh",
+        "tools/ghostty-notices.py", "tools/loc_report.py", "tools/record-demo.sh",
+    }:
         return "Support", "site" if p.startswith("site/") else "build, CI and packaging"
     if p.startswith("tools/gen/") or p == "tools/n2t-gen":
         return "Support", "generator and templates"
@@ -46,15 +48,12 @@ def count(rev):
     groups = {}
     lines = 0
     with TemporaryDirectory() as tmp:
-        # A private index keeps staged additions and deletions out of the committed snapshot.
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp, "index").resolve()))
-        check_output(["git", "read-tree", rev], env=env)
-        entries = check_output(["git", "ls-files", "-z", "--stage", "--full-name", "--", ":/"], env=env)
+        entries = check_output(["git", "ls-tree", "-rz", "--full-tree", rev])
         root = Path(tmp, "source")
         for entry in entries.decode().split("\0")[:-1]:
             meta, p = entry.split("\t", 1)
-            mode, oid, _ = meta.split()
-            if mode == "160000":
+            _, kind, oid = meta.split()
+            if kind != "blob":
                 continue
             if p not in SCRIPTS and p != "Makefile" and Path(p).suffix not in EXTENSIONS:
                 continue
@@ -98,6 +97,8 @@ def badge(path, label, loc, color):
 
 
 def main():
+    for path in ("tools/record-demo.sh", "tools/package-binaries.sh", "tools/ghostty-notices.py"):
+        assert classify(path)[0] == "Support"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     output = parser.parse_args().output

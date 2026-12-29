@@ -7,7 +7,7 @@ namespace
 string transform_block(string codec, bool encode, const string &data, size_t capacity)
 {
     string out(capacity, 0);
-    size_t n = 0;
+    size_t n;
     if (codec == "gzip-1") {
         z_stream z{};
         int status = encode ? deflateInit2(&z, 1, Z_DEFLATED, 31, 8, Z_DEFAULT_STRATEGY)

@@ -71,6 +71,12 @@ notice() {
     fi
 }
 
+install_library() {
+    install -m755 "$1" "$2"
+    notice "$1"
+    patchelf --set-rpath '$ORIGIN' "$2"
+}
+
 lua=$(command -v lua || command -v lua5.4)
 install -m755 "$lua" "$runtime/bin/lua"
 notice "$lua"
@@ -94,9 +100,7 @@ while read -r name path; do
         libintl.so*|libxxhash.so*|libsndio.so*|libbsd.so*|libmd.so*|libdecor-0.so*) ;;
         *) continue ;;
     esac
-    install -m755 "$path" "$runtime/lib/$name"
-    notice "$path"
-    patchelf --set-rpath '$ORIGIN' "$runtime/lib/$name"
+    install_library "$path" "$runtime/lib/$name"
 done
 if [[ ${N2T_VIDEO:-0} == 1 ]]; then
     [[ $abi == gnu ]] || { echo "Video packaging requires glibc" >&2; exit 1; }
@@ -118,9 +122,7 @@ if [[ ${N2T_VIDEO:-0} == 1 ]]; then
             libcuda.so*|libnvcuvid*|libnvidia-*|*_drv_video.so*|*_dri.so*|libvulkan_*.so*|libGLX_*.so*|libEGL_*.so*)
                 echo "Unexpected linked GPU driver: $name" >&2; exit 1 ;;
         esac
-        install -m755 "$path" "$runtime/video/$name"
-        notice "$path"
-        patchelf --set-rpath '$ORIGIN' "$runtime/video/$name"
+        install_library "$path" "$runtime/video/$name"
     done
     for lib in libavcodec libavutil libswscale; do
         compgen -G "$runtime/video/$lib.so.*" >/dev/null || { echo "Missing shared $lib" >&2; exit 1; }

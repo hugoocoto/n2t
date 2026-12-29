@@ -9,16 +9,16 @@ fi
 bench=$(mktemp -d /tmp/n2t-baseline.XXXXXX)
 echo "Benchmark workspace: $bench" >&2
 
-snapshot() (
+with_sources() (
     cd -- "$1"
-    mkdir "$2"
-    cp --parents server/*.[ch] libn2t/*.[ch] protocol/*.[ch] thirdparty/{conf,flag}.h "$2/"
+    shift
+    "$@" server/*.[ch] libn2t/*.[ch] protocol/*.[ch] thirdparty/{conf,flag}.h
 )
 
-manifest() (
-    cd -- "$1"
-    sha256sum server/*.[ch] libn2t/*.[ch] protocol/*.[ch] thirdparty/{conf,flag}.h
-)
+snapshot() {
+    mkdir "$2"
+    with_sources "$1" cp --parents -t "$2"
+}
 
 here=$(dirname -- "$0")
 base=$bench/baseline-src
@@ -30,7 +30,7 @@ if ! patch --batch --forward --fuzz=0 -p1 -d "$base" < "$here/baseline.patch" >&
 fi
 
 # A clean patch can still carry through unrelated edits or new compilation units.
-manifest "$base" > "$bench/base.sha256"
+with_sources "$base" sha256sum > "$bench/base.sha256"
 expected=1d3fef69f8ffdb639b8b986700b6d3de7ddd26d30edfdeb03988329420df7626
 actual=$(sha256sum "$bench/base.sha256")
 if [[ ${actual%% *} != "$expected" ]]; then
@@ -39,7 +39,7 @@ if [[ ${actual%% *} != "$expected" ]]; then
 fi
 
 snapshot . "$new"
-manifest "$new" > "$bench/new.sha256"
+with_sources "$new" sha256sum > "$bench/new.sha256"
 cp "$here"/pipe-server.{c,mk} "$bench/"
 cp Makefile "$new/"
 cp "$new/Makefile" "$base/"

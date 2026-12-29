@@ -75,6 +75,13 @@ direction and report CPU and sampled RSS alongside latency.
 
 ## Path, fanout and replay
 
+TCP runs of `pathbench` and `zstd_replay` need readable Linux
+`/proc/PID/net/tcp` and `/proc/PID/fd` for the runner and its server.
+The runner checks that the child owns the loopback listener and verifies
+the same socket after each connection. A port collision can still prevent
+startup on historical servers. Discard that attempt and rerun it. When
+procfs access is restricted, use the `--pipes` commands with `pipe-server`.
+
 By default, [build-pair.sh](build-pair.sh) applies [baseline.patch](baseline.patch) in a copy of the current
 directory. The patch requires the `v0.3.0-rc3` (RC1–RC3) snapshot to
 reconstruct the pre-M1 baseline (the earlier private beta uses its own script
@@ -190,7 +197,7 @@ Build the optional probe with the PDF plugin dependencies (Poppler GLib
 and Cairo). Select an available CPU in place of 2.
 
 ```sh
-make -j4 BUILD_DIR=build/codex-bs2 GHOSTTY_PREFIX="$PWD/build/ghostty-vt" GHOSTTY="$PWD/build/ghostty-vt" bench-scroll
+make -j4 BUILD_DIR=build/codex-bs2 bench-scroll
 taskset -c 2 build/codex-bs2/bench/scroll_replay > build/codex-bs2/scroll.json
 ```
 
@@ -326,7 +333,8 @@ ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 4 -c:v libvpx-vp9 \
   -b:v 6M -deadline realtime -cpu-used 8 -row-mt 1 -threads 3 -an "$video/clip.webm"
 results=$(mktemp -d)
 echo "Results in $results"
-for pair in {1..30}; do
+pair=1
+while [ "$pair" -le 30 ]; do
   for link in $((1-pair%2)) $((pair%2)); do
     run="$results/$pair-$link"
     status=0
@@ -334,14 +342,15 @@ for pair in {1..30}; do
       bash tools/bench/smoke-gpu.sh --keys > "$run.out" 2> "$run.err" || status=$?
     echo "$pair $link $status" >> "$results/status"
   done
+  pair=$((pair+1))
 done
 rm "$video/clip.webm" "$video/playback.html"
 rmdir "$video"
 ```
 
 To repeat the [immediate-copy comparison](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/gpu-immediate.json),
-use two builds of the same revision, one with [the scheduling patch](immediate-gpu.patch)
-applied via `git apply tools/bench/immediate-gpu.patch` in a separate checkout.
+build the same revision in two checkouts. In the second, run
+[`git apply tools/bench/immediate-gpu.patch`](immediate-gpu.patch) before building.
 Keep `N2T_GPU_LINK=1` in both arms. Pass the corresponding absolute build
 directory after `--keys`, alternating the order as above. Arm 0 uses the
 standard scheduler and arm 1 the patched bridge. Capture stderr and time

@@ -238,7 +238,7 @@ static void trial(const Args &args, int n, string dir)
     vector<double> gaps;
     int previous = -1;
     bool measuring = false;
-    double last = 0;
+    double first = 0, last = 0;
     auto center = [&](Display *display) {
         auto img = XGetImage(display, DefaultRootWindow(display), cx, cy, 1, 1, AllPlanes, ZPixmap);
         require(img, "XGetImage failed");
@@ -299,6 +299,7 @@ static void trial(const Args &args, int n, string dir)
         if (animate && i == 6) {
             measuring = true;
             gaps.clear();
+            first = now();
             last = 0;
         }
         unsigned color = i % 2 ? 0xff00 : 0xff0000;
@@ -337,14 +338,15 @@ static void trial(const Args &args, int n, string dir)
         } else if (mode != "idle")
             usleep(10000 + (i * 7919) % 20000);
     }
+    double finished = now();
     if (gui > 0) {
         kill(gui, SIGTERM);
         checked(waitpid(gui, nullptr, 0));
     }
     if (spectator) {
         XCloseDisplay(spectator);
-        require(!remote_gaps.empty() && now() - remote_last < 1, "spectator stalled");
-        result["spectator_fps"] = remote_gaps.size() * 1000 / accumulate(remote_gaps.begin(), remote_gaps.end(), 0.0);
+        require(!remote_gaps.empty() && finished - remote_last < 1, "spectator stalled");
+        result["spectator_fps"] = remote_gaps.size() / (finished - first);
         result["spectator_gap_p95_ms"] = ::rank(remote_gaps, 95);
         for (auto gap : remote_gaps)
             result["spectator_gaps_ms"].append(gap);
@@ -352,10 +354,11 @@ static void trial(const Args &args, int n, string dir)
     XCloseDisplay(d);
     if (animate) {
         require(!gaps.empty(), "no animation frames");
+        require(finished - last < 1, "animation stalled");
         result["browser"] = browser;
         result["workload"] = args.has("video") ? "playback" : "canvas";
         result["viewport"] = width + "x" + height;
-        result["visible_fps"] = gaps.size() * 1000 / accumulate(gaps.begin(), gaps.end(), 0.0);
+        result["visible_fps"] = (gaps.size() + 1) / (finished - first);
         result["gap_p95_ms"] = ::rank(gaps, 95);
         for (auto gap : gaps)
             result["gaps_ms"].append(gap);

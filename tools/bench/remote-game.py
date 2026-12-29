@@ -27,6 +27,14 @@ def stats(values, precise=False):
     return result
 
 
+def check_input_timing(keys):
+    last_sent = last_due = -1
+    for sent, _, due in keys:
+        if sent < last_sent or not last_due < due <= sent:
+            raise ValueError("invalid viewer input timing")
+        last_sent, last_due = sent, due
+
+
 def injections_on_time(keys):
     return all(sent - due < 250_000_000 for sent, _, due in keys)
 
@@ -46,21 +54,44 @@ def responses(raw):
     return latency, missed
 
 
-def frame_intervals(raw):
+def measurement_window(raw):
     (start, rx, tx), (end, rx2, tx2) = raw["bytes"]
     if end <= start or rx2 < rx or tx2 < tx:
         raise ValueError("invalid byte snapshots")
+    return start, end
+
+
+def check_video_window(raw):
+    (start, rx, _), (end, rx2, _) = raw["bytes"]
+    if rx2 <= rx:
+        raise ValueError("no downstream video bytes")
+    if any(not start <= sent < end for sent, _, _ in raw["key"]):
+        raise ValueError("video key outside measurement window")
+
+
+def processes_ok(result):
+    mode = result.get("mode")
+    exits = [result.get("gui_exit")]
+    if mode == "video" or "host_exit" in result:
+        exits.append(result.get("host_exit"))
+    return (mode in ("local", "loopback", "viewer", "video")
+            and result.get("timed_out") is False and "error" not in result
+            and result.get("codec_errors", []) == []
+            and all(type(code) is int and code == 0 for code in exits))
+
+
+def frame_intervals(raw):
+    start, end = measurement_window(raw)
     times = [t for t, _, _ in raw["frame"] if start <= t < end]
     gaps = [b - a for a, b in zip(times, times[1:])]
     return times, gaps
 
 
-def summarize(raw, precise=False):
+def summarize(raw, precise=False, local=False):
     (start, rx, tx), (end, rx2, tx2) = raw["bytes"]
     times, gaps = frame_intervals(raw)
     latency, missed = responses(raw)
-    edges = [start, *times, end]
-    longest = max(b - a for a, b in zip(edges, edges[1:]))
+    longest = max(times[0] - start, end - times[-1], max(gaps, default=0)) if times else end - start
     seconds = (end - start) / 1e9
     fps = len(times) * 1_000_000_000 / (end - start) if precise else round(len(times) / seconds, 2)
     down = 8000 * (rx2 - rx) / (end - start) if precise else round(8e-6 * (rx2 - rx) / seconds, 3)
@@ -68,8 +99,8 @@ def summarize(raw, precise=False):
                 gap_ms=stats(gaps), longest_hold_ms=longest / 1e6,
                 response_ms=stats(latency, precise), matched=len(latency), missed=missed,
                 injection_lag_ms=stats([t - due for t, _, due in raw["key"]]),
-                down_mbps=down,
-                up_mbps=round(8e-6 * (tx2 - tx) / seconds, 3))
+                down_mbps=None if local else down,
+                up_mbps=None if local else round(8e-6 * (tx2 - tx) / seconds, 3))
 
 
 def marker_timing(seconds):
@@ -230,7 +261,7 @@ def stage_summary(server, gui):
     return result if enabled else None
 
 
-def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
+def correlate(server, gui, preferred="nvidia", encoder_first="nvidia", *, incomplete=False):
     """Match one fresh writer trial. Exact commits can reuse a video sequence."""
     if preferred not in VIDEO_BACKENDS:
         preferred = "nvidia"
@@ -258,7 +289,7 @@ def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
             last[stream] = seq
             yield event, stream, seq, kind, base, backend
 
-    packets = iter(events(server, ("encode",)))
+    packets = events(server, ("encode",))
     pairs, previous = {}, {}
     transitions, routes = [], {}
     encoders, decoders = set(), set()
@@ -292,9 +323,12 @@ def correlate(server, gui, preferred="nvidia", encoder_first="nvidia"):
             transitions.append(dict(stream=stream, sequence=seq, before=routes[stream], after=pair))
         routes[stream] = pair
     if next(packets, None):
-        raise ValueError("unmatched server encode")
+        if not incomplete:
+            raise ValueError("unmatched server encode")
+        # A failed viewer can exit while the last encoded frames are in flight.
+        counts["unmatched"] = 1 + sum(1 for _ in packets)
     return dict(**counts, pairs=pairs, mixed=len(pairs) > 1, transitions=transitions,
-                verified=sum(pairs.values()), passed=bool(pairs) and not counts["failed"],
+                verified=sum(pairs.values()), passed=bool(pairs) and not counts["failed"] and "unmatched" not in counts,
                 awaiting_repair=sorted(previous),
                 encoder_fallback=sorted(encoders - {encoder_first}),
                 decoder_fallback=sorted(decoders - {preferred}))
@@ -323,12 +357,23 @@ def cadence(source, viewer):
 
 
 def compare(lines, result):
-    raw = result["raw"]
-    missed = result["summary"]["missed"]
-    if type(result["complete"]) is not bool:
+    # A failed codec probe exits before the viewer can open its trace.
+    if ("raw" not in result and result["complete"] is False and result.get("mode") == "video"
+            and isinstance(result.get("error"), str) and result["error"]):
+        raw = dict(key=[], frame=[], bytes=[])
+    else:
+        raw = result["raw"]
+    summary = result.get("summary", {})
+    if not isinstance(summary, dict) or not isinstance(raw, dict):
+        raise ValueError("expected viewer summary and raw objects")
+    claimed = summary.get("missed", [])
+    complete = result["complete"]
+    if type(complete) is not bool:
         raise ValueError("expected boolean viewer complete")
-    if not isinstance(missed, list) or any(type(k) is not int or not 1 <= k <= 20 for k in missed):
+    if not isinstance(claimed, list) or any(type(k) is not int or not 1 <= k <= 20 for k in claimed):
         raise ValueError("invalid viewer missed markers")
+    if "matched" in summary and type(summary["matched"]) is not int:
+        raise ValueError("invalid viewer matched count")
     for kind in ("key", "frame"):
         if not isinstance(raw[kind], list):
             raise ValueError(f"expected viewer {kind} list")
@@ -339,11 +384,7 @@ def compare(lines, result):
                     or (kind == "frame" and (not 1 <= row[1] <= 65535 or row[2] > 20))):
                 raise ValueError(f"invalid viewer {kind} row: {row}")
 
-    last_sent = last_due = -1
-    for sent, _, due in raw["key"]:
-        if sent < last_sent or not last_due < due <= sent:
-            raise ValueError("invalid viewer input timing")
-        last_sent, last_due = sent, due
+    check_input_timing(raw["key"])
 
     errors = []
     game_keys = []
@@ -388,7 +429,8 @@ def compare(lines, result):
             raise ValueError(f"unexpected game record: {line.strip()}")
 
     expected = list(range(1, 21))
-    if [k for _, k, _ in raw["key"]] != expected:
+    ordered = [k for _, k, _ in raw["key"]] == expected
+    if not ordered:
         errors.append("expected viewer keys 1 through 20 in order")
     if game_keys != expected:
         errors.append(f"unexpected game keys: {game_keys}")
@@ -411,16 +453,44 @@ def compare(lines, result):
         errors.append("no viewer frames")
 
     window = None
-    if "bytes" in raw:
-        snapshots = raw["bytes"]
-        if (not isinstance(snapshots, list) or len(snapshots) != 2
-                or any(not isinstance(row, list) or len(row) != 3
-                       or any(type(n) is not int or n < 0 for n in row) for row in snapshots)):
-            raise ValueError("invalid byte snapshots")
-        frame_intervals(raw)
-        start, end = snapshots[0][0], snapshots[1][0]
+    snapshots = raw.get("bytes", [])
+    if (not isinstance(snapshots, list) or len(snapshots) > 2
+            or any(not isinstance(row, list) or len(row) != 3
+                   or any(type(n) is not int or n < 0 for n in row) for row in snapshots)):
+        raise ValueError("invalid byte snapshots")
+    if len(snapshots) == 2:
+        start, end = measurement_window(raw)
         window = cadence(source, {t: ns for t, ns in observed.items() if start <= ns < end})
+        if complete and result.get("mode") == "video":
+            try:
+                check_video_window(raw)
+            except ValueError as error:
+                errors.append(str(error))
+                complete = False
+    else:
+        errors.append("missing viewer byte snapshots")
+        complete = False
 
+    latency, missed = responses(raw)
+    if "missed" not in summary or "matched" not in summary:
+        errors.append("missing viewer response summary")
+        complete = False
+    elif claimed != missed or summary["matched"] != len(latency):
+        errors.append("viewer summary disagrees with raw responses")
+        complete = False
+    if complete and (not ordered or missed or not injections_on_time(raw["key"]) or not processes_ok(result)):
+        errors.append("inconsistent viewer completion")
+        complete = False
+    if complete and not result.get("production"):
+        # Historical reports omit some fields. Stability trials retain unrounded video metrics.
+        mode = result["mode"]
+        for precise in ((False, True) if mode == "video" else (False,)):
+            expected_summary = summarize(raw, precise, mode == "local")
+            if all(summary.get(k, v) == v for k, v in expected_summary.items()):
+                break
+        else:
+            errors.append("viewer measurements disagree with raw events")
+            complete = False
     details = [dict(marker=k, poll_tick=polls.get(k),
                     surface_ticks=[t for t, m in surfaces.items() if m == k],
                     viewer_ticks=[t for t, m in frames.items() if m == k])
@@ -432,7 +502,7 @@ def compare(lines, result):
             ms = stats(values, precise=True)
             timing[name] = dict(p50_ms=ms["p50"], p95_ms=ms["p95"],
                                 over_budget=sum(v * 60 > 1_000_000_000 for v in values))
-    return dict(source_timing=timing, viewer_complete=result["complete"], viewer_ticks=len(frames),
+    return dict(source_timing=timing, viewer_complete=complete, viewer_ticks=len(frames),
                 surface_ticks=len(surfaces), missed=details, errors=errors,
                 cadence=dict(full=cadence(source, observed), window=window)
                 if len(observed) == len(frames) else None)
@@ -442,6 +512,12 @@ def self_test():
     for lag, expected in ((249_999_999, True), (250_000_000, False), (250_000_001, False)):
         assert stats([lag])["p100"] == 250
         assert injections_on_time([(1, 1, 1), (lag + 2, 2, 2)]) == expected
+    for keys in ([(1, 1, 2)], [(4, 1, 1), (3, 2, 2)], [(2, 1, 2), (3, 2, 1)]):
+        try:
+            check_input_timing(keys)
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid input timing")
     assert encoder_paths(["n2t-encoder nvidia rgba", "n2t-encoder nvidia rgba",
                           "n2t-encoder nvidia yuv420p", "n2t-encoder vaapi nv12"]) == {
         "nvidia/rgba": 2, "nvidia/yuv420p": 1, "vaapi/nv12": 1}
@@ -486,6 +562,8 @@ def self_test():
     same = [server[0], "n2t-video encode 1 7 P 4 nvidia"]
     failed = correlate(same, [gui[0], "n2t-video failed 1 7 P 4 -", exact])
     assert not failed["passed"] and failed["failed"] == failed["verified"] == failed["repairs"] == 1
+    partial = correlate(same, gui[:1], incomplete=True)
+    assert not partial["passed"] and partial["verified"] == partial["unmatched"] == 1
     for sent, shown in ((server, gui), (same, gui), (server, gui[:1]), (server[:1], gui), (server, [*gui, gui[1]]),
                         (server, [gui[0], exact]), (server[1:], gui[1:]),
                         (server, [gui[0], "n2t-video present 2 7 P 4 software"]),
@@ -561,7 +639,8 @@ def self_test():
              (f"key {k} {k} {900000000000 + k}", f"surface {k} {k} {900000000000 + k}")]
     raw["key"] = [[k, k, k] for k in keys]
     raw["frame"] = [[k + 10, k, k] for k in keys]
-    viewer = dict(raw=raw, summary=summarize(raw), complete=True)
+    viewer = dict(raw=raw, summary=summarize(raw), complete=True, mode="video",
+                  timed_out=False, gui_exit=0, host_exit=0)
     slow = dict(raw, frame=[[k * 1_000_000 + 90_000_000, k, k] for k in keys[:-1]])
     failed = dict(raw=slow, summary=summarize(slow), complete=False)
     missing = dict(complete=False)
@@ -573,7 +652,36 @@ def self_test():
     assert pooled["gap_ms"]["p95"] == pooled["gap_ms"]["p100"] == 1
     assert pooled["longest_hold_ms"] == viewer["summary"]["longest_hold_ms"]
     assert aggregate([missing])["summary"]["response_ms"] is None
-    assert not compare(lines, viewer)["errors"]
+    success = compare(lines, viewer)
+    assert success["viewer_complete"] and not success["errors"]
+    for changed in (dict(raw, frame=[[k + 1000000, k, k] for k in keys]),
+                    dict(raw, bytes=[[0, 0, 0], [2_000_000_000, 500000, 0]])):
+        stale = compare(lines, dict(viewer, raw=changed))
+        assert not stale["viewer_complete"] and not stale["missed"] and stale["errors"]
+    for mode in ("local", "video"):
+        summary = summarize(raw, precise=mode == "video", local=mode == "local")
+        assert compare(lines, dict(viewer, mode=mode, summary=summary))["viewer_complete"]
+    early = compare(lines, dict(mode="video", complete=False, error="codec probe failed"))
+    assert not early["viewer_complete"] and early["surface_ticks"] == 20 and early["errors"]
+    for field in ("mode", "host_exit", "gui_exit", "timed_out", "summary"):
+        trial = viewer.copy()
+        del trial[field]
+        assert not compare(lines, trial)["viewer_complete"]
+    for snapshots in ([], raw["bytes"][:1]):
+        partial = compare(lines, dict(raw=dict(raw, bytes=snapshots), complete=False))
+        assert partial["errors"] and not partial["viewer_complete"]
+        assert partial["cadence"]["full"] and partial["cadence"]["window"] is None
+    for snapshots in ([], [[0, 0, 0], [30, 0, 0]], [[2, 0, 0], [30, 1, 0]]):
+        assert not compare(lines, dict(viewer, raw=dict(raw, bytes=snapshots)))["viewer_complete"]
+    assert not compare(lines, dict(viewer, complete=False))["viewer_complete"]
+    stale = compare(lines, dict(viewer, raw=slow))
+    assert stale["errors"] and not stale["viewer_complete"] and stale["missed"][0]["marker"] == 20
+    for change in (dict(summary=dict(missed=[], matched=19)), dict(summary=dict(missed=[])),
+                   dict(summary=dict(missed=[1])),
+                   dict(timed_out=True), dict(timed_out=0), dict(gui_exit=False), dict(host_exit=1),
+                   dict(error="failed")):
+        rejected = compare(lines, dict(viewer, **change))
+        assert rejected["errors"] and not rejected["viewer_complete"]
     for log, error in [
             (["surface 1 1 1"], "tick 1: latest key 0, surface 1"),
             (["key 1 1 1", "surface 1 2 2"], "tick 1: latest key 1, surface 2"),
@@ -626,6 +734,7 @@ def self_test():
         dict(viewer, raw=dict(raw, key=[[1, 1, 2]])),
         dict(viewer, summary=dict(missed={})),
         dict(viewer, summary=dict(missed=[False])),
+        dict(viewer, summary=dict(missed=[], matched=True)),
     ):
         try:
             compare(lines, invalid)
@@ -690,22 +799,52 @@ CODEC_ERROR = 70
 PEER_CLOSED = 71
 
 
+SSH_OPTIONS = ["-S", "none", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+               "-oUpdateHostKeys=no", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+               "-oForwardX11=no", "-oIdentityAgent=none", "-oIdentitiesOnly=yes"]
+
+
 def host_command(args, command):
     if not args.host:
         return command
-    return ["ssh", "-F", args.config, "-S", "none", "-T", "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no", "-oClearAllForwardings=yes",
-            "--", args.host, *command]
+    return ["ssh", "-F", args.config, *SSH_OPTIONS, "--", args.host, *command]
+
+
+def trial_environment(work):
+    return dict(PATH="/usr/bin:/bin:/usr/sbin", HOME=work, TMPDIR=work, XDG_RUNTIME_DIR=work,
+                XDG_STATE_HOME=work, XDG_CONFIG_HOME=work, SDL_VIDEO_DRIVER="offscreen",
+                SDL_RENDER_DRIVER="opengles2", EGL_PLATFORM="surfaceless",
+                LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2", N2T_GPU_LINK="0", N2T_SSH_AUTO="0")
+
+
+def decoder_environment(env, decoder):
+    env = env.copy()
+    if decoder != "software":
+        del env["LIBGL_ALWAYS_SOFTWARE"]
+    default_renderer = "software" if decoder == "software" else "opengles2"
+    env["SDL_RENDER_DRIVER"] = os.environ.get("SDL_RENDER_DRIVER") or default_renderer
+    if env["SDL_RENDER_DRIVER"] == "software":
+        # SDL can otherwise upload the software framebuffer to GL on every present.
+        env["SDL_FRAMEBUFFER_ACCELERATION"] = os.environ.get("SDL_FRAMEBUFFER_ACCELERATION", "0")
+    return env
 
 
 def probe(role, requested, choices, command, details, **kwargs):
+    env = kwargs.get("env")
     for name in choices if requested == "auto" else [requested]:
-        record = dict(role=role, codec=name)
+        if role == "decoder":
+            kwargs["env"] = decoder_environment(env, name)
+        record = dict(role=role, codec=name, exit=None)
         details["probes"].append(record)
         try:
-            proc = sp.run([*command, name], stdout=sp.PIPE, stderr=sp.PIPE, timeout=10, **kwargs)
-        except (OSError, sp.TimeoutExpired) as error:
-            record["error"] = str(error)
+            # Leave endpoint diagnostics on private stderr, outside the JSON report.
+            proc = sp.run([*command, name], stdout=sp.PIPE, timeout=10, **kwargs)
+        except sp.TimeoutExpired:
+            record["error"] = "timed out"
+            return None
+        except OSError as error:
+            print(error, file=sys.stderr)
+            record["error"] = "launch failed"
             return None
         record["exit"] = proc.returncode
         if proc.returncode == 0:
@@ -718,7 +857,7 @@ def probe(role, requested, choices, command, details, **kwargs):
                     return None
             details[role] = name
             return proc.stdout
-        record["error"] = proc.stderr.decode(errors="replace")[-1500:]
+        record["error"] = "unavailable" if proc.returncode == CODEC_ERROR else "probe failed"
         if proc.returncode != CODEC_ERROR:
             break
     return None
@@ -734,20 +873,13 @@ def video(args, env, stack):
         packet = probe("encoder", args.encoder, ENCODERS,
                        host_command(args, [build / "game-video", "probe-encoder"]), details,
                        stdin=sp.DEVNULL)
-        hardware_env = env.copy()
-        del hardware_env["LIBGL_ALWAYS_SOFTWARE"]
-        if packet is None or (args.decoder == "auto" and
-                              probe("decoder", "auto", DECODERS, [binary, "probe-decoder"],
-                                    details, input=packet, env=hardware_env) is None):
+        if packet is not None and args.decoder == "auto":
+            packet = probe("decoder", "auto", DECODERS, [binary, "probe-decoder"],
+                           details, input=packet, env=env)
+        if packet is None:
             return dict(mode="video", complete=False, error="codec probe failed", **details)
     encoder, decoder = details["encoder"], details["decoder"]
-    if decoder != "software":
-        del env["LIBGL_ALWAYS_SOFTWARE"]
-    default_renderer = "software" if decoder == "software" else "opengles2"
-    env["SDL_RENDER_DRIVER"] = os.environ.get("SDL_RENDER_DRIVER") or default_renderer
-    if env["SDL_RENDER_DRIVER"] == "software":
-        # SDL can otherwise upload the software framebuffer to GL on every present.
-        env["SDL_FRAMEBUFFER_ACCELERATION"] = os.environ.get("SDL_FRAMEBUFFER_ACCELERATION", "0")
+    env = decoder_environment(env, decoder)
     if args.source == "n2t":
         driver = build / "remote-game.py" if args.host else Path(__file__).resolve()
         command = ["python3", driver, "video-host", "--build", build, "--encoder", encoder]
@@ -799,10 +931,7 @@ def run(args, work, stack):
     os.chdir(work)
     if not re.fullmatch(r"/[\w./-]+", work, re.ASCII) or len(work) > 85:
         sys.exit("use a short TMPDIR with simple path components")
-    env = dict(PATH="/usr/bin:/bin:/usr/sbin", HOME=work, TMPDIR=work, XDG_RUNTIME_DIR=work,
-               XDG_STATE_HOME=work, XDG_CONFIG_HOME=work, SDL_VIDEO_DRIVER="offscreen",
-               SDL_RENDER_DRIVER="opengles2", EGL_PLATFORM="surfaceless",
-               LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2", N2T_GPU_LINK="0", N2T_SSH_AUTO="0")
+    env = trial_environment(work)
     if args.mode == "video":
         return video(args, env, stack)
     size = ["--width", "1920", "--height", "1080"]
@@ -846,7 +975,8 @@ def run(args, work, stack):
 
     if args.mode != "viewer":
         sp.run([*cc, "-o", "game"], check=True, stdout=sys.stderr)
-        Path("cli").symlink_to(args.build / "n2t")
+        if args.mode in ("host", "loopback"):
+            Path("cli").symlink_to(args.build / "n2t")
         uri = "unix://" + work + "/sock"
         start("n2t-server", "--socket", work + "/sock", ready="sock")
         if args.game_trace:
@@ -858,7 +988,8 @@ def run(args, work, stack):
             command = [args.build / "game-video", "host", args.encoder, work + "/sock"]
             if args.encoder != "libx264":
                 del env["LIBGL_ALWAYS_SOFTWARE"]
-            sys.exit(sp.run(command, env=env, timeout=30).returncode)
+            status = sp.run(command, env=env, timeout=30).returncode
+            sys.exit(PEER_CLOSED if status == -signal.SIGPIPE else status)
         if args.mode == "host":
             print(work, flush=True)
             try:
@@ -874,8 +1005,7 @@ def run(args, work, stack):
             sys.exit("ssh client missing")
         config = args.config or (work + "/client")
         Path("ssh").write_text(f'#!/bin/sh\nunset LD_PRELOAD N2T_VIDEO_DECODER N2T_VIDEO_OVERLAP N2T_VIDEO_STAGES N2T_NVENC_RGB\nexec {ssh} -F "$CONFIG" '
-                               '-S none -oStrictHostKeyChecking=yes -oUpdateHostKeys=no '
-                               '-oClearAllForwardings=yes "$@"\n')
+                               f'{" ".join(SSH_OPTIONS)} "$@"\n')
         Path("ssh").chmod(0o700)
         env.update(PATH=work + ":" + env["PATH"], CONFIG=str(config))
         uri = f"ssh://{args.host or 'fixture'}/{remote}/cli bridge --socket {remote}/sock"
@@ -936,6 +1066,7 @@ def report(args, gui, timed_out, **details):
                     or any(a >= b for a, b in zip(stamps, stamps[1:]))):
                 raise ValueError("invalid monotonic snapshots")
         keys = raw["key"]
+        check_input_timing(keys)
         if [k for _, k, _ in keys] != list(range(1, 21))[:len(keys)]:
             raise ValueError("expected keys 1 through 20 in order")
         if args.mode == "video" or details.get("production"):
@@ -947,20 +1078,13 @@ def report(args, gui, timed_out, **details):
             if len(raw["bytes"]) < 2:
                 responses(raw)  # Check marker timing even on a partial trace.
         if len(raw["bytes"]) >= 2:
-            summary = summarize(raw, args.stability_check)
+            summary = summarize(raw, args.stability_check, args.mode == "local")
             if args.mode == "video":
-                (start, rx, _), (end, rx2, _) = raw["bytes"]
-                if rx2 == rx:
-                    raise ValueError("no downstream video bytes")
-                if any(not start <= sent < end for sent, _, _ in keys):
-                    raise ValueError("video key outside measurement window")
-            if args.mode == "local":
-                summary["down_mbps"] = summary["up_mbps"] = None
+                check_video_window(raw)
             if len(keys) == 20:
                 if details.get("production"):
                     result["measurement"] = production_metrics(raw, args.seconds)
-                result.update(summary=summary, complete=not timed_out and gui.returncode == 0
-                              and details.get("host_exit", 0) == 0 and not summary["missed"]
+                result.update(summary=summary, complete=processes_ok(result) and not summary["missed"]
                               and injections_on_time(keys))
     except (OSError, ValueError, OverflowError) as error:
         result["error"] = str(error)
@@ -1031,15 +1155,22 @@ if __name__ == "__main__":
                 if not args.server_log or result.get("production") is not True or result.get("mode") not in ("viewer", "loopback"):
                     parser.error("production compare needs a production viewer and both endpoint logs")
                 duration = result.get("bench_seconds", 5)
-                metrics = production_metrics(result["raw"], duration)
-                report["measurement"] = metrics
-                if ("bench_seconds" in result or "measurement" in result or "marker_timing" in result) and (
-                        result.get("measurement") != metrics or result.get("marker_timing") != metrics["marker_timing"]):
-                    raise ValueError("inconsistent production measurement")
+                raw = result["raw"]
+                if len(raw.get("bytes", [])) == 2 and len(raw["key"]) == 20 and "summary" in result:
+                    metrics = production_metrics(raw, duration)
+                    report["measurement"] = metrics
+                    if ("bench_seconds" in result or "measurement" in result or "marker_timing" in result) and (
+                            result.get("measurement") != metrics or result.get("marker_timing") != metrics["marker_timing"]):
+                        raise ValueError("inconsistent production measurement")
+                    if result["summary"] != summarize(raw):
+                        report["errors"].append("inconsistent production summary")
+                if not report["viewer_complete"]:
+                    report["errors"].append("inconsistent or incomplete production trial")
                 with args.server_log.open() as server, args.gui_log.open() as gui:
                     check_host_duration(server, duration)
                     server.seek(0)
-                    report["video"] = video_stats = correlate(server, gui, result.get("preferred_decoder", "nvidia"))
+                    report["video"] = video_stats = correlate(
+                        server, gui, result.get("preferred_decoder", "nvidia"), incomplete=not result["complete"])
                     server.seek(0)
                     gui.seek(0)
                     stages = stage_summary(server, gui)
@@ -1047,12 +1178,10 @@ if __name__ == "__main__":
                         report["stages"] = stages
                         server.seek(0)
                         video_stats["encoder_paths"] = encoder_paths(server)
-                if (result["summary"] != summarize(result["raw"]) or result["gui_exit"] != 0
-                        or result["timed_out"] is not False or result["summary"]["matched"] != 20
-                        or not injections_on_time(result["raw"]["key"])):
-                    report["errors"].append("inconsistent or incomplete production trial")
                 if not video_stats["verified"]:
                     report["errors"].append("no verified H.264 presentation")
+                if video_stats.get("unmatched"):
+                    report["errors"].append("unmatched server encode")
                 if video_stats["failed"]:
                     report["errors"].append("H.264 decode or presentation failure")
                 if video_stats["awaiting_repair"]:
@@ -1100,7 +1229,8 @@ if __name__ == "__main__":
             except (OSError, KeyError, ValueError) as error:
                 if count == 1 and not automatic:
                     raise
-                trial = dict(mode=args.mode, complete=False, error=str(error))
+                print(error, file=sys.stderr)
+                trial = dict(mode=args.mode, complete=False, error="trial setup failed")
             if trial is None:  # Host mode has no viewer trace.
                 sys.exit()
             trials.append(trial)

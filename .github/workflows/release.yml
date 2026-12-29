@@ -7,11 +7,13 @@ on:
 concurrency: release-main
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
   issues: write
 
 env:
+  BUILD_SHA: ${{ github.sha }}
   GHOSTTY_TARGETS: >-
     linux-x86_64-gnu linux-aarch64-gnu linux-x86_64-musl linux-aarch64-musl
     darwin-aarch64 darwin-x86_64 freebsd-x86_64
@@ -21,9 +23,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    steps:
+    steps: &ghostty_steps
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
 
       - name: Fetch pinned libghostty-vt
@@ -31,6 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
           revision=$(git rev-parse HEAD:thirdparty/ghostty)
           test "$(grep '^revision=' tools/dist.sh)" = "revision=$revision"
           tag=ghostty-vt-$revision
@@ -92,13 +96,13 @@ jobs:
           TAG: ${{ steps.ghostty.outputs.tag }}
         run: |
           tar -czf "$RUNNER_TEMP/ghostty-vt.tar.gz" -C "$RUNNER_TEMP/payload" .
-          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+          gh release create "$TAG" --target "$BUILD_SHA" --prerelease --latest=false \
             --title "$TAG" --notes "libghostty-vt headers, shared libraries and notices." \
             "$RUNNER_TEMP/ghostty-vt.tar.gz"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ghostty
+          name: ghostty-${{ env.BUILD_SHA }}
           path: ${{ runner.temp }}/ghostty-vt.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -106,25 +110,42 @@ jobs:
 
   binaries:
     needs: ghostty
-    permissions:
+    permissions: &build_permissions
+      actions: read
       contents: read
-    strategy:
+    strategy: &build_strategy
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    steps:
+    steps: &binary_steps
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &download_ghostty
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ghostty
+          name: ghostty-${{ env.BUILD_SHA }}
           path: ${{ runner.temp }}
 
+      - name: Keep the original tested archives on a rerun
+        if: github.run_attempt != '1'
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: binaries-${{ env.BUILD_SHA }}-${{ matrix.runner }}
+        run: |
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME")
+          jq -er --arg name "$NAME" '
+            "reuse=\(any(.artifacts[]; .name == $name and .expired == false))"
+          ' <<< "$artifacts" >> "$GITHUB_OUTPUT"
+
       - name: Build and smoke-test the native packages
+        if: steps.previous.outputs.reuse != 'true'
         shell: bash
         run: |
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
           cd "$RUNNER_TEMP"
           mkdir payload assets
           tar -xzf ghostty-vt.tar.gz -C payload
@@ -166,8 +187,9 @@ jobs:
           done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.previous.outputs.reuse != 'true'
         with:
-          name: binaries-${{ matrix.runner }}
+          name: binaries-${{ env.BUILD_SHA }}-${{ matrix.runner }}
           path: ${{ runner.temp }}/assets/*.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -176,24 +198,29 @@ jobs:
   release:
     needs: binaries
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      object: ${{ steps.version.outputs.object }}
+      commit: ${{ steps.version.outputs.commit }}
+      release_id: ${{ steps.version.outputs.release_id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - *download_ghostty
+      - &download_binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ghostty
-          path: ${{ runner.temp }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: binaries-*
+          pattern: binaries-${{ env.BUILD_SHA }}-*
           merge-multiple: true
           path: ${{ runner.temp }}/assets
 
-      - name: Build and verify executable ZIP
+      - &package
+        name: Build and verify executable ZIP
         run: |
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
           bash tests/test_binary_install.sh
           bash tests/test_source_cache.sh
           payload="$RUNNER_TEMP/payload"
@@ -207,7 +234,7 @@ jobs:
             tar -tzf "$N2T_BINARY_DIR/n2t-runtime-$target.tar.gz" lib/libghostty-vt.so.1 bin/lua
           done
           read -ra targets <<< "$GHOSTTY_TARGETS"
-          N2T_BINARY_TAG=nightly make package
+          N2T_BINARY_TAG="${VERSION_TAG:-nightly}" make package
           sha256sum -c n2t.sha256 n2t-source.zip.sha256
           unzip -tq ./n2t
           unzip -p ./n2t ghostty/NOTICE-ghostty.txt | cmp - "$payload/NOTICE-ghostty.txt"
@@ -215,65 +242,258 @@ jobs:
             unzip -tq ./n2t "ghostty/$target/include/ghostty/vt.h" "ghostty/$target/lib/libghostty-vt.*"
           done
 
+      - name: Check release recovery offline
+        run: bash tests/test_release.sh
+
       - name: Publish rolling nightly
+        id: nightly
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(n2t.sha256 n2t-source.zip n2t-source.zip.sha256)
+          repo="repos/$GITHUB_REPOSITORY"
+          require_main() {
+            tip=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+            [[ $tip =~ ^[0-9a-f]{40}$ ]]
+            if [[ $tip != "$GITHUB_SHA" ]]; then
+              echo "Skipping nightly and Release Please because main now points to $tip"
+              exit 0
+            fi
+          }
+          publish() {
+            require_main
+            gh "$@"
+          }
+          uploaded() {
+            jq -e --arg name "${1##*/}" --arg hash "sha256:$2" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $hash)' <<< "$current" >/dev/null
+          }
+          archive_uploaded() {
+            digest=${1%.tar.gz}
+            uploaded "$1" "${digest##*-}"
+          }
+          require_main
           notes="Built from $GITHUB_SHA on main."
+          files=(n2t-source.zip n2t-source.zip.sha256 n2t.sha256 n2t)
           stage="$RUNNER_TEMP/nightly"
           mkdir "$stage"
-          for file in "$N2T_BINARY_DIR"/n2t-*.tar.gz; do
+          for file in "$N2T_BINARY_DIR"/n2t-{,runtime-}linux-{x86_64,aarch64}-{gnu,musl}.tar.gz; do
             digest=$(sha256sum < "$file")
             name=${file##*/}
             ln "$file" "$stage/${name%.tar.gz}-${digest%% *}.tar.gz"
           done
-          if gh release view nightly >/dev/null 2>&1; then
-            current=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/nightly")
+          status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$repo/releases/tags/nightly")
+          if [[ $status == 404 ]]; then
+            refs=$(gh api "$repo/git/matching-refs/tags/nightly")
+            jq -e 'type == "array" and all(.[]; .ref != "refs/tags/nightly")' <<< "$refs"
+            publish release create nightly --target "$GITHUB_SHA" --title Nightly \
+              --notes "$notes" --latest "$stage"/*.tar.gz "${files[@]}"
+          else
+            test "$status" = 200
+            current=$(jq -ec 'select(.tag_name == "nightly" and (.assets | type == "array"))' "$RUNNER_TEMP/nightly.json")
             # Keep the published launcher's pair per target and any staged retries.
             previous="$RUNNER_TEMP/previous"
             if jq -e 'any(.assets[]; .name == "n2t" and .state == "uploaded")' <<< "$current" >/dev/null; then
               gh release download nightly --pattern n2t --output "$previous"
               hash=$(jq -er '.assets[] | select(.name == "n2t") | .digest' <<< "$current")
+              [[ $hash =~ ^sha256:[0-9a-f]{64}$ ]]
               echo "${hash#sha256:}  $previous" | sha256sum -c
             fi
             while read -r name; do
               [[ $name =~ ^n2t-(runtime-)?linux-(x86_64|aarch64)-(gnu|musl)-([0-9a-f]{64})\.tar\.gz$ ]] || continue
               [[ -f $stage/$name ]] && continue
-              if [[ -f $previous ]]; then
-                LC_ALL=C grep -aFq "${BASH_REMATCH[4]}" "$previous" && continue
-                test "$?" = 1
-              fi
-              gh release delete-asset nightly "$name" --yes
+              [[ -f $previous ]] || continue
+              LC_ALL=C grep -aFq "${BASH_REMATCH[4]}" "$previous" && continue
+              test "$?" = 1
+              publish release delete-asset nightly "$name" --yes
             done < <(jq -r '.assets[].name' <<< "$current")
             for file in "$stage"/*.tar.gz; do
-              digest=${file%.tar.gz}
-              if ! jq -e --arg name "${file##*/}" --arg hash "sha256:${digest##*-}" \
-                'any(.assets[]; .name == $name and .digest == $hash)' <<< "$current" >/dev/null; then
-                gh release upload nightly --clobber "$file"
-              fi
+              archive_uploaded "$file" && continue
+              test "$?" = 1
+              publish release upload nightly --clobber "$file"
             done
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
-              -f sha="$GITHUB_SHA" -F force=true
-            gh release upload nightly --clobber "${assets[@]}"
-            gh release upload nightly --clobber n2t
-            gh release edit nightly --notes "$notes" --prerelease=false --latest
-          else
-            gh release create nightly --target "$GITHUB_SHA" --title Nightly \
-              --notes "$notes" --latest "${assets[@]}" "$stage"/*.tar.gz n2t
           fi
+          current=$(gh api "$repo/releases/tags/nightly")
+          for file in "$stage"/*.tar.gz; do
+            archive_uploaded "$file"
+          done
+          # Once promotion starts, finish both pairs even if another push arrives.
+          require_main
+          for attempt in 1 2 3; do
+            missing=()
+            for file in "${files[@]}"; do
+              digest=$(sha256sum < "$file")
+              uploaded "$file" "${digest%% *}" && continue
+              test "$?" = 1
+              missing+=("$file")
+            done
+            if (( ${#missing[@]} == 0 )); then break; fi
+            if (( attempt == 3 )); then
+              echo "Nightly verification failed for ${missing[*]}" >&2
+              exit 1
+            fi
+            gh release upload nightly --clobber "${missing[@]}" || echo "Rechecking nightly after upload failure"
+            current=$(gh api "$repo/releases/tags/nightly")
+          done
+          gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true
+          gh release edit nightly --notes "$notes" --prerelease=false --latest
+          require_main
+          echo "current=true" >> "$GITHUB_OUTPUT"
 
-      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+      - name: Run Release Please
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        if: steps.nightly.outputs.current == 'true'
         id: release
 
-      - name: Attach packages to the versioned release
+      - name: Keep nightly marked latest
         if: steps.release.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag_name }}
         run: |
-          gh release edit nightly --latest
-          N2T_BINARY_TAG="$TAG" make package
-          sha256sum -c n2t.sha256 n2t-source.zip.sha256
-          unzip -tq ./n2t
-          gh release upload "$TAG" "$N2T_BINARY_DIR"/n2t-*.tar.gz n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ $tip =~ ^[0-9a-f]{40}$ ]]
+          if [[ $tip == "$GITHUB_SHA" ]]; then gh release edit nightly --latest; fi
+
+      - name: Identify the versioned release and its source commit
+        if: steps.release.outputs.release_created == 'true' || github.run_attempt != '1'
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREATED: ${{ steps.release.outputs.release_created }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          tag=v$(jq -er '.["."]' .release-please-manifest.json)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $CREATED == true ]]; then test "$RELEASE_TAG" = "$tag"; fi
+          # ls-remote reports a second, peeled ref for annotated tags.
+          ref=refs/tags/$tag
+          refs=$(git -c credential.helper='!gh auth git-credential' ls-remote origin "$ref" "$ref^{}")
+          object=$(awk -v ref="$ref" '$2 == ref {print $1}' <<< "$refs")
+          peeled=$(awk -v ref="$ref^{}" '$2 == ref {print $1}' <<< "$refs")
+          commit=${peeled:-$object}
+          if [[ $CREATED != true && ! $commit =~ ^[0-9a-f]{40}$ ]]; then exit 0; fi
+          [[ $object =~ ^[0-9a-f]{40}$ && $commit =~ ^[0-9a-f]{40}$ ]]
+          if [[ $commit != "$GITHUB_SHA" ]]; then
+            # A second push can supersede the release PR build before publication.
+            merged=$(git rev-list -1 --first-parent "$GITHUB_SHA" -- .release-please-manifest.json)
+            if [[ $CREATED != true && $commit != "$merged" ]]; then exit 0; fi
+            test "$commit" = "$merged"
+            echo "Rebuilding $tag from $commit instead of $GITHUB_SHA"
+          fi
+          manifest=$(git show "$commit:.release-please-manifest.json")
+          test "$tag" = "v$(jq -er '.["."]' <<< "$manifest")"
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          id=$(jq -er --arg tag "$tag" 'select(.tag_name == $tag and .draft == false) | .id' <<< "$release")
+          [[ $id =~ ^[1-9][0-9]*$ ]]
+          if [[ $CREATED != true && $commit != "$GITHUB_SHA" ]]; then
+            # A full rerun may have no tagged artifacts yet. Tie publication to this run.
+            required=(n2t-{,runtime-}linux-{x86_64,aarch64}-{gnu,musl}.tar.gz n2t-source.zip n2t-source.zip.sha256 n2t.sha256 n2t)
+            missing=$(jq -r --args '([.assets[] | select(.state == "uploaded") | .name]) as $names |
+              ($ARGS.positional - $names) | length' "${required[@]}" <<< "$release")
+            if [[ $missing == 0 ]]; then exit 0; fi
+            jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
+            published=$(jq -er '.published_at | strings' <<< "$release")
+            resume=$(jq -sr --arg published "$published" '
+              any(.[].jobs[].steps[]?; .name == "Run Release Please" and
+                .started_at and .completed_at and
+                .started_at <= $published and $published <= .completed_at and .conclusion != "skipped")' <<< "$jobs")
+            [[ $resume == true ]] || exit 0
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "object=$object" >> "$GITHUB_OUTPUT"
+
+  tagged-ghostty:
+    needs: release
+    if: needs.release.outputs.tag && needs.release.outputs.commit != github.sha
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BUILD_SHA: ${{ needs.release.outputs.commit }}
+    steps: *ghostty_steps
+
+  tagged-binaries:
+    needs: [release, tagged-ghostty]
+    permissions: *build_permissions
+    strategy: *build_strategy
+    runs-on: ${{ matrix.runner }}
+    env:
+      BUILD_SHA: ${{ needs.release.outputs.commit }}
+    steps: *binary_steps
+
+  versioned:
+    needs: [release, tagged-binaries]
+    if: >-
+      !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag &&
+      (needs.release.outputs.commit == github.sha || needs.tagged-binaries.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BUILD_SHA: ${{ needs.release.outputs.commit }}
+      VERSION_TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+      - *download_ghostty
+      - *download_binaries
+      - *package
+
+      - name: Complete the versioned release
+        id: complete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.release.outputs.object }}
+          RELEASE_ID: ${{ needs.release.outputs.release_id }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+          [[ $RELEASE_ID =~ ^[1-9][0-9]*$ ]]
+          files=("$N2T_BINARY_DIR"/n2t-{,runtime-}linux-{x86_64,aarch64}-{gnu,musl}.tar.gz
+                 n2t-source.zip n2t-source.zip.sha256 n2t.sha256 n2t)
+          check_identity() {
+            release=$(gh api "$repo/releases/tags/$VERSION_TAG")
+            id=$(jq -er --arg tag "$VERSION_TAG" 'select(.tag_name == $tag and .draft == false and
+              (.assets | type == "array")) | .id' <<< "$release")
+            test "$id" = "$RELEASE_ID"
+            test "$(gh api "$repo/git/ref/tags/$VERSION_TAG" --jq .object.sha)" = "$TAG_OBJECT"
+          }
+          asset_state() {
+            digest=$(sha256sum < "$1") || return 1
+            jq -er --arg name "${1##*/}" --arg hash "sha256:${digest%% *}" '
+              [.assets[] | select(.name == $name)] |
+              if length == 0 then "missing"
+              elif length == 1 and .[0].state == "uploaded" and .[0].digest == $hash then "verified"
+              elif length == 1 and .[0].state == "starter" and .[0].size == 0 and
+                   (.[0].id | type == "number" and (tostring | test("^[1-9][0-9]*$")))
+              then .[0].id
+              else error("conflicting release asset: " + $name) end
+            ' <<< "$release"
+          }
+          check_assets() {
+            check_identity
+            missing=()
+            for file in "${files[@]}"; do
+              state=$(asset_state "$file")
+              if [[ $state != verified ]]; then missing+=("$file"); fi
+            done
+          }
+          check_assets
+          for file in "${missing[@]}"; do
+            check_identity
+            state=$(asset_state "$file")
+            if [[ $state == verified ]]; then continue; fi
+            if [[ $state != missing ]]; then
+              gh api --method DELETE "$repo/releases/assets/$state"
+            fi
+            curl --fail-with-body --silent --show-error --output /dev/null \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --request POST --upload-file "$file" "https://uploads.github.com/$repo/releases/$RELEASE_ID/assets?name=${file##*/}"
+          done
+          check_assets
+          test "${#missing[@]}" = 0

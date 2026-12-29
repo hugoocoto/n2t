@@ -150,21 +150,48 @@ binary_error() {
     exit 1
 }
 
+cache_metadata() {
+    entry=$1
+    case $os in
+        Darwin|FreeBSD|OpenBSD) set -- ${2:+"$2"} -f '%u:%Lp' "$entry" ;;
+        *) set -- ${2:+"$2"} -c '%u:%a' "$entry" ;;
+    esac
+    info=$(PATH=$PATH:/usr/bin:/bin stat "$@") || binary_error "cannot inspect $entry"
+    case $info in
+        "$uid":*|0:*) ;;
+        *) binary_error "unsafe cache owner: $entry" ;;
+    esac
+    mode=${info#*:}
+    case $mode in
+        ''|*[!0-7]*|?????*) binary_error "invalid cache permissions: $entry" ;;
+    esac
+}
+
 # Check each parent before creating anything below it, including on warm starts.
 cache_directory() {
     case "$1/" in
         */../*|[!/]*) binary_error "unsafe cache path: $1" ;;
     esac
+    if [ "$os" = Android ] && [ "$1" = /data/data/com.termux/files ]; then
+        # Termux can traverse but cannot inspect the Android app sandbox parents.
+        [ ! -L "$1" ] && [ -d "$1" ] || binary_error "unsafe Termux directory: $1"
+        cache_metadata "$1"
+        gid=$(id -g) || binary_error "cannot determine group"
+        [ "${info%:*}" = "$uid" ] && [ "$((0$mode & 002))" = 0 ] &&
+            [ "$(stat -c %g "$1")" = "$gid" ] || binary_error "unsafe Termux directory: $1"
+        return
+    fi
     if [ "${1%/*}" ]; then cache_directory "${1%/*}" "${2:-$1}"; fi
     [ ! -L "$1" ] || binary_error "linked cache directory: $1"
-    [ -d "$1" ] || mkdir -p "$1"
-    info=$(stat -c '%u:%a' "$1")
-    case ${info%:*} in
-        "$uid"|0) ;;
-        *) binary_error "unsafe cache directory: $1" ;;
-    esac
-    if [ "$((0${info#*:} & 022))" != 0 ]; then
-        [ -k "$1" ] && [ "$1" != "$CACHE_ROOT" ] && [ "$1" != "${2:-$1}" ] ||
+    [ -d "$1" ] || mkdir -p "$1" || binary_error "invalid cache directory: $1"
+    cache_directory_mode "$1" "${2:-$1}"
+}
+
+cache_directory_mode() {
+    cache_metadata "$1"
+    if [ "$((0$mode & 022))" != 0 ]; then
+        [ -k "$1" ] && [ "$1" != "$CACHE_ROOT" ] && [ "$1" != "${2:-$1}" ] &&
+            [ "${1#"$CACHE_ROOT"/}" = "$1" ] ||
             binary_error "writable cache directory: $1"
         echo "n2t: bundled plugins reject writable ancestor $1. Set XDG_CACHE_HOME to a path where no directory is writable by group or others." >&2
     fi
@@ -310,6 +337,7 @@ detect_platform() {
         Android) id=android-$arch ;;
     esac
 }
+unset id
 EOF
         binaries=${N2T_BINARY_DIR:-}
         embed=${N2T_EMBED_BINARIES:-0}
@@ -390,7 +418,7 @@ case "$id" in' >> n2t
 HAVE_GHOSTTY=0
 ext=so
 [ "$os" = Darwin ] && ext=dylib
-if [ -n "$override" ] && [ -f "$override/lib/libghostty-vt.$ext" ]; then
+if [ -n "$override" ] && [ -d "$override" ]; then
     HAVE_GHOSTTY=1
     override=$(CDPATH= cd -P -- "$override" && pwd -P)
     GHOSTTY=$override
@@ -402,17 +430,152 @@ if [ -n "$override" ] && [ -f "$override/lib/libghostty-vt.$ext" ]; then
         digest=$(printf %s "$override" | sha256 -q)
     fi
     CACHE=$CACHE-${digest%% *}
-else
-    override=
 fi
 dest=$CACHE
-cache_ready() {
-    [ -x "$dest/build/$app" ] && [ -f "$dest/.built" ] &&
-        [ -f "$dest/build/ghostty-vt/lib/libghostty-vt.$ext" ] &&
-        IFS= read -r previous < "$dest/.built" && [ "$previous" = "$override" ]
+uid=$(PATH=$PATH:/usr/bin:/bin id -u)
+caller_umask=$(umask)
+umask 077
+cache_entry() {
+    [ ! -L "$1" ] || binary_error "linked cache entry: $1"
+    [ -e "$1" ] || return 1
+    cache_metadata "$1"
+    [ "$((0$mode & 022))" = 0 ] || binary_error "writable cache entry: $1"
 }
-if cache_ready; then
-    exec "$dest/build/$app" "$@"
+
+# Follow installed links one component at a time, checking even parents left by "..".
+ghostty_path() {
+    case $1 in
+        ''|/) resolved=; return 0 ;;
+        /*) ;;
+        *) return 1 ;;
+    esac
+    if [ "$os" = Android ] && [ "$1" = /data/data/com.termux/files ]; then
+        cache_directory "$1"
+        resolved=$1
+        return
+    fi
+    ghostty_path "${1%/*}" "$2" || return 1
+    case ${1##*/} in
+        ''|.) return 0 ;;
+        ..) resolved=${resolved%/*}; return 0 ;;
+    esac
+    part=$resolved/${1##*/}
+    if [ -f "$part" ] && [ -k "$resolved" ]; then cache_directory_mode "$resolved" "$resolved"; fi
+    if [ -L "$part" ]; then
+        cache_metadata "$part"
+        links=$((links + 1))
+        [ "$links" -le 40 ] || return 1
+        to=$(PATH=$PATH:/usr/bin:/bin readlink -n "$part" && printf .) || return 1
+        to=${to%.}
+        case $to in /*) ;; *) to=$resolved/$to ;; esac
+        ghostty_path "$to" "$2" || return 1
+    else
+        resolved=$part
+        if [ -d "$part" ]; then
+            cache_directory_mode "$part" "$2"
+        else
+            cache_entry "$part" && [ -f "$part" ] || return 1
+        fi
+    fi
+}
+ghostty_directory() {
+    links=0
+    ghostty_path "$1" "$1" && [ -d "$1" ] && [ -r "$1" ] || return 1
+    # A linked directory may have resolved to a sticky ancestor such as /tmp.
+    if [ -k "$1" ]; then cache_directory_mode "$resolved" "$resolved"; fi
+}
+ghostty_file() {
+    if [ -L "$1" ]; then
+        links=0
+        ghostty_path "$1" "$1" || return 1
+    else
+        cache_entry "$1" || return 1
+    fi
+    [ -f "$1" ]
+}
+ghostty_libraries() {
+    ghostty_directory "$1" && [ -f "$1/libghostty-vt.$ext" ] || return 1
+    for library in "$1"/libghostty-vt.*; do
+        ghostty_file "$library" || return 1
+        if [ -n "${2:-}" ]; then ln -s "$library" "$2/" || return 1; fi
+    done
+}
+ghostty_headers() {
+    [ "$2" -lt 16 ] || return 1
+    ghostty_directory "$1" && mkdir "$3" || return 1
+    for header in "$1"/*; do
+        if [ -d "$header" ]; then
+            ghostty_headers "$header" "$(($2 + 1))" "$3/${header##*/}" || return 1
+        elif [ -e "$header" ] || [ -L "$header" ]; then
+            ghostty_file "$header" && ln -s "$header" "$3/" || return 1
+        fi
+    done
+}
+ghostty_candidate() {
+    # Keep unrelated prefix headers and libraries off the compiler and loader paths.
+    rm -rf "$deps" && mkdir -p "$deps/include" "$deps/lib" &&
+        [ -f "$1/ghostty/vt.h" ] && ghostty_directory "$1" &&
+        ghostty_headers "$1/ghostty" 0 "$deps/include/ghostty" &&
+        ghostty_libraries "$2" "$deps/lib"
+}
+cache_ready() {
+    [ -L "$dest" ] || [ -e "$dest" ] || return 1
+    [ -L "$dest" ] || binary_error "invalid source cache: $dest"
+    cache_metadata "$dest"
+    # Keep trailing newlines in the link target visible to the exact key check.
+    relative=$(PATH=$PATH:/usr/bin:/bin readlink -n "$dest" && printf .) || binary_error "cannot read $dest"
+    relative=${relative%.}
+    case "$relative" in
+        .source.????????/"${dest##*/}") ;;
+        *) binary_error "invalid source cache link: $dest" ;;
+    esac
+    parent=${relative%/*}
+    case ${parent#.source.} in *[!a-zA-Z0-9]*) binary_error "invalid source cache link: $dest" ;; esac
+    build_ready "$CACHE_ROOT/$relative"
+}
+build_ready() {
+    physical=$1
+    for item in "${physical%/*}" "$physical" "$physical/build"; do
+        cache_entry "$item" && [ -d "$item" ] || return 1
+    done
+    for item in "$physical/.built" "$physical/build/n2t_config.lua"; do
+        cache_entry "$item" && [ -f "$item" ] || return 1
+    done
+    IFS= read -r previous < "$physical/.built" && [ "$previous" = "$override" ] || return 1
+    set -- "$app" n2t-term
+    for helper in n2t-gui n2t-connect; do
+        if [ "$target" = programs ] || [ -e "$physical/build/$helper" ] || [ -L "$physical/build/$helper" ]; then
+            set -- "$@" "$helper"
+        fi
+    done
+    plugins=$physical/build/plugins
+    if [ "$target" = programs ] || [ -e "$plugins" ] || [ -L "$plugins" ]; then
+        cache_entry "$plugins" && [ -d "$plugins" ] || return 1
+    fi
+    for item in "$physical/build/n2t-wl" "$plugins/n2t-wl" "$plugins/wl.n2t.json"; do
+        if [ -e "$item" ] || [ -L "$item" ]; then
+            cache_entry "$plugins/wl.n2t.json" && [ -f "$plugins/wl.n2t.json" ] || return 1
+            set -- "$@" n2t-wl plugins/n2t-wl
+            break
+        fi
+    done
+    for helper do
+        item=$physical/build/$helper
+        cache_entry "$item" && [ -f "$item" ] && [ -x "$item" ] || return 1
+    done
+    for item in "$physical/build/ghostty-vt" "$physical/build/ghostty-vt/lib"; do
+        cache_entry "$item" && [ -d "$item" ] || return 1
+    done
+    ghostty_libraries "$physical/build/ghostty-vt/lib"
+}
+if [ -n "$override" ] && [ "$HAVE_GHOSTTY" -eq 0 ]; then
+    : # Report missing build tools before rejecting an absent override.
+elif [ -e "$CACHE_ROOT" ] || [ -L "$CACHE_ROOT" ]; then
+    cache_directory "$CACHE_ROOT"
+    if cache_ready; then
+        umask "$caller_umask"
+        exec "$physical/build/$app" "$@"
+    fi
 fi
 case "$os" in
     Darwin|FreeBSD|OpenBSD) make_bin=gmake ;;
@@ -455,17 +618,20 @@ if [ "$os" = Android ] && command -v "$CC_BIN" >/dev/null 2>&1; then
         "$CC_BIN" -x c - -landroid-spawn -o /dev/null 2>/dev/null || missing_pkgs="$missing_pkgs libandroid-spawn"
 fi
 if [ -z "$missing_tools$missing_pkgs" ]; then
-    caller_umask=$(umask)
-    umask 077
-    mkdir -p "$CACHE_ROOT"
+    cache_directory "$CACHE_ROOT"
     stage=$(mktemp -d "$CACHE_ROOT/.source.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
     CACHE=$stage/${dest##*/}
     mkdir "$CACHE"
+    deps=$CACHE/build/ghostty-vt
+    if [ -n "$override" ]; then
+        [ "$HAVE_GHOSTTY" -eq 1 ] && ghostty_candidate "$override/include" "$override/lib" ||
+            binary_error "invalid Ghostty prefix: $override"
+    fi
 fi
 if [ "$HAVE_GHOSTTY" -eq 0 ] && [ -z "$missing_tools$missing_pkgs" ]; then
-    detect_platform
+    [ "${id+x}" ] || detect_platform
     bundled=
     case "$BUNDLES " in
         *" $id "*)
@@ -474,8 +640,8 @@ if [ "$HAVE_GHOSTTY" -eq 0 ] && [ -z "$missing_tools$missing_pkgs" ]; then
     esac
     # Link and load on the host to catch incompatible libc and library versions.
     probe_ghostty() {
-        "$CC_BIN" -I"$includedir" -x c - -x none "$libdir/libghostty-vt.$ext" \
-            -Wl,-rpath,"$libdir" -o "$CACHE/probe" <<'C' || return 1
+        "$CC_BIN" -I"$deps/include" -x c - -x none "$deps/lib/libghostty-vt.$ext" \
+            -Wl,-rpath,"$deps/lib" -o "$CACHE/probe" <<'C' || return 1
 #include <ghostty/vt.h>
 #include <stdio.h>
 int main(void) {
@@ -507,7 +673,7 @@ C
         includedir=${includedir:-$candidate/include}
         libdir=${libdir:-$candidate/lib}
         [ -f "$includedir/ghostty/vt.h" ] && [ -f "$libdir/libghostty-vt.$ext" ] || continue
-        if ! version=$(probe_ghostty 2>/dev/null); then
+        if ! (ghostty_candidate "$includedir" "$libdir") || ! version=$(probe_ghostty 2>/dev/null); then
             [ "$candidate" = "$bundled" ] || rejected_install=1
             printf 'n2t: incompatible libghostty-vt in %s, skipping\n' "$candidate" >&2
             continue
@@ -603,28 +769,19 @@ printf 'n2t: first run: extracting and building in %s...\n' "$CACHE" >&2
 unzip -q "$0" 'n2t-source/*' -d "$CACHE"
 SRC="$CACHE/n2t-source"
 if [ "$HAVE_GHOSTTY" -eq 0 ]; then
+    rm -rf "$deps"
     mkdir -p "$SRC/thirdparty/ghostty"
     git -C "$SRC/thirdparty/ghostty" init -q
     git -C "$SRC/thirdparty/ghostty" fetch --depth 1 "$GHOSTTY_URL" "$GHOSTTY_REV"
     git -C "$SRC/thirdparty/ghostty" checkout -q FETCH_HEAD
-else
-    mkdir -p "$CACHE/build"
-    if [ "$GHOSTTY" = "${bundled:-}" ]; then
-        ln -s "../ghostty/$id" "$CACHE/build/ghostty-vt"
-    elif [ -z "$override" ] && { [ "$includedir" != "$GHOSTTY/include" ] || [ "$libdir" != "$GHOSTTY/lib" ]; }; then
-        mkdir "$CACHE/build/ghostty-vt"
-        ln -s "$includedir" "$CACHE/build/ghostty-vt/include"
-        ln -s "$libdir" "$CACHE/build/ghostty-vt/lib"
-    else
-        ln -s "$(cd "$GHOSTTY" && pwd)" "$CACHE/build/ghostty-vt"
-    fi
 fi
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 (cd "$SRC" && "$make_bin" -j"$JOBS" "$target" BUILD_DIR=../build GHOSTTY=../build/ghostty-vt) >&2
 printf '%s\n' "$override" > "$CACHE/.built"
+build_ready "$CACHE" || binary_error "incomplete source build: $CACHE"
 # The CLI embeds its physical build directory. Publish a link without moving it.
-trap - EXIT HUP INT TERM
 link=${stage##*/}/${dest##*/}
+trap 'if [ "$(PATH=$PATH:/usr/bin:/bin readlink "$dest" 2>/dev/null || :)" != "$link" ]; then rm -rf "$stage"; fi' EXIT
 if ! ln -s "$link" "$CACHE_ROOT/" 2>/dev/null; then
     if cache_ready; then
         rm -rf "$stage"
@@ -635,8 +792,10 @@ if ! ln -s "$link" "$CACHE_ROOT/" 2>/dev/null; then
         mv -f "$stage/publish/${dest##*/}" "$CACHE_ROOT/"
     fi
 fi
+trap - EXIT HUP INT TERM
+cache_ready || binary_error "incomplete source cache: $dest"
 umask "$caller_umask"
-exec "$dest/build/$app" "$@"
+exec "$physical/build/$app" "$@"
 exit $?
 EOF
         cat "$archive" >> n2t

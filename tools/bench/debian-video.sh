@@ -74,7 +74,8 @@ remote() {
         { echo "Debian NVENC input mismatch or packed fallback"; exit 1; }
 }
 
-sources=(gui/n2t_gui_video.h video/main.c libn2t/n2t_video{.c,.h,_internal.h} protocol/n2t_proto.h
+sources=(gui/n2t_gui_video.h video/main.c libn2t/n2t_video{.c,.h,_internal.h} libn2t/n2t_fd_internal.h
+         protocol/n2t_proto.h
          tools/bench/{video-helper.c,game-scene.h})
 cp --parents "${sources[@]}" tools/bench/calibrate-video.py "$work"
 cd "$work"

@@ -141,10 +141,12 @@ Delivery probe(Peer &v, Peer &p, Id id, Id k, Direction *legs, Num end,
     auto start = clock();
     v.send(key(k), id);
     p.expect_key(k, id);
-    auto done = clock();
+    auto [done, position] = key_progress(legs[1], clock);
     auto sent = legs[0].stamp(false), returned = legs[3].stamp(true);
-    require(start <= sent && sent <= returned && returned <= done, "invalid key relay timestamps");
-    return {legs[1].count(), (done - start) * 1000, (sent - start) * 1000, (returned - sent) * 1000,
+    require(start <= sent && start <= returned && returned <= done, "invalid key relay timestamps");
+    // The writer can be descheduled after write(). The reply bounds when delivery occurred.
+    sent = min(sent, returned);
+    return {position, (done - start) * 1000, (sent - start) * 1000, (returned - sent) * 1000,
             (done - returned) * 1000};
 }
 Results run(const Args &a, bool enabled, int rounds, double rtt, double rate)
@@ -434,6 +436,11 @@ void test_replay()
     p.expect_key(4, 7);
     require(s.position == 111 && s.ms == 500 && s.up == 125 && s.path == 250 && s.down == 125,
             "probe timing");
+    p.send(key(4), 7);
+    legs[0].last_write = 1.625;
+    s = run_probe();
+    p.expect_key(4, 7);
+    require(s.ms == 500 && s.up == 375 && s.path == 0 && s.down == 125, "late write timestamp");
     p.send(key(5), 7);
     expect_error("expected key", run_probe);
     p.send(key(4), 7);

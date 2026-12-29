@@ -209,7 +209,7 @@ static bool marker(const display *d, unsigned seq, bool terminal)
     /* The final terminal line ends with a newline and scrolls up one row. */
     unsigned y = terminal ? ROWS - 2 : 0;
     char actual[8] = {0};
-    for (size_t x = 0; x < sizeof actual; x++) {
+    for (size_t x = 0; x < (terminal ? sizeof actual : 6); x++) {
         const cell *entry = &d->cells[y][x];
         n2t_cell value;
         if (entry->len && n2t_decode_cell(&value, entry->data, entry->len) > 0 &&
@@ -443,10 +443,20 @@ static region paint_frame(uint8_t *rgba, unsigned seq)
     return r;
 }
 
+static unsigned reference_count(const char *s)
+{
+    char *end;
+    errno = 0;
+    unsigned long count = strtoul(s, &end, 10);
+    require(*s >= '0' && *s <= '9' && !errno && !*end && count < 100000,
+            "invalid reference range");
+    return (unsigned)count;
+}
+
 /* Generate the source images once, outside any measured process tree. */
 static void raster_reference(unsigned warmup, unsigned actions)
 {
-    require(warmup < 100000 && actions && actions < 100000 - warmup, "invalid reference range");
+    require(actions && actions < 100000 - warmup, "invalid reference range");
     uint8_t *rgba = malloc(SIZE);
     require(rgba != NULL, "reference allocation");
     for (unsigned seq = 0; seq <= warmup + actions; seq++) {
@@ -514,7 +524,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "raster") && argc == 5)
         raster(argv[2], (uint32_t)strtoul(argv[3], NULL, 10), argv[4]);
     else if (!strcmp(argv[1], "raster-reference") && argc == 4)
-        raster_reference(strtoul(argv[2], NULL, 10), strtoul(argv[3], NULL, 10));
+        raster_reference(reference_count(argv[2]), reference_count(argv[3]));
     else
         require(false, "invalid peer arguments");
     return 0;

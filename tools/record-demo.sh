@@ -74,6 +74,9 @@ mkdir -p -- "$out"
 for file in "$out"/demo.{mp4,webp}; do
     [[ ! -d $file && ! $input -ef $file ]] || die "cannot replace $file"
 done
+if [[ -n ${TMPDIR:-} && $TMPDIR != /* ]]; then
+    export TMPDIR="$PWD/$TMPDIR"
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -104,17 +107,26 @@ record_xvfb() (
 
     # Drive real shortcuts on the private display, as in the native tab tests.
     cc -x c - -o key -lXtst -lX11 <<'C'
+#define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/extensions/XTest.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
 static Display *d;
 static void key(const char *name, int down) {
     KeyCode code = XKeysymToKeycode(d, XStringToKeysym(name));
     if (!code || !XTestFakeKeyEvent(d, code, down, 35)) exit(1);
 }
 int main(int argc, char **argv) {
+    const char *xvfb = getenv("XVFB_PID");
     d = XOpenDisplay(NULL);
-    if (!d) return 1;
+    if (!d || !xvfb) return 1;
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (getsockopt(ConnectionNumber(d), SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+        peer.uid != getuid() || peer.pid != atoi(xvfb)) return 1;
+    if (argc == 1) return 0;
     if (argc == 3) {
         key("Control_L", 1); key("space", 1);
         key("space", 0); key("Control_L", 0);
@@ -137,6 +149,7 @@ C
     xauth source - <<<"add $DISPLAY . $cookie"
     Xvfb "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -screen 0 1920x1080x24 -displayfd 3 3>ready &
     server=$!
+    export XVFB_PID=$server
     viewer= grab=
     cleanup() {
         if [[ -n $viewer ]]; then
@@ -155,6 +168,7 @@ C
         sleep .05
     done
     [[ -s ready ]] || die "Xvfb timed out"
+    [[ $(<ready) == "$n" ]] || die "unexpected Xvfb display"
 
     mkdir -p "$XDG_CONFIG_HOME/n2t"
     cat >.config/n2t/cli.lua <<'LUA'
@@ -251,6 +265,7 @@ print(next(s["id"] for s in json.load(sys.stdin)["sessions"] if s["name"] != "bu
     ./key leader 1
     touch start
     sleep .4
+    kill -0 "$server" && ./key || die "lost private Xvfb display"
     ffmpeg -nostdin -loglevel error -f x11grab -framerate 60 -video_size 1920x1080 \
         -draw_mouse 0 -i "$DISPLAY" -t 28.5 -c:v libx264rgb -preset ultrafast -crf 0 "$input" &
     grab=$!

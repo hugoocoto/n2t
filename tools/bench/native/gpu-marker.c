@@ -331,17 +331,22 @@ static void partial_updates(SDL_Window *window)
     struct wl_subsurface *sub = wl_subcompositor_get_subsurface(subs, surface, parent);
     wl_subsurface_set_desync(sub);
 
-    enum { stride = 260, size = stride * 301 * 4 };
+    enum { stride = 260, area = stride * 301, size = area * 4 };
     int fd = memfd_create("marker", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, size)) exit(1);
-    Uint32 *pixels = mmap(NULL, size, PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd < 0 || ftruncate(fd, 2 * size)) exit(1);
+    Uint32 *pixels = mmap(NULL, 2 * size, PROT_WRITE, MAP_SHARED, fd, 0);
     if (pixels == MAP_FAILED) exit(1);
-    for (int y = 0; y < 301; y++)
-        for (int x = 0; x < 257; x++)
-            pixels[y * stride + x] = 0xff000049u | ((x & 255) << 16) | ((y & 255) << 8);
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 2 * size);
     close(fd);
-    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, 257, 301, stride * 4, WL_SHM_FORMAT_XRGB8888);
+    if (!pool) exit(1);
+    struct wl_buffer *buffers[2];
+    for (int i = 0; i < 2; i++) {
+        for (int y = 0; y < 301; y++)
+            for (int x = 0; x < 257; x++)
+                pixels[i * area + y * stride + x] = 0xff000049u | ((x & 255) << 16) | ((y & 255) << 8);
+        buffers[i] = wl_shm_pool_create_buffer(pool, i * size, 257, 301, stride * 4, WL_SHM_FORMAT_XRGB8888);
+        if (!buffers[i]) exit(1);
+    }
     wl_shm_pool_destroy(pool);
     for (unsigned i = 0; i < SDL_arraysize(patches); i++) {
         SDL_Rect r = patches[i];
@@ -350,15 +355,16 @@ static void partial_updates(SDL_Window *window)
         if (i == 1) {
             for (int y = r.y; y < r.y + r.h; y++)
                 for (int x = r.x; x < r.x + r.w; x++)
-                    pixels[y * stride + x] = 0xff2a63d3u;
+                    pixels[area + y * stride + x] = 0xff2a63d3u;
         }
-        wl_surface_attach(surface, i == 2 ? NULL : buffer, 0, 0);
+        wl_surface_attach(surface, i == 2 ? NULL : buffers[i], 0, 0);
         if (i != 2) wl_surface_damage(surface, r.x, r.y, r.w, r.h);
         wl_surface_commit(surface);
         if (wl_display_roundtrip(d) < 0) exit(1);
     }
-    munmap(pixels, size);
-    wl_buffer_destroy(buffer);
+    munmap(pixels, 2 * size);
+    wl_buffer_destroy(buffers[0]);
+    wl_buffer_destroy(buffers[1]);
     wl_subsurface_destroy(sub);
     wl_surface_destroy(surface);
     wl_subcompositor_destroy(subs);

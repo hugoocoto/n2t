@@ -6,7 +6,7 @@
 #include <math.h>
 #include <poll.h>
 
-enum { frames = 120, raw = W * H * 4 };
+enum { frames = 120, p50 = frames / 2 - 1, p95 = frames * 95 / 100 - 1, raw = W * H * 4 };
 
 static void require(bool ok, const char *what)
 {
@@ -56,8 +56,8 @@ static int compare(const void *a, const void *b)
 static void report(const char *job, Uint64 *times, unsigned *counts)
 {
     qsort(times, frames, sizeof(*times), compare);
-    printf("%s ms p50 %.3f p95 %.3f jobs NVIDIA %u VAAPI %u software %u\n", job, times[frames / 2 - 1] / 1e6,
-           times[frames * 95 / 100 - 1] / 1e6, counts[NVIDIA], counts[VA], counts[SOFTWARE]);
+    printf("%s ms p50 %.3f p95 %.3f jobs NVIDIA %u VAAPI %u software %u\n", job, times[p50] / 1e6,
+           times[p95] / 1e6, counts[NVIDIA], counts[VA], counts[SOFTWARE]);
 }
 
 #ifdef N2T_VIDEO_PROFILE
@@ -118,8 +118,7 @@ static void report_profile(bool encoding, unsigned format)
         qsort(t, frames, sizeof(*t), compare);
         printf("%s %s ms p50 %.6f p95 %.6f\n", encoding ? "encode" : "decode",
                encoding ? encode_stages[k] : k == 3 && format ? "YUV packing" : stages[k],
-               t[frames / 2 - 1] / 1e6,
-               t[frames * 95 / 100 - 1] / 1e6);
+               t[p50] / 1e6, t[p95] / 1e6);
     }
 }
 #endif
@@ -135,8 +134,11 @@ int main(int argc, char **argv)
     enum { budget = 1024 * 1024 - 4096 };
     static uint8_t input[budget];
     SDL_Surface *map = game_map(SDL_PIXELFORMAT_RGBA32);
-    SDL_Surface *screen = SDL_CreateSurface(W, H, SDL_PIXELFORMAT_RGBA32);
-    check(screen && screen->pitch == W * 4);
+    SDL_Surface *screen = NULL;
+    if (!replay || render) {
+        screen = SDL_CreateSurface(W, H, SDL_PIXELFORMAT_RGBA32);
+        check(screen && screen->pitch == W * 4);
+    }
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
     SDL_Texture *texture = NULL;
@@ -156,7 +158,7 @@ int main(int argc, char **argv)
     enum backend last_e = UNKNOWN, last_d = UNKNOWN;
     size_t max = 0;
     for (unsigned i = 0; i <= frames; i++) {
-        game_pan(map, screen, i);
+        if (enc) game_pan(map, screen, i);
         const void *packet, *pixels;
         size_t bytes, len;
         enum backend e = UNKNOWN, d = UNKNOWN;
@@ -273,8 +275,7 @@ int main(int argc, char **argv)
         frames, frames * 1e9 / elapsed, (double)total / frames, max, total * 8e3 / elapsed, total * 8.0 * 60 / frames / 1e6);
     if (dec) printf("pan pixels=ok sampled RGB PSNR %.2f dB\n", 10 * log10(65025.0 * samples / error));
     qsort(sizes, frames, sizeof(*sizes), compare);
-    printf("packet bytes p50 %u p95 %u\n", (unsigned)sizes[frames / 2 - 1],
-           (unsigned)sizes[frames * 95 / 100 - 1]);
+    printf("packet bytes p50 %u p95 %u\n", (unsigned)sizes[p50], (unsigned)sizes[p95]);
     if (enc) report("encode", et, ec);
     if (dec) report("decode", dt, dc);
 #ifdef N2T_VIDEO_PROFILE

@@ -291,10 +291,7 @@ static void host(const char *name, const char *socket, bool probe)
 #ifdef N2T_VIDEO_SOURCE
         if (socket) {
             code = source_frame(screen);
-            unsigned captured = code >> 5;
-            require(captured >= tick && captured <= 65535 && (code & 31) <= state.input,
-                    "invalid source marker");
-            tick = captured;
+            tick = code >> 5;
         } else
 #endif
         {

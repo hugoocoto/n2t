@@ -7,13 +7,14 @@ from math import ceil
 from pathlib import Path
 import pwd
 import os
+import select
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from threading import Barrier
-from time import monotonic_ns, sleep
+from time import monotonic, monotonic_ns, sleep
 
 
 def send():
@@ -68,29 +69,69 @@ BatchMode yes
 
 def replay(root, frames, window, delay, pause=False, barrier=None, control=False):
     rows = []
-    with subprocess.Popen(["ssh", "-F", root / "client", "-T", "replay", "send"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ssh:
-        if ssh.stdout.read(1) != b"R":
+    ssh = subprocess.Popen(["ssh", "-F", root / "client", "-T", "replay", "send"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+
+    def wait_pipe(reading):
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not any(select.select([ssh.stdout] if reading else [],
+                                                   [] if reading else [ssh.stdin], [], remaining)):
+            raise TimeoutError("SSH replay read timed out" if reading else "SSH replay write timed out")
+
+    def read_exact(size):
+        data = bytearray()
+        while len(data) < size:
+            wait_pipe(True)
+            chunk = ssh.stdout.read(size - len(data))
+            if chunk == b"":
+                raise EOFError("SSH sender closed early")
+            if chunk:
+                data.extend(chunk)
+        return data
+
+    def write(data):
+        while data:
+            wait_pipe(False)
+            written = ssh.stdin.write(data)
+            if written:
+                data = data[written:]
+
+    try:
+        os.set_blocking(ssh.stdout.fileno(), False)
+        os.set_blocking(ssh.stdin.fileno(), False)
+        deadline = monotonic() + 5
+        if read_exact(1) != b"R":
             raise RuntimeError("SSH sender did not start")
         if barrier:
             barrier.wait(timeout=5)
-        ssh.stdin.write(f"{window} {delay} {int(control)}\n".encode())
-        ssh.stdin.flush()
+        # Allow the slower of frame pacing and credit return, plus stall and scheduling slack.
+        deadline = monotonic() + len(frames) * max(1 / 60, delay / (1000 * window)) + 5
+        write(f"{window} {delay} {int(control)}\n".encode())
         for i, frame in enumerate(frames):
             if control:
                 frame = b""
             if pause and i == 60:
+                deadline += .25
                 sleep(.25)
-            start, sent = struct.unpack("!QQ", ssh.stdout.read(16))
-            received = ssh.stdout.read(len(frame))
+            start, sent = struct.unpack("!QQ", read_exact(16))
+            received = read_exact(len(frame))
             end = monotonic_ns()
             if received != frame:
                 raise ValueError(f"frame {i} mismatch")
-            ssh.stdin.write(struct.pack("!Q", end))
-            ssh.stdin.flush()
+            write(struct.pack("!Q", end))
             rows.append(((sent - start) / 1e6, (end - start) / 1e6))
         if ssh.wait(timeout=5):
             raise RuntimeError("SSH failed")
+    finally:
+        ssh.stdin.close()
+        ssh.stdout.close()
+        if ssh.poll() is None:
+            ssh.terminate()
+            try:
+                ssh.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                ssh.kill()
+                ssh.wait(timeout=5)
     return rows, start
 
 

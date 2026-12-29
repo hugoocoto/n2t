@@ -11,7 +11,7 @@ BENCH_GHOSTTY ?= $(if $(wildcard $(GHOSTTY)/include/ghostty/vt.h),$(GHOSTTY),$(a
 benchmarks: $(bench_programs) $(bench_bin)/terminal
 $(bench_obj)/%.o: $(bench_src)/%.cpp $(bench_src)/bench.mk $(CONFIG)
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wpedantic -pthread -Iprotocol \
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -pthread -Iprotocol \
 	  -DBENCH_ROOT='"$(CURDIR)"' $$($(PKG_CONFIG) --cflags $(bench_pkgs)) -MMD -MP -c $< -o $@
 -include $(bench_objs:.o=.d)
 $(bench_bin)/native: $(bench_objs) $(N2T_LIB)
@@ -50,7 +50,7 @@ $(bench_obj)/echo.o: private CPPFLAGS += -Ilibn2t $(N2T_LIB_CFLAGS)
 $(bench_bin)/echo-zstd: $(bench_obj)/echo.o $(bench_obj)/child.o $(N2T_LIB)
 	@mkdir -p $(@D)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -Wl,--wrap=n2t_frame_reader_pop \
-	  $$($(PKG_CONFIG) --libs $(bench_pkgs)) $(N2T_LIB_LIBS) $(LDLIBS) -o $@
+	  $$($(PKG_CONFIG) --libs jsoncpp libcrypto) $(N2T_LIB_LIBS) $(LDLIBS) -o $@
 
 # Replay complete DRAW lists from the terminal and picker without a server.
 .PHONY: bench-prefix

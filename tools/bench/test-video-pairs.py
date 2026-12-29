@@ -19,7 +19,7 @@ class VideoPairs(unittest.TestCase):
                 trial = dict(encoder=command[-3], decoder=command[-1])
                 result = dict(complete=True, stability=dict(passed=True))
                 if repeated:
-                    result["trials"] = [trial.copy() for _ in range(9)] + [trial]
+                    result["trials"] = [trial.copy()] * 9 + [trial]
                 if command[-3:] == ["h264_nvenc", "--decoder", "cuda"]:
                     if fault == "empty":
                         return subprocess.CompletedProcess(command, 2, b"")
@@ -46,8 +46,8 @@ class VideoPairs(unittest.TestCase):
                     contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as status:
                 runpy.run_path(str(Path(__file__).with_name("video-pairs.py")))
             self.assertEqual(status.exception.code, int(bool(fault) and (repeated or fault != "unstable")))
-            self.assertEqual(len(list(work.glob("*.json"))), 9)
-            self.assertEqual(len(list(work.glob("*.log"))), 9)
+            for suffix in ("json", "log"):
+                self.assertEqual(len(list(work.glob(f"*.{suffix}"))), 9)
             for call in run.call_args_list:
                 self.assertEqual("--repeat" in call.args[0], repeated)
                 self.assertEqual("10" in call.args[0], repeated)
