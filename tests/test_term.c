@@ -153,18 +153,20 @@ static bool contains(screen *s, const char *text)
     return false;
 }
 
-static void until_draw(n2t_term *t, screen *s, const char *text,
-                       void (*draw)(n2t_term *, screen *))
+#define until(t, s, text) until_draw(t, s, text, render)
+#define until_draw(t, s, text, draw) until_draw_at(t, s, text, draw, __func__, __LINE__)
+static void until_draw_at(n2t_term *t, screen *s, const char *text,
+                          void (*draw)(n2t_term *, screen *), const char *caller, int line)
 {
     /* Small PTY queues can require hundreds of wakeups for a single paste. */
     int64_t end = deadline(10000);
     int ms;
     while (!s->eof && (ms = remaining(end)) > 0) {
         struct pollfd fd = {n2t_term_fd(t), POLLIN | (n2t_term_want_write(t) ? POLLOUT : 0), 0};
-        int ready = poll(&fd, 1, ms);
+        /* Probe the nonblocking master even if poll misses a write or hangup wakeup. */
+        int ready = poll(&fd, 1, ms < 100 ? ms : 100);
         if (ready < 0 && errno == EINTR) continue;
         assert(ready >= 0);
-        if (!ready) break;
         bool dirty, title, cwd;
         n2t_bytes clip;
         int rc = n2t_term_poll_pty(t, &dirty, &title, &cwd, &clip);
@@ -180,12 +182,10 @@ static void until_draw(n2t_term *t, screen *s, const char *text,
         if (dirty) draw(t, s);
         if (text && contains(s, text)) return;
     }
+    if (text || !s->eof)
+        fprintf(stderr, "%s:%d %s waiting for %s (pending input: %d)\n", caller, line,
+                s->eof ? "unexpected EOF" : "timed out", text ? text : "EOF", n2t_term_want_write(t));
     assert(!text && s->eof);
-}
-
-static void until(n2t_term *t, screen *s, const char *text)
-{
-    until_draw(t, s, text, render);
 }
 
 static void check_size(n2t_term *t, int cols, int rows)

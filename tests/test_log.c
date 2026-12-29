@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
-#define _XOPEN_SOURCE 700
 #undef NDEBUG
 #include "n2t_log.h"
 #include "n2t_sandbox.h"
