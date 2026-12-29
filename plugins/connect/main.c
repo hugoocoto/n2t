@@ -1,4 +1,15 @@
 #include "n2t_ui.h"
+
+enum { LOGIN, SECRET, CONFIRM, NOTICE };
+enum { COLS = 80, ROWS = 15, PAGE = 7 };
+
+static int dialog_height(int mode, int ch)
+{
+    int minimum = (PAGE + 5) * ch + 36;
+    return mode == CONFIRM && minimum > ROWS * ch ? minimum : ROWS * ch;
+}
+
+#ifndef N2T_CONNECT_TEST
 #include "n2t_log.h"
 #include "n2t_utf8.h"
 #include "n2t_gui_render.h"
@@ -14,8 +25,6 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-enum { LOGIN, SECRET, CONFIRM, NOTICE };
-enum { COLS = 80, ROWS = 15, PAGE = 7 };
 static const char more[] = "PgDn   Read full prompt";
 typedef struct {
     char text[1023];
@@ -24,7 +33,7 @@ typedef struct {
 } field;
 
 static struct {
-    int mode, focus, cols, top, lines;
+    int mode, focus, cols, height, top, lines;
     bool cancelled, yes;
     n2t_ui popup;
     char *page;
@@ -174,7 +183,7 @@ static bool draw(n2t_confirm_result *result)
     int w = ui.cols, cw = ui.grid.cw, ch = ui.grid.ch;
     const char *head[] = {"Connect over SSH", "SSH authentication",
                           "SSH confirmation", "SSH notice"};
-    n2t_ui_begin(&ui.popup, &ui.draw, w * cw, ROWS * ch);
+    n2t_ui_begin(&ui.popup, &ui.draw, w * cw, ui.height);
     int columns = w - 2;
     if (ui.mode == CONFIRM) columns = w - (16 + cw - 1) / cw;
     else if (label(2, 1, head[ui.mode], ui.theme.accent)) return false;
@@ -215,7 +224,7 @@ static bool draw(n2t_confirm_result *result)
     n2t_bytes data;
     return !n2t_draw_builder_finish(&ui.draw, &data) &&
            !n2t_gui_renderer_apply_draw_list(ui.gui, 1, data.data, data.len) &&
-           !n2t_gui_renderer_present(ui.gui, 1, w * cw, ROWS * ch);
+           !n2t_gui_renderer_present(ui.gui, 1, w * cw, ui.height);
 }
 
 static bool dialog(SDL_Renderer *renderer)
@@ -225,7 +234,7 @@ static bool dialog(SDL_Renderer *renderer)
     for (;;) {
         n2t_confirm_result result = N2T_CONFIRM_NONE;
         if (dirty && !draw(&result)) return false;
-        if (result == N2T_CONFIRM_NO) return false;
+        if (result == N2T_CONFIRM_NO) goto cancel;
         if (result == N2T_CONFIRM_YES && ui.top + PAGE >= ui.lines) return true;
         dirty = false;
         if (poll(&out, 1, 0) > 0) return false;
@@ -247,8 +256,8 @@ static bool dialog(SDL_Renderer *renderer)
                                 (e.key.mod & SDL_KMOD_ALT ? N2T_MODIFIER_ALT : 0) |
                                 (e.key.mod & SDL_KMOD_GUI ? N2T_MODIFIER_SUPER : 0);
                 result = n2t_ui_confirm_key(SDL_GetScancodeFromKey(key, NULL), mods, &ui.yes);
-                if (result == N2T_CONFIRM_NO) return false;
-                submit = result == N2T_CONFIRM_YES;
+                if (result == N2T_CONFIRM_NO) goto cancel;
+                submit = ui.popup.modal && result == N2T_CONFIRM_YES;
             } else if (key == SDLK_ESCAPE) goto cancel;
             else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                 if (e.key.repeat) continue;
@@ -316,7 +325,7 @@ static bool start(SDL_Window *window, SDL_Renderer *renderer, const char *path, 
 {
     ui.gui = n2t_gui_renderer_create(renderer, path, size, &ui.theme);
     if (!ui.gui || n2t_draw_builder_init(&ui.draw)) return false;
-    if (!SDL_SetRenderLogicalPresentation(renderer, ui.cols * ui.grid.cw, ROWS * ui.grid.ch,
+    if (!SDL_SetRenderLogicalPresentation(renderer, ui.cols * ui.grid.cw, ui.height,
                                            SDL_LOGICAL_PRESENTATION_STRETCH) ||
         !SDL_ShowWindow(window)) return false;
     if (ui.mode == LOGIN && !SDL_StartTextInput(window)) return false;
@@ -402,7 +411,8 @@ int main(int argc, char **argv)
     bool ok = SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &bounds);
     if (ok) {
         ui.cols = SDL_clamp((bounds.w - 24) / ui.grid.cw, 40, COLS);
-        int w = ui.cols * ui.grid.cw, h = ROWS * ui.grid.ch;
+        ui.height = dialog_height(ui.mode, ui.grid.ch);
+        int w = ui.cols * ui.grid.cw, h = ui.height;
         float scale = SDL_min(1.0f, SDL_min((bounds.w - 24) / (float)w, bounds.h / (float)h));
         ok = scale > 0 && SDL_CreateWindowAndRenderer(title[ui.mode], w * scale, h * scale,
                                                       SDL_WINDOW_HIDDEN, &window, &renderer) &&
@@ -420,3 +430,4 @@ int main(int argc, char **argv)
     SDL_Quit();
     return ok || (ui.mode == LOGIN && ui.cancelled) ? 0 : 1;
 }
+#endif

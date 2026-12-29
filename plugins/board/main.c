@@ -18,7 +18,7 @@ typedef struct {
     n2t_board board;
     uint32_t session, surface, pointer_source;
     uint64_t sequence;
-    bool identified_pointers;
+    bool identified_pointers, quit;
 } app;
 
 static int create_surface(app *a)
@@ -60,6 +60,11 @@ static int handle_frame(app *a, n2t_header h, const uint8_t *p, size_t len)
     if (!a->surface || h.target_id != a->surface) return 0;
 
     switch (h.opcode) {
+    case N2T_OP_SURFACE_DESTROY:
+        if (len) return -EPROTO;
+        a->surface = 0;
+        a->quit = true;
+        break;
     case N2T_OP_CURSOR_PRESENCE: {
         if (!a->identified_pointers) break;
         n2t_cursor_presence m;
@@ -129,7 +134,7 @@ static int run(app *a)
                 return -EPROTO;
             }
             rc = handle_frame(a, h, p, len);
-            if (rc) return rc;
+            if (rc || a->quit) return rc;
             if (i + 1 < INPUT_BATCH) rc = n2t_client_step(a->client, 0);
         }
         if (rc < 0) return rc;

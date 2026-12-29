@@ -526,19 +526,17 @@ static int load_preview(n2t_files *files, const entry *item)
     int fd = openat(dirfd(files->list.dir), item->name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -errno;
+    FILE *stream = NULL;
     struct stat st;
-    int rc = -EINVAL;
+    int rc;
     if (fstat(fd, &st) < 0) {
         rc = -errno;
-    } else if (S_ISREG(st.st_mode)) {
-        char path[64];
-#ifdef __linux__
-        snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-#else
-        snprintf(path, sizeof path, "/dev/fd/%d", fd);
-#endif
-        if (files->raster)
-            rc = n2t_image_load(path, &files->image);
+    } else if (!S_ISREG(st.st_mode)) {
+        rc = -EINVAL;
+    } else if (files->raster && !(stream = fdopen(fd, "rb"))) {
+        rc = -errno;
+    } else {
+        rc = stream ? n2t_image_decode(stream, &files->image) : -EINVAL;
         if (rc == -EINVAL) {
             char buf[PREVIEW_BYTES + 1];
             ssize_t len = pread(fd, buf, PREVIEW_BYTES, 0);
@@ -552,7 +550,10 @@ static int load_preview(n2t_files *files, const entry *item)
             }
         }
     }
-    close(fd);
+    if (stream)
+        fclose(stream);
+    else
+        close(fd);
     return rc;
 }
 

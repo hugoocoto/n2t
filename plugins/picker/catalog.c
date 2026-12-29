@@ -171,14 +171,14 @@ void picker_close_roots(picker_root *roots)
 
 int picker_open_roots(picker_root **tail)
 {
-    const char *home = getenv("HOME");
-    if (!home || home[0] != '/') return -EINVAL;
     const char *roots = getenv("N2T_FOLDER_ROOTS");
     if (!roots) roots = "~/Documents\n~/code\n~/.config\n~/Downloads\n~/uni\n~";
     while (*roots) {
         size_t len = strcspn(roots, "\n");
         char *root = NULL;
         if (*roots == '~' && (len == 1 || roots[1] == '/')) {
+            const char *home = getenv("HOME");
+            if (!home || home[0] != '/') return -EINVAL;
             if (asprintf(&root, "%s%.*s", home, (int)len - 1, roots + 1) < 0) return -ENOMEM;
         } else if (*roots == '/') {
             root = strndup(roots, len);
@@ -197,15 +197,34 @@ int picker_open_roots(picker_root **tail)
     return 0;
 }
 
+static bool current_root(picker_root *root)
+{
+    struct stat opened, named;
+    return root->stream && !fstat(dirfd(root->stream), &opened) && !stat(root->path, &named) &&
+           opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
 int picker_folders(picker_ui *p, picker_root *roots)
 {
+    const char *stale = "Folder root unavailable. Restart the picker to reload it.";
     for (; roots; roots = roots->next) {
         const char *root = roots->path;
-        int rc = folder(p, root);
         DIR *d = roots->stream;
-        if (d) rewinddir(d);
-        struct dirent *e;
-        while (!rc && d && (e = readdir(d))) {
+        if (!current_root(roots)) {
+            struct stat st;
+            if (d || !stat(root, &st)) p->message = stale;
+            continue;
+        }
+        size_t first = p->count;
+        int rc = folder(p, root);
+        rewinddir(d);
+        while (!rc) {
+            errno = 0;
+            struct dirent *e = readdir(d);
+            if (!e) {
+                if (errno) rc = -errno;
+                break;
+            }
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
             char *path = NULL;
             if (asprintf(&path, "%s/%s", root, e->d_name) < 0) {
@@ -215,7 +234,14 @@ int picker_folders(picker_ui *p, picker_root *roots)
             rc = folder(p, path);
             free(path);
         }
-        if (rc) return rc;
+        if (rc == -ENOMEM) return rc;
+        if (rc || !current_root(roots)) {
+            while (p->count > first) {
+                row *r = &p->rows[--p->count];
+                for (int j = 0; j < COLUMNS; ++j) free(r->value[j]);
+            }
+            p->message = stale;
+        }
     }
     return 0;
 }
@@ -271,6 +297,8 @@ int picker_arguments(picker_ui *p, n2t_bytes *args)
     if (!r) return 0;
     if ((size_t)(p->extra - PATH) != r->fields) return -EINVAL;
     bool gap = false, literal = false;
+    /* Bridge commands consume every following token as a literal argument. */
+    int extra_pass = !strcmp(r->value[PROGRAM], "wl") || !strcmp(r->value[PROGRAM], "x11");
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < r->fields; i++) {
             entry *e = &p->inputs[PATH + i];
@@ -295,7 +323,7 @@ int picker_arguments(picker_ui *p, n2t_bytes *args)
             free(arg);
             if (rc) return rc;
         }
-        if (!pass) {
+        if (pass == extra_pass) {
             int rc = extra_args(args, p->inputs[p->extra].text);
             if (rc) return rc;
         }

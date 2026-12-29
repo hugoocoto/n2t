@@ -20,7 +20,7 @@ typedef struct {
     uint32_t session, surface;
     n2t_term *term;
     n2t_term_frame frame;
-    bool done, title_pending, command;
+    bool done, title_pending, command, publish_cwd;
 } app;
 
 static int receive(app *a, int timeout, n2t_header *h, const uint8_t **p, size_t *n)
@@ -39,7 +39,7 @@ static int receive(app *a, int timeout, n2t_header *h, const uint8_t **p, size_t
         if (a->term && !h->target_id && e.failed_opcode == N2T_OP_CLIPBOARD_SET &&
             e.code == -EACCES)
             return 1;
-        fprintf(stderr, "n2t-term: %.*s\n", (int)e.message.len, e.message.data);
+        fprintf(stderr, "n2t-term: %s (%d)\n", n2t_opcode_name(e.failed_opcode), e.code);
         return -EPROTO;
     }
     return 1;
@@ -224,7 +224,7 @@ static int output(app *a)
     rc = clip.data ? clipboard_set(a, clip) : 0;
     free((void *)clip.data);
     uint64_t caps = n2t_client_get_info(a->client)->caps;
-    if (!rc && cwd && (caps & N2T_CAP_PUBSUB) && !(caps & N2T_CAP_TERM_AUTOMATION)) {
+    if (!rc && cwd && a->publish_cwd && (caps & N2T_CAP_PUBSUB) && !(caps & N2T_CAP_TERM_AUTOMATION)) {
         const char *path = n2t_term_cwd(a->term);
         n2t_bytes data = {(const uint8_t *)path, (uint32_t)strlen(path)};
         rc = n2t_client_event_publish(a->client, a->session, "cwd.changed", data);
@@ -265,10 +265,8 @@ static int run(app *a)
             if (h.target_id == a->surface && (rc = dispatch(a, h.opcode, p, n))) return rc;
         }
         int64_t now = now_ms();
-        /* Drain queued releases before repeating, including across batch boundaries. */
-        if (!a->done && !closed && received < N2T_TERM_INPUT_BATCH &&
-            !n2t_term_input_paused(a->term)) {
-            rc = n2t_term_repeat(a->term, now);
+        if (!a->done && !closed && !n2t_term_input_paused(a->term)) {
+            rc = n2t_term_repeat(a->term, now, received == N2T_TERM_INPUT_BATCH);
             if (rc) return rc;
             a->frame.dirty |= n2t_term_needs_redraw(a->term);
         }
@@ -370,11 +368,13 @@ static int run(app *a)
 int main(int argc, char **argv)
 {
     const char *uri, *session, *cwd, *shell, *width, *height, *cw, *ch, *lines;
-    const char *selection = NULL, *copy = NULL, *no_copy = NULL;
+    const char *publish_cwd = NULL, *selection = NULL, *copy = NULL, *no_copy = NULL;
     flag_program(.help = "Run a persistent n2t terminal.");
     flag_add(&uri, "--connect", .nargs = 1, .defaults = "unix://", .help = "Server URI");
     flag_add(&session, "--session", .nargs = 1, .help = "Session name or existing ID");
     flag_add(&cwd, "--cwd", .nargs = 1, .help = "Initial working directory");
+    flag_add(&publish_cwd, "--publish-cwd",
+             .help = "Share paths with every subscriber, including spectators, in a trusted session");
     flag_add(&shell, "--shell", .nargs = 1, .help = "Shell executable");
     flag_add(&width, "--width", .nargs = 1, .defaults = "800", .help = "Width in pixels");
     flag_add(&height, "--height", .nargs = 1, .defaults = "480", .help = "Height in pixels");
@@ -428,8 +428,13 @@ int main(int argc, char **argv)
         flag_free();
         return 1;
     }
-    signal(SIGPIPE, SIG_IGN);
-    app a = {.client = n2t_client_connect_uri(uri, NULL), .command = command != NULL};
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        perror("n2t-term: signal");
+        flag_free();
+        return 1;
+    }
+    app a = {.client = n2t_client_connect_uri(uri, NULL), .command = command != NULL,
+             .publish_cwd = publish_cwd != NULL};
     int rc = a.client ? setup(&a, session, w, h) : -errno;
     const char *report = getenv("N2T_TERM_SURFACE_FD");
     if (!rc && report) {

@@ -1,6 +1,7 @@
 #include "web_core.h"
 #include "n2t_client.h"
 #include "n2t_prompt.h"
+#include "n2t_utf8.h"
 /* The SDK's mapping function shares a name with the protocol message type. */
 #define n2t_shm_attach(...) web_map_shm(__VA_ARGS__) __asm__("n2t_shm_attach")
 #include "n2t_shm.h"
@@ -29,6 +30,18 @@
 
 enum { RASTER_FIELDS_BYTES = 26, SHM_ATTACH_BYTES = 34, RASTER_QUEUE_BYTES = 4 * 1024 * 1024 };
 
+/* Block host clipboard shortcuts while pairing releases with forwarded presses. */
+static const struct {
+    uint16_t usage, blocked;
+} clipboard_keys[] = {
+    {0x06, N2T_MODIFIER_CTRL | N2T_MODIFIER_SUPER}, /* C */
+    {0x19, N2T_MODIFIER_CTRL | N2T_MODIFIER_SUPER}, /* V */
+    {0x1b, N2T_MODIFIER_CTRL | N2T_MODIFIER_SUPER}, /* X */
+    {0x49, N2T_MODIFIER_CTRL | N2T_MODIFIER_SUPER | N2T_MODIFIER_SHIFT}, /* Insert */
+    {0x4c, N2T_MODIFIER_SHIFT}, /* Delete */
+};
+enum { CLIPBOARD_KEYS = sizeof clipboard_keys / sizeof clipboard_keys[0] };
+
 static struct {
     web_frame frame;
     n2t_prompt prompt;
@@ -45,7 +58,8 @@ static struct {
     int64_t active_until;
     float x, y;
     int error, bg_fps;
-    bool use_shm, busy, closed, pointer_inside, focused, throttle, hidden, paused;
+    bool forwarded[CLIPBOARD_KEYS];
+    bool use_shm, busy, closed, pointer_inside, focused, blurred, throttle, hidden, paused;
 } web = {.buffer = {.fd = -1}, .tile_pixels = WEB_TILE * WEB_TILE, .bg_fps = 2, .throttle = true};
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handler requires lock-free atomic_int");
@@ -294,11 +308,15 @@ static void key_event(n2t_key_event m)
     uint16_t usage = (uint16_t)m.hid_usage;
     if ((page && page != 7) || !usage)
         return;
-    /* Suppress standard keyboard shortcuts for the host clipboard. */
-    if (((m.modifiers & (N2T_MODIFIER_CTRL | N2T_MODIFIER_SUPER)) &&
-         (usage == 0x06 || usage == 0x19 || usage == 0x1b || usage == 0x49)) ||
-        ((m.modifiers & N2T_MODIFIER_SHIFT) && (usage == 0x49 || usage == 0x4c)))
-        return;
+    unsigned i = 0;
+    while (i < CLIPBOARD_KEYS && clipboard_keys[i].usage != usage)
+        i++;
+    if (i < CLIPBOARD_KEYS) {
+        if (m.action != N2T_KEY_ACTION_PRESS && !web.forwarded[i])
+            return;
+        if (m.action != N2T_KEY_ACTION_RELEASE && (m.modifiers & clipboard_keys[i].blocked))
+            return;
+    }
     uint32_t code = 0x70000u | usage;
     uint32_t key = logical_key(usage, m.modifiers & N2T_MODIFIER_SHIFT);
     int vk = cef_windows_key_code_from_dom_code_and_key(code, key);
@@ -318,6 +336,8 @@ static void key_event(n2t_key_event m)
         event.modifiers |= CEF_EVENTFLAG_IS_KEY_PAD;
     web.active_until = monotonic_ms() + 250;
     web.host->send_keyboard_event(web.host, &event);
+    if (i < CLIPBOARD_KEYS)
+        web.forwarded[i] = m.action != N2T_KEY_ACTION_RELEASE;
     if (key == CEF_DOM_KEY_ENTER && m.action != N2T_KEY_ACTION_RELEASE &&
         !(m.modifiers & (N2T_MODIFIER_CTRL | N2T_MODIFIER_ALT | N2T_MODIFIER_SUPER))) {
         event.type = CEF_KEY_EVENT_CHAR;
@@ -426,10 +446,22 @@ static bool valid_prompt_url(const char *url)
 
 static void apply_focus_state(void)
 {
-    if (!web.host)
+    bool paused = web.throttle && (web.hidden || (web.host && !web.focused && !web.bg_fps && web.sequence));
+    if (!web.host) {
+        web.paused = paused;
         return;
-    bool paused = web.throttle && (web.hidden || (!web.focused && !web.bg_fps && web.sequence));
+    }
+    if (paused && !web.paused) {
+        if (web.buttons) web.host->send_capture_lost_event(web.host);
+        web.buttons = 0;
+        web.pointer_inside = false;
+    }
     bool resume = web.paused && !paused;
+    if (!web.focused || paused) {
+        for (unsigned i = 0; i < CLIPBOARD_KEYS; i++)
+            if (web.forwarded[i])
+                key_event((n2t_key_event){clipboard_keys[i].usage, 0, N2T_KEY_ACTION_RELEASE});
+    }
     web.paused = paused;
     web.host->was_hidden(web.host, paused);
     if (!paused) {
@@ -481,7 +513,7 @@ static int receive(n2t_header h, const uint8_t *payload, size_t len)
     }
     if (!web.surface || h.target_id != web.surface)
         return 0;
-    if (!web.url && !web.host) {
+    if (!web.url && !web.host && !web.blurred && !web.paused) {
         int action = n2t_prompt_event(&web.prompt, h, payload, len);
         if (action < 0)
             return action;
@@ -525,32 +557,35 @@ static int receive(n2t_header h, const uint8_t *payload, size_t len)
     }
     case N2T_OP_KEY_EVENT: {
         DECODE(key_event);
-        if (web.host && m.action <= N2T_KEY_ACTION_REPEAT)
+        if (web.host && m.action <= N2T_KEY_ACTION_REPEAT &&
+            (m.action == N2T_KEY_ACTION_RELEASE || (!web.paused && !web.blurred)))
             key_event(m);
         break;
     }
     case N2T_OP_TEXT_INPUT: {
         DECODE(text_input);
         cef_string_t text = {0};
-        if (web.host && m.text.len && cef_string_utf8_to_utf16(m.text.data, m.text.len, &text))
+        if (web.host && !web.paused && !web.blurred && m.text.len &&
+            cef_string_utf8_to_utf16(m.text.data, m.text.len, &text))
             web.host->ime_commit_text(web.host, &text, NULL, 0);
         cef_string_clear(&text);
         break;
     }
     case N2T_OP_POINTER_EVENT: {
         DECODE(pointer_event);
-        pointer_event(m);
+        if (!web.paused) pointer_event(m);
         break;
     }
     case N2T_OP_SCROLL_EVENT: {
         DECODE(scroll_event);
-        if (web.host)
+        if (web.host && !web.paused)
             scroll_event(m);
         break;
     }
     case N2T_OP_FOCUS_EVENT: {
         DECODE(focus_event);
         web.focused = m.focused != 0;
+        web.blurred = !web.focused;
         if (web.host && !web.focused) {
             web.buttons = 0;
             web.host->send_capture_lost_event(web.host);
@@ -703,6 +738,30 @@ static int connect_server(const char *uri, bool allow_shm)
     return rc ? rc : create_surface();
 }
 
+static int draw_prompt(n2t_draw_builder *draw, size_t limit)
+{
+    int w = web.frame.width, h = web.frame.height;
+    int rc = n2t_prompt_draw(&web.prompt, draw, w, h, "URL", web.prompt_error);
+    if (rc || draw->buf.len <= limit)
+        return rc;
+
+    /* Measure the compact prompt with the last grapheme, then fit a longer suffix. */
+    const char *value = web.prompt.value;
+    size_t len = strlen(value), last = n2t_utf8_prev(value, len);
+    n2t_prompt display = {0};
+    memcpy(display.value, value + last, len - last + 1);
+    rc = n2t_prompt_draw(&display, draw, w, h, NULL, web.prompt_error);
+    if (rc || draw->buf.len > limit)
+        return rc ? rc : -EMSGSIZE;
+    size_t start = 0;
+    while (last - start > limit - draw->buf.len)
+        start += n2t_utf8_next(value + start, len - start, NULL);
+    if (start == last)
+        return 0;
+    memcpy(display.value, value + start, len - start + 1);
+    return n2t_prompt_draw(&display, draw, w, h, NULL, web.prompt_error);
+}
+
 static int await_url(void)
 {
     n2t_draw_builder draw;
@@ -715,8 +774,7 @@ static int await_url(void)
         n2t_draw_builder_reset(&draw);
         /* An empty list clears the retained prompt on the first browser commit. */
         if (!web.url)
-            rc = n2t_prompt_draw(&web.prompt, &draw, web.frame.width, web.frame.height,
-                                 "URL", web.prompt_error);
+            rc = draw_prompt(&draw, n2t_client_get_info(web.client)->max_payload_len);
         if (!rc)
             rc = n2t_client_send_draw_list(web.client, web.surface, &draw);
         if (!rc && !web.url)

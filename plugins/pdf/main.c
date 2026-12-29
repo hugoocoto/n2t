@@ -127,7 +127,7 @@ static int open_pdf(viewer *a, int fd)
     GError *error = NULL;
     int rc = n2t_pdf_open_fd(&a->view, fd, st.st_size, &error);
     if (rc)
-        fprintf(stderr, "Cannot load %s (%s)\n", a->path, error ? error->message : strerror(-rc));
+        fprintf(stderr, "Cannot load PDF (%d)\n", rc);
     g_clear_error(&error);
     return rc;
 }
@@ -270,9 +270,15 @@ static int draw_prompt(viewer *a)
     n2t_draw_builder draw;
     int rc = n2t_draw_builder_init(&draw);
     /* An empty list clears the retained prompt on the first raster frame. */
-    if (!rc && !a->path)
+    if (!rc && !a->path) {
         rc = n2t_prompt_draw(&a->prompt, &draw, a->view.width, a->view.height,
                              "PDF path", a->error);
+        if (!rc && draw.buf.len > a->max_payload_len)
+            rc = n2t_prompt_draw(&a->prompt, &draw, a->view.width, a->view.height,
+                                 NULL, a->error ? "Open failed" : "Enter to open");
+        if (!rc && draw.buf.len > a->max_payload_len)
+            n2t_draw_builder_reset(&draw);
+    }
     if (!rc)
         rc = n2t_client_send_draw_list(a->client, a->surface, &draw);
     n2t_draw_builder_free(&draw);
@@ -311,8 +317,7 @@ static int event(viewer *a, n2t_header h, const uint8_t *p, size_t len)
 {
     if (h.opcode == N2T_OP_ERROR) {
         DECODE(error);
-        fprintf(stderr, "server rejected %s (%d) %.*s\n", n2t_opcode_name(m.failed_opcode), m.code,
-                (int)m.message.len, m.message.data);
+        fprintf(stderr, "server rejected %s (%d)\n", n2t_opcode_name(m.failed_opcode), m.code);
         return -EPROTO;
     }
     if (!a->session && h.opcode == N2T_OP_SESSION_CREATE) {
@@ -443,7 +448,7 @@ static int run(viewer *a)
         return rc;
     while (!a->quit) {
         rc = n2t_client_step(c, a->updates ? WATCH_POLL_MS : -1);
-        if (rc == -ECONNRESET)
+        if (rc == -ECONNRESET && a->surface)
             return 0;
         if (rc < 0)
             return rc;

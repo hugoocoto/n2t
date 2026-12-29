@@ -7,7 +7,7 @@
   "roles": ["app"],
   "protocol_version": "1.0",
   "min_protocol": "1.0",
-  "capabilities": {"required": ["RASTER_TILE"], "optional": ["DRAW_LIST", "SHM", "LZ4", "ZSTD"]},
+  "capabilities": {"required": ["RASTER_TILE"], "optional": ["DRAW_LIST", "SHM", "LZ4", "ZSTD", "SHARING", "POINTER_SOURCE"]},
   "arguments": [
     {"name": "command", "type": "string", "required": true, "positional": true, "repeatable": true, "prompt": "Command"},
     {"name": "width", "type": "integer", "required": false, "option": true},

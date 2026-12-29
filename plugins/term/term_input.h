@@ -24,21 +24,14 @@ static inline bool n2t_term_frame_due(bool full, int64_t *deadline)
     return true;
 }
 
-void n2t_term_end_drag(n2t_term *t);
 int64_t n2t_term_drag_deadline(const n2t_term *t);
 int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty);
 int64_t n2t_term_repeat_deadline(const n2t_term *t);
-int n2t_term_repeat(n2t_term *t, int64_t now);
+int n2t_term_repeat(n2t_term *t, int64_t now, bool full_batch);
 void n2t_term_cancel_input(n2t_term *t);
 int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_t n);
 int n2t_term_dispatch_focus(n2t_term *t, bool focused, bool *dirty);
 int n2t_term_dispatch_pointer(n2t_term *t, const n2t_pointer_event *e, bool *dirty);
 int n2t_term_dispatch_scroll(n2t_term *t, const n2t_scroll_event *e, bool *dirty);
 
-/* Mux copy mode is local even when a PTY application captures the mouse. */
-bool n2t_term_copy_hold(n2t_term *t, int scroll, int first);
-void n2t_term_copy_end(n2t_term *t);
-int n2t_term_copy_begin(n2t_term *t, int *x, int *y);
-int n2t_term_copy_scroll(n2t_term *t, int lines, int *moved);
-int n2t_term_copy_range(n2t_term *t, int x0, int y0, int x1, int y1, n2t_buf *out);
 #endif

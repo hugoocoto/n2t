@@ -15,6 +15,12 @@ typedef struct {
     bool row, clipped;
 } n2t_ui_layout;
 
+enum { N2T_UI_INPUT_CAP = 4096 };
+typedef struct {
+    float x, y;
+    uint16_t begin, end;
+} n2t_ui_input_span;
+
 /* Caller-owned storage. Treat fields as private. No teardown required. */
 struct n2t_ui {
     n2t_theme theme;
@@ -26,8 +32,11 @@ struct n2t_ui {
     uint32_t focus, active;
     float x, y, press_x, press_y, release_x, release_y, wheel;
     bool inside, pressed, released, modal, in_modal, blocked;
-    unsigned char input[4096];
-    size_t used;
+    unsigned char input[N2T_UI_INPUT_CAP];
+    size_t used, input_start, release_at;
+    uint32_t input_focus;
+    size_t span_count;
+    n2t_ui_input_span spans[N2T_UI_INPUT_CAP]; /* At least one byte per span. */
     bool full;
 };
 
@@ -67,7 +76,7 @@ typedef enum {
 } n2t_confirm_result;
 
 n2t_confirm_result n2t_ui_confirm_key(uint32_t hid_usage, uint32_t modifiers, bool *yes);
-/* Separate question lines with newlines. */
+/* Separate question lines with newlines. Only arm confirmation when ui->modal is true. */
 n2t_confirm_result n2t_ui_confirm_modal(n2t_ui *ui, const char *title, const char *question,
                                         bool yes);
 

@@ -25,7 +25,7 @@ typedef struct {
     uint8_t launch[16];
     char label[1801]; // Server session names can be up to 1800 bytes.
     int width, height, scroll;
-    bool help;
+    bool help, stop_visible;
 } desktop;
 
 static bool load_config(n2t_commands *commands, const char *path, const char *prefix)
@@ -129,14 +129,21 @@ static int draw_stop(desktop *d, n2t_stop_choice choice, n2t_pointer_event *poin
         pointer->action = N2T_POINTER_ACTION_RELEASE;
         n2t_ui_feed_pointer(&ui, pointer);
     }
-    char title[512];
-    int n = strnlen(d->label, 256);
-    while (n && (d->label[n] & 0xc0) == 0x80) n--;
-    snprintf(title, sizeof title, "Stop %.*s (#%u) for all viewers?", n, d->label,
-             (unsigned)d->focus.session_id);
+    char suffix[48], title[sizeof d->label + 64];
+    snprintf(suffix, sizeof suffix, " (#%u) for all viewers?", (unsigned)d->focus.session_id);
+    int cols = (d->width - 16) / cw - 5 - (int)strlen(suffix);
+    bool shorten = n2t_utf8_width(d->label, strlen(d->label)) > cols;
+    int n = n2t_utf8_fit(d->label, strlen(d->label), cols - shorten);
+    snprintf(title, sizeof title, "Stop %.*s%s%s", n, d->label, shorten ? "…" : "", suffix);
     int h = 2 * ch + 28;
     n2t_ui_begin(&ui, &d->draw, d->width, d->height);
-    n2t_ui_begin_modal(&ui, title, d->width, h < d->height ? h : d->height);
+    d->stop_visible = d->height >= h && d->width >= 13 * cw + 48 &&
+                      d->width >= n2t_utf8_width(title, strlen(title)) * cw + 16;
+    if (!d->stop_visible) {
+        n2t_ui_label(&ui, "Resize to confirm or Esc to cancel", ui.theme.accent);
+        return n2t_ui_end(&ui);
+    }
+    n2t_ui_begin_modal(&ui, title, d->width, h);
     n2t_ui_begin_row(&ui, ch + 8, 0, cw);
     bool confirm = choice == N2T_STOP_CONFIRM;
     bool cancel = n2t_ui_button(&ui, N2T_STOP_CANCEL, confirm ? "Cancel" : "[Cancel]");
@@ -196,7 +203,7 @@ static int render(desktop *d)
     }
     if (!rc) rc = n2t_client_send_draw_list(d->client, d->surface, b);
     if (!rc) rc = n2t_client_frame_commit(d->client, d->surface, ++d->sequence);
-    d->prompt_frame = stop ? d->sequence : 0;
+    d->prompt_frame = stop && d->stop_visible ? d->sequence : 0;
     return rc;
 }
 
@@ -360,8 +367,7 @@ static int management(desktop *d, const n2t_header *h, const uint8_t *data, size
     if (n2t_client_decode_management(&reply, h, data, len)) return -EPROTO;
     if (h->opcode == N2T_OP_SESSION_RESULT) return 0;
     if (h->opcode == N2T_OP_MGMT_ERROR) {
-        n2t_string message = reply.mgmt_error.message;
-        fprintf(stderr, "Session request failed: %.*s\n", (int)message.len, message.data);
+        fprintf(stderr, "Session request failed (code %u)\n", (unsigned)reply.mgmt_error.code);
         return -EACCES;
     }
     bool snapshot = h->opcode == N2T_OP_SESSION_SNAPSHOT;
@@ -395,7 +401,7 @@ static int management(desktop *d, const n2t_header *h, const uint8_t *data, size
     return snapshot ? -ESTALE : 0;
 }
 
-// In route mode stdin owns input. Keep servicing the surface until a line is ready.
+// In route mode stdin owns input. Keep servicing the surface until a byte is ready.
 static int wait_input(desktop *d, uint32_t session, bool routing)
 {
     n2t_client *c = d->client;
@@ -447,6 +453,8 @@ static int wait_input(desktop *d, uint32_t session, bool routing)
             n2t_surface_create s;
             if (n2t_decode_surface_create(&s, data, len) != (int)len || !s.surface_id) return -EPROTO;
             d->surface = s.surface_id;
+            d->width = s.width;
+            d->height = s.height;
             rc = n2t_client_surface_title(c, d->surface, "Commands");
             if (!rc) rc = render(d);
         } else if (d->surface && h.target_id == d->surface) {
@@ -476,24 +484,36 @@ static int route(desktop *d, uint32_t session)
     char app[64], context[64], line[4096 + 1];
     uint64_t held[256] = {0}, serial = 0, paired = 0;
     bool read_only = d->focus.read_only;
-    if (d->client) setbuf(stdin, NULL); // poll must see every pending line.
+    char chunk[4096];
+    size_t pos = 0, end = 0;
     // Local tokens enable prompt requests only. The host owns the real target and confirmation.
     d->focus.session_id = d->focus.launch_id = 1;
     d->focus.manageable = d->focus.session_list = d->focus.accept_allowed = true;
     n2t_commands_resolve(d->commands, &d->focus);
     int rc = 0;
     for (;;) {
-        if (d->client) {
-            int ready = wait_input(d, session, true);
-            if (ready <= 0) return ready;
-        }
         bool redraw = false;
         size_t len = 0;
-        int ch;
-        while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+        for (;;) {
+            if (pos == end) {
+                if (d->client) {
+                    int ready = wait_input(d, session, true);
+                    if (ready <= 0) return ready;
+                }
+                ssize_t count = read(STDIN_FILENO, chunk, sizeof chunk);
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0) return -errno;
+                if (!count) {
+                    if (!len) return 0;
+                    break;
+                }
+                pos = 0;
+                end = count;
+            }
+            char ch = chunk[pos++];
+            if (ch == '\n') break;
             if (len < sizeof line) line[len++] = ch;
         }
-        if (ferror(stdin) || (ch == EOF && !len)) break;
 
         const char *reply = "consume", *invoke = NULL;
         bool quit = false;
@@ -528,6 +548,7 @@ static int route(desktop *d, uint32_t session)
             if (*fields[1] == '0') {
                 e.type = N2T_CMD_CLOSE;
                 n2t_commands_event(d->commands, e);
+                memset(held, 0, sizeof held);
                 paired = 0;
             }
             reply = "pass";
@@ -582,7 +603,7 @@ static int route(desktop *d, uint32_t session)
         }
         if (quit) break;
     }
-    return ferror(stdin) ? -EIO : rc;
+    return rc;
 }
 
 static int run(desktop *d, uint32_t session, bool routing)

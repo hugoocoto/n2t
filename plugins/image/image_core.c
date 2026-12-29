@@ -60,14 +60,23 @@ static int ppm(FILE *f, n2t_image_rgba *im, bool binary)
     int sep = getc(f);
     if (w <= 0 || h <= 0 || max <= 0 || max > 65535 || !isspace(sep))
         return -EINVAL;
-    if (sep == '\r') {
-        int c = getc(f);
-        if (c != '\n' && c != EOF)
-            ungetc(c, f);
-    }
     int rc = allocate(im, w, h);
     if (rc)
         return rc;
+    if (binary && sep == '\r') {
+        /* Accept CRLF only when the extra byte leaves exactly one complete raster. */
+        long start = ftell(f), bytes = (long)w * h * (max > 255 ? 6 : 3);
+        if (start >= 0 && !fseek(f, 0, SEEK_END)) {
+            long end = ftell(f);
+            if (fseek(f, start, SEEK_SET))
+                return -EIO;
+            if (end > start && end - start == bytes + 1) {
+                int c = getc(f);
+                if (c != '\n' && c != EOF)
+                    ungetc(c, f);
+            }
+        }
+    }
     uint8_t *p = im->pixels;
     for (size_t i = 0; i < (size_t)w * h; ++i) {
         for (int j = 0; j < 3; j++) {
@@ -135,7 +144,7 @@ static int bgr(FILE *f, n2t_image_rgba *im, bool bmp)
             p[0] = b[2];
             p[1] = b[1];
             p[2] = b[0];
-            p[3] = step == 4 ? b[3] : 255;
+            p[3] = !bmp && step == 4 ? b[3] : 255;
         }
         if (fread(b, 1, pad, f) != pad)
             return -EINVAL;
@@ -389,7 +398,7 @@ static int hud(n2t_image_output *o, const n2t_image_view *v)
     size_t n = strlen(o->hud_name);
     if (n > 255) {
         n = 255;
-        while ((o->hud_name[n] & 0xc0) == 0x80)
+        while (n && (o->hud_name[n] & 0xc0) == 0x80)
             n--;
     }
     snprintf(line, sizeof line, "%.*s   %ux%u   %.1f%%   %s", (int)n, o->hud_name, v->source->width,

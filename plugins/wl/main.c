@@ -1,6 +1,14 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+
+static bool valid_pointer_source(uint64_t caps, uint32_t viewer, bool visible, uint8_t action) {
+    return !(caps & N2T_CAP_POINTER_SOURCE) ||
+           (viewer && visible == (action != N2T_POINTER_ACTION_LEAVE));
+}
+
+#ifndef N2T_WL_TEST_POINTER_SOURCE
 #include "n2t_log.h"
+#include "../../gui/n2t_paste.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
 #undef n2t_shm_attach
@@ -33,20 +41,41 @@ typedef struct {
     int w, h, x, y, aw, ah, dx, dy, anchor, gravity;
 } Position;
 
+typedef struct Commit {
+    struct Commit *next;
+    int depth, count, w, h;
+    pixman_image_t *image;
+    pixman_transform_t transform;
+    Region damage, input;
+    bool has_input;
+    struct wl_list callbacks;
+    bool constant;
+    struct {
+        Surface *child;
+        int dx, dy;
+        bool below;
+    } order[];
+} Commit;
+
 struct Surface {
     Resource *wl, *xdg, *role, *buffer, *viewport;
     struct wl_listener lost;
     Surface *parent;
     Position position;
-    struct wl_list link, children, pending, cached;
-    Region damage, pixels, staged, input;
+    struct wl_list link, children, pending;
+    struct wl_list pending_link, pending_children;
+    Commit *commits;
+    int pending_dx, pending_dy;
+    bool pending_below, pending_add;
+    Region damage, pixels, input, pending_input;
+    bool pending_has_input;
     pixman_image_t *image, *next;
     int x, y, dx, dy, w, h, scale, gx, gy, dw, dh, nw, nh;
     double sx, sy, sw, sh;
     pixman_transform_t transform, staged_transform;
     int orientation;
     bool constant;
-    bool attached, changed, sync, below, popup, configured, mapped, has_input;
+    bool attached, sync, below, popup, grabbing, configured, mapped, has_input;
 };
 
 static struct wl_display *display;
@@ -56,6 +85,9 @@ static bool pinch_fallback;
 static double pinch_scale;
 static unsigned finger_axes;
 static Surface *focus, *hover, *grab;
+static uint32_t pointer_owner, pointer_source;
+static bool pointer_visible;
+static float pointer_x, pointer_y;
 static struct xkb_keymap *keymap;
 static n2t_shm keys, shared;
 static n2t_client *client;
@@ -84,6 +116,7 @@ static struct {
 } raster;
 static const char mime[] = "text/plain;charset=utf-8";
 static int copy_fd = -1, paste_fd = -1;
+static bool paste_pending;
 static uint8_t *copy_data, *paste_data;
 static size_t copied, remaining, written;
 
@@ -130,6 +163,15 @@ static void cancel_copy(void) {
     copy_fd = -1;
 }
 
+static void cancel_paste(void) {
+    /* GET has no request ID. Drain its reply before accepting another offer. */
+    if (paste_fd >= 0) close(paste_fd);
+    paste_fd = -1;
+    written = remaining = 0;
+    free(paste_data);
+    paste_data = NULL;
+}
+
 static void move_list(struct wl_list *to, struct wl_list *from) {
     wl_list_insert_list(to->prev, from);
     wl_list_init(from);
@@ -170,6 +212,7 @@ static void activate(Surface *s) {
     if (focus == s) return;
     cancel_gestures();
     cancel_copy();
+    cancel_paste();
     Resource *r;
     wl_resource_for_each(r, &keyboards) {
         if (owns(r, focus)) wl_keyboard_send_leave(r, serial(), focus->wl);
@@ -274,23 +317,33 @@ static bool handle_gesture(n2t_scroll_event w) {
     return false;
 }
 
-static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
-    static const unsigned buttons[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};
-    if (!isfinite(p.x) || !isfinite(p.y)) return;
-    Surface *s = wheel ? hover : p.action == N2T_POINTER_ACTION_LEAVE ? NULL : hit(&roots, p.x, p.y, NULL);
-    if (wheel && handle_gesture(*wheel)) return;
-    if (hover != s) cancel_gestures();
-    if (grab && !wheel && p.action == N2T_POINTER_ACTION_PRESS) {
-        Surface *parent = s;
-        while (parent && parent != grab) parent = parent->parent;
-        if (!parent) {
+static void end_grab(Surface *s) {
+    s->grabbing = false;
+    if (grab == s) grab = s->parent && s->parent->grabbing ? s->parent : NULL;
+}
+
+static const unsigned buttons[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};
+
+static void leave_pointer(bool notify) {
+    cancel_gestures();
+    Resource *r;
+    wl_resource_for_each(r, &pointers) if (owns(r, hover)) {
+        unsigned *held = data(r);
+        if (notify) {
             queue_input();
-            xdg_popup_send_popup_done(grab->role);
-            if (focused) input_pending = true;
-            grab = NULL;
-            return;
+            for (unsigned i = 1; i <= 5; i++)
+                if (*held & (1u << i)) wl_pointer_send_button(r, serial(), now(), buttons[i], false);
+            wl_pointer_send_leave(r, serial(), hover->wl);
+            if (wl_resource_get_version(r) >= 5) wl_pointer_send_frame(r);
         }
+        *held = 0;
     }
+    hover = NULL;
+    pointer_owner = 0;
+}
+
+static void dispatch_pointer(Surface *s, n2t_pointer_event p, n2t_scroll_event *wheel, unsigned bit) {
+    if (hover != s) cancel_gestures();
     Resource *r;
     wl_resource_for_each(r, &pointers) {
         if (!owns(r, hover) && !owns(r, s)) continue;
@@ -318,16 +371,65 @@ static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
                 wl_fixed_t x = wl_fixed_from_double(p.x - s->x), y = wl_fixed_from_double(p.y - s->y);
                 if (hover != s) wl_pointer_send_enter(r, serial(), s->wl, x, y);
                 wl_pointer_send_motion(r, now(), x, y);
-                bool button = (p.action == N2T_POINTER_ACTION_PRESS || p.action == N2T_POINTER_ACTION_RELEASE) &&
-                              p.button && p.button < 6;
-                if (button)
-                    wl_pointer_send_button(r, serial(), now(), buttons[p.button], p.action == N2T_POINTER_ACTION_PRESS);
-                if (focused && (button || p.action == N2T_POINTER_ACTION_MOVE)) input_pending = true;
+                unsigned *held = data(r);
+                bool press = p.action == N2T_POINTER_ACTION_PRESS;
+                if (bit && (press || (*held & bit))) {
+                    if (press) *held |= bit;
+                    else *held &= ~bit;
+                    wl_pointer_send_button(r, serial(), now(), buttons[p.button], press);
+                }
+                if (focused && (bit || p.action == N2T_POINTER_ACTION_MOVE)) input_pending = true;
             }
         }
         if (wl_resource_get_version(r) >= 5) wl_pointer_send_frame(r);
     }
     hover = s;
+}
+
+static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel, uint32_t source) {
+    if (wheel) {
+        if (!handle_gesture(*wheel)) dispatch_pointer(hover, p, wheel, 0);
+        return;
+    }
+    if (source && source != pointer_owner &&
+        (p.action == N2T_POINTER_ACTION_LEAVE || p.action == N2T_POINTER_ACTION_RELEASE)) return;
+    if (source != pointer_owner && hover) leave_pointer(true);
+    /* Only pointer resources that received a press participate in its implicit grab. */
+    unsigned held = 0;
+    Resource *r;
+    wl_resource_for_each(r, &pointers) held |= *(unsigned *)data(r);
+    if (p.action == N2T_POINTER_ACTION_LEAVE) {
+        if (held && source) cancel_gestures();
+        else leave_pointer(true);
+        return;
+    }
+    if (!isfinite(p.x) || !isfinite(p.y)) return;
+    bool press = p.action == N2T_POINTER_ACTION_PRESS, release = p.action == N2T_POINTER_ACTION_RELEASE;
+    unsigned bit = 0;
+    if (press || release) {
+        if (!p.button || p.button > 5) return;
+        bit = 1u << p.button;
+    }
+    if ((release && !(held & bit)) || (press && (held & bit))) return;
+    pointer_owner = source;
+    pointer_x = p.x;
+    pointer_y = p.y;
+    Surface *s = hit(&roots, p.x, p.y, NULL);
+    if (grab && !owns(grab->wl, s)) {
+        if (press) {
+            queue_input();
+            xdg_popup_send_popup_done(grab->role);
+            if (focused) input_pending = true;
+            end_grab(grab);
+            return;
+        }
+        s = NULL;
+    }
+    dispatch_pointer(held ? hover : s, p, NULL, bit);
+    if (release && held == bit && s != hover) {
+        p.action = N2T_POINTER_ACTION_MOVE;
+        dispatch_pointer(s, p, NULL, 0);
+    }
 }
 
 static void output(Resource *r) {
@@ -699,65 +801,148 @@ static void invalidate(Surface *s) {
     if (s->mapped) pixman_region32_union_rect(&dirty, &dirty, s->x, s->y, s->w, s->h);
 }
 
+static void invalidate_tree(Surface *s) {
+    if (!s->mapped) return;
+    invalidate(s);
+    Surface *c;
+    wl_list_for_each(c, &s->children, link) invalidate_tree(c);
+}
+
+static void callbacks(struct wl_list *list, bool send) {
+    Resource *r, *tmp;
+    wl_resource_for_each_safe(r, tmp, list) {
+        if (send) wl_callback_send_done(r, now());
+        wl_resource_destroy(r);
+    }
+}
+
+static void drop_state(Commit **slot) {
+    Commit *state = *slot;
+    *slot = state->next;
+    if (state->image) pixman_image_unref(state->image);
+    pixman_region32_fini(&state->damage);
+    pixman_region32_fini(&state->input);
+    callbacks(&state->callbacks, false);
+    free(state);
+}
+
+static void merge_state(Commit *state) {
+    Commit *older = state->next;
+    pixman_region32_union(&state->damage, &state->damage, &older->damage);
+    wl_list_insert_list(&state->callbacks, &older->callbacks);
+    wl_list_init(&older->callbacks);
+    drop_state(&state->next);
+}
+
+static void apply(Surface *s, Commit *state);
+
+enum state_action { CACHE_STATE, APPLY_STATE, DESYNC_STATE, REMAP };
+
+/* Each synchronized commit carries its children's captured state up one edge.
+ * Coalesce damage and callbacks only at the same commit boundary. */
+static void advance_commits(Surface *s, int depth, enum state_action action) {
+    Commit **slot = &s->commits;
+    while (*slot && (*slot)->depth < depth) slot = &(*slot)->next;
+    Commit *state = action == REMAP ? NULL : *slot;
+    if (action == CACHE_STATE) {
+        if (state && state->depth == depth) {
+            state->depth++;
+            if (state->next && state->next->depth == state->depth) merge_state(state);
+        }
+    } else if (state) {
+        struct wl_list *at = &s->children;
+        for (int i = 0; i < state->count; i++) {
+            Surface *c = state->order[i].child;
+            if (!c) continue;
+            c->pending_add = false;
+            c->dx = state->order[i].dx;
+            c->dy = state->order[i].dy;
+            if (c->link.prev != at || c->below != state->order[i].below) {
+                invalidate_tree(c);
+                wl_list_remove(&c->link);
+                wl_list_insert(at, &c->link);
+                c->below = state->order[i].below;
+            }
+            at = &c->link;
+        }
+        while (state->next) merge_state(state);
+    }
+    if (action != CACHE_STATE) {
+        apply(s, state);
+        if (state) drop_state(slot);
+    }
+    Surface *c;
+    wl_list_for_each(c, &s->children, link) {
+        if (c->popup || (!depth && action == APPLY_STATE && !c->sync)) {
+            if (action != CACHE_STATE) advance_commits(c, 0, REMAP);
+            continue;
+        }
+        /* A desynchronized child loses inherited synchronization with its parent. */
+        bool inherits = action == DESYNC_STATE && depth == 1 && !c->sync;
+        advance_commits(c, inherits ? 1 : depth + 1, action);
+    }
+}
+
 static bool synced(Surface *s) {
     for (; s && !s->popup; s = s->parent)
         if (s->sync) return true;
     return false;
 }
 
-static void apply(Surface *s, bool update) {
-    Surface *p = s->parent, *c;
+static void apply(Surface *s, Commit *state) {
+    Surface *p = s->parent;
     int x = p ? p->x + s->dx : -s->gx, y = p ? p->y + s->dy : -s->gy;
     bool moved = x != s->x || y != s->y;
-    bool visible = s->role && (p ? p->mapped : s->xdg != NULL && !s->popup);
-    bool replaced = update && s->changed;
-    bool mapped = visible && (replaced ? s->next : s->image);
+    bool visible = s->role && !s->pending_add && (p ? p->mapped : s->xdg != NULL && !s->popup);
+    bool replaced = state && state->image != s->image;
+    bool mapped = visible && (state ? state->image : s->image);
     bool redraw = moved || mapped != s->mapped;
-    if (update && s->image && mapped) redraw |= s->w != s->nw || s->h != s->nh;
+    if (state && s->image && mapped) redraw |= s->w != state->w || s->h != state->h;
     if (redraw) invalidate(s);
     s->x = x;
     s->y = y;
     if (replaced) {
         if (s->image) pixman_image_unref(s->image);
-        s->image = s->next;
-        s->next = NULL;
-        s->changed = false;
+        s->image = state->image;
+        state->image = NULL;
     }
-    if (update && s->image) {
-        s->w = s->nw;
-        s->h = s->nh;
-        pixman_image_set_repeat(s->image, s->constant ? PIXMAN_REPEAT_PAD : PIXMAN_REPEAT_NONE);
-        s->transform = s->staged_transform;
+    if (state) {
+        s->has_input = state->has_input;
+        pixman_region32_fini(&s->input);
+        s->input = state->input;
+        pixman_region32_init(&state->input);
+    }
+    if (state && s->image) {
+        s->w = state->w;
+        s->h = state->h;
+        pixman_image_set_repeat(s->image, state->constant ? PIXMAN_REPEAT_PAD : PIXMAN_REPEAT_NONE);
+        s->transform = state->transform;
     }
     if (mapped && !s->mapped) {
         Resource *r;
         wl_resource_for_each(r, &outputs) if (owns(r, s)) wl_surface_send_enter(s->wl, r);
         if (!p) activate(s);
     }
+    if (!mapped && s->mapped && s->grabbing) end_grab(s);
     s->mapped = mapped;
-    if (!mapped && hover == s) {
-        cancel_gestures();
-        hover = NULL;
-    }
+    if (!mapped && hover == s) leave_pointer(true);
     if (!mapped && focus == s) activate(NULL);
     if (redraw && (!replaced || moved)) invalidate(s);
-    if (update) {
+    if (state) {
         if (mapped) {
-            pixman_region32_intersect_rect(&s->staged, &s->staged, 0, 0, s->w, s->h);
-            pixman_region32_translate(&s->staged, x, y);
+            pixman_region32_intersect_rect(&state->damage, &state->damage, 0, 0, s->w, s->h);
+            pixman_region32_translate(&state->damage, x, y);
             /* Already queued damage and callback-only commits must stay paced. */
             pixman_box32_t bounds = {0, 0, width, height};
-            if (input_pending && pixman_region32_contains_rectangle(&s->staged, &bounds) != PIXMAN_REGION_OUT) {
+            if (input_pending && pixman_region32_contains_rectangle(&state->damage, &bounds) != PIXMAN_REGION_OUT) {
                 if (trace_input && !damage_ns) damage_ns = now_ns();
                 input_pending = false;
                 early_frame = true;
             }
-            pixman_region32_union(&dirty, &dirty, &s->staged);
+            pixman_region32_union(&dirty, &dirty, &state->damage);
         }
-        pixman_region32_clear(&s->staged);
-        move_list(&ready, &s->cached);
+        move_list(&ready, &state->callbacks);
     }
-    wl_list_for_each(c, &s->children, link) apply(c, update && synced(c));
 }
 
 static void detach_buffer(Surface *s) {
@@ -846,11 +1031,9 @@ static void commit(Surface *s) {
     if (s->attached) {
         if (s->next) pixman_image_unref(s->next);
         s->next = NULL;
-        s->changed = true;
-        s->attached = false;
         if (s->buffer) retain_buffer(s);
     }
-    pixman_image_t *img = s->changed ? s->next : s->image;
+    pixman_image_t *img = s->attached ? s->next : s->commits ? s->commits->image : s->image;
     if (img) {
         /* Surface to buffer is a horizontal flip followed by counterclockwise rotation. */
         int rotation = s->orientation & 3;
@@ -886,7 +1069,7 @@ static void commit(Surface *s) {
         s->staged_transform.matrix[!swap][1] = flip_y ? -sy : sy;
         s->staged_transform.matrix[!swap][2] = flip_y ? pixman_int_to_fixed(h) - ty : ty;
         s->staged_transform.matrix[2][2] = pixman_fixed_1;
-        if (s->image && memcmp(&previous, &s->staged_transform, sizeof previous))
+        if ((s->image || s->commits) && memcmp(&previous, &s->staged_transform, sizeof previous))
             pixman_region32_union_rect(&s->damage, &s->damage, 0, 0, s->nw, s->nh);
 
         /* Clip in raw buffer space before taking extents, then undo the orientation. */
@@ -907,25 +1090,63 @@ static void commit(Surface *s) {
             pixman_region32_union_rect(&s->damage, &s->damage, l, t, r - l, bottom - t);
         }
     }
-    pixman_region32_union(&s->staged, &s->staged, &s->damage);
-    pixman_region32_clear(&s->damage);
+    int n = wl_list_length(&s->pending_children);
+    Commit *state = calloc(1, sizeof *state + n * sizeof *state->order);
+    if (!state) { wl_resource_post_no_memory(s->wl); return; }
+    pixman_region32_init(&state->input);
+    state->has_input = s->pending_has_input;
+    if (state->has_input && !pixman_region32_copy(&state->input, &s->pending_input)) {
+        pixman_region32_fini(&state->input);
+        free(state);
+        wl_resource_post_no_memory(s->wl);
+        return;
+    }
+    state->image = s->attached || !img ? img : pixman_image_ref(img);
+    s->next = NULL;
+    s->attached = false;
+    state->w = s->nw;
+    state->h = s->nh;
+    state->constant = s->constant;
+    state->transform = s->staged_transform;
+    state->damage = s->damage;
+    pixman_region32_init(&s->damage);
     pixman_region32_clear(&s->pixels);
-    move_list(&s->cached, &s->pending);
-    if (!synced(s)) apply(s, true);
+    wl_list_init(&state->callbacks);
+    move_list(&state->callbacks, &s->pending);
+    Surface *c;
+    wl_list_for_each(c, &s->pending_children, pending_link) {
+        int i = state->count++;
+        state->order[i].child = c;
+        state->order[i].below = c->pending_below;
+        state->order[i].dx = c->pending_dx;
+        state->order[i].dy = c->pending_dy;
+    }
+    state->next = s->commits;
+    s->commits = state;
+    advance_commits(s, 0, synced(s) ? CACHE_STATE : APPLY_STATE);
 }
 
-static void callbacks(struct wl_list *list, bool send) {
-    Resource *r, *tmp;
-    wl_resource_for_each_safe(r, tmp, list) {
-        if (send) wl_callback_send_done(r, now());
-        wl_resource_destroy(r);
-    }
+static void detach_state(Surface *s) {
+    wl_list_remove(&s->pending_link);
+    wl_list_init(&s->pending_link);
+    for (Commit *state = s->parent->commits; state; state = state->next)
+        for (int i = 0; i < state->count; i++)
+            if (state->order[i].child == s) state->order[i].child = NULL;
+    s->below = s->pending_below = false;
+    s->dx = s->dy = s->pending_dx = s->pending_dy = 0;
+    advance_commits(s, 1, DESYNC_STATE);
 }
 
 static void unmap(Surface *s) {
-    if (grab == s) grab = NULL;
+    end_grab(s);
     s->role = NULL;
-    apply(s, false);
+    advance_commits(s, 0, REMAP);
+    if (!wl_list_empty(&s->pending_link)) {
+        detach_state(s);
+        wl_list_remove(&s->link);
+        wl_list_insert(roots.prev, &s->link);
+        s->parent = NULL;
+    }
     if (focus) return;
     Surface *other;
     wl_list_for_each_reverse(other, &roots, link) if (other->mapped) {
@@ -946,6 +1167,8 @@ static void destroy(Resource *r) {
             wl_list_insert(&pinches, wl_resource_get_link(g));
         }
         wl_resource_for_each(g, &pinches) if (data(g) == r) wl_resource_set_user_data(g, NULL);
+        free(data(r));
+        return;
     }
     if (!s || !strcmp(type, "wl_data_source") || !strcmp(type, "zwp_pointer_gesture_pinch_v1")) return;
     if (!strcmp(type, "wl_region")) {
@@ -958,20 +1181,30 @@ static void destroy(Resource *r) {
     } else if (r == s->role) unmap(s);
     else if (r == s->xdg) s->xdg = NULL;
     else if (r == s->wl) {
+        if (hover == s) leave_pointer(false);
+        if (focus == s) {
+            cancel_gestures();
+            cancel_copy();
+            cancel_paste();
+            focus = NULL;
+        }
         if (s->viewport) wl_resource_set_user_data(s->viewport, NULL);
         if (s->role) wl_resource_set_user_data(s->role, NULL);
         if (s->xdg) wl_resource_set_user_data(s->xdg, NULL);
         unmap(s);
         Surface *c;
-        wl_list_for_each(c, &s->children, link) c->parent = NULL;
+        while (s->commits) drop_state(&s->commits);
+        wl_list_for_each(c, &s->children, link) {
+            if (!wl_list_empty(&c->pending_link)) detach_state(c);
+            c->parent = NULL;
+        }
         move_list(&roots, &s->children);
         wl_list_remove(&s->link);
         detach_buffer(s);
         callbacks(&s->pending, false);
-        callbacks(&s->cached, false);
         pixman_region32_fini(&s->damage);
         pixman_region32_fini(&s->pixels);
-        pixman_region32_fini(&s->staged);
+        pixman_region32_fini(&s->pending_input);
         pixman_region32_fini(&s->input);
         if (s->image) pixman_image_unref(s->image);
         if (s->next) pixman_image_unref(s->next);
@@ -1031,7 +1264,7 @@ static bool optional_error(uint16_t op, int rc) {
     fprintf(stderr, "n2t-wl: %s (%d)\n", n2t_opcode_name(op), rc);
     if (rc != -EAGAIN && rc != -EBUSY && rc != -ENOMEM && rc != -ENOBUFS && rc != -EMSGSIZE &&
         rc != -EACCES && rc != -ENOENT && rc != -EEXIST && rc != -ENOSPC && rc != -EINVAL)
-        failure = rc < 0 ? rc : -EPROTO;
+        failure = rc;
     return true;
 }
 
@@ -1047,8 +1280,9 @@ static void copy(void) {
     ssize_t n = read(copy_fd, copy_data + copied, limit + 1 - copied);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (n > 0 && (copied += n) <= limit) return;
-    if (!n) optional_error(N2T_OP_CLIPBOARD_SET,
-                           n2t_client_clipboard_set(client, target, mime, (n2t_bytes){copy_data, copied}));
+    if (!n && n2t_paste_valid((const char *)copy_data, copied))
+        optional_error(N2T_OP_CLIPBOARD_SET,
+                       n2t_client_clipboard_set(client, target, mime, (n2t_bytes){copy_data, copied}));
     cancel_copy();
 }
 
@@ -1061,14 +1295,17 @@ static void paste(void) {
             return;
         }
     }
-    close(paste_fd);
-    paste_fd = -1;
-    written = remaining = 0;
-    free(paste_data);
-    paste_data = NULL;
+    cancel_paste();
 }
 
 static int bounded(int64_t v) { return v < -32767 ? -32767 : v > 32767 ? 32767 : v; }
+
+static bool fits_depth(Surface *s, int budget) {
+    Surface *child;
+    wl_list_for_each(child, &s->children, link)
+        if (!budget || !fits_depth(child, budget - 1)) return false;
+    return true;
+}
 
 #define IS(name) (iface == &name##_interface)
 #define REQ(method) (!strcmp(msg->name, #method))
@@ -1100,11 +1337,12 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         s->lost.notify = lost_buffer;
         pixman_region32_init(&s->damage);
         pixman_region32_init(&s->pixels);
-        pixman_region32_init(&s->staged);
+        pixman_region32_init(&s->pending_input);
         pixman_region32_init(&s->input);
         wl_list_init(&s->children);
+        wl_list_init(&s->pending_link);
+        wl_list_init(&s->pending_children);
         wl_list_init(&s->pending);
-        wl_list_init(&s->cached);
         wl_list_insert(roots.prev, &s->link);
         wl_resource_set_user_data(child, s);
     } else if (REQ(create_region) || REQ(create_positioner)) {
@@ -1131,8 +1369,9 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
             int right = bounded((int64_t)a[0].i + a[2].i), bottom = bounded((int64_t)a[1].i + a[3].i);
             if (right > x && bottom > y) pixman_region32_union_rect(reg, reg, x, y, right - x, bottom - y);
         } else if (REQ(set_input_region)) {
-            s->has_input = a[0].o != NULL;
-            if (s->has_input) pixman_region32_copy(&s->input, data((Resource *)a[0].o));
+            s->pending_has_input = a[0].o != NULL;
+            if (s->pending_has_input && !pixman_region32_copy(&s->pending_input, data((Resource *)a[0].o)))
+                goto oom;
         } else if (REQ(set_buffer_transform)) {
             if (a[0].u > WL_OUTPUT_TRANSFORM_FLIPPED_270)
                 protocol_error(r, WL_SURFACE_ERROR_INVALID_TRANSFORM, "invalid buffer transform");
@@ -1187,6 +1426,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         if (sub) s = data((Resource *)a[1].o);
         if (!s || s->role || (sub && s->xdg)) goto invalid;
         s->popup = REQ(get_popup);
+        s->pending_add = sub;
         s->sync = sub;
         s->configured = false;
         if (sub || s->popup) {
@@ -1195,6 +1435,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
             int depth = 0;
             for (Surface *q = p; q; q = q->parent)
                 if (q == s || ++depth > 128) goto invalid;
+            if (!fits_depth(s, 128 - depth)) goto invalid;
             s->parent = p;
             wl_list_remove(&s->link);
             struct wl_list *at = p->children.prev;
@@ -1204,6 +1445,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
                 break;
             }
             wl_list_insert(at, &s->link);
+            if (sub) wl_list_insert(p->pending_children.prev, &s->pending_link);
             if (s->popup) {
                 Position *pos = data((Resource *)a[2].o);
                 if (pos->w <= 0 || pos->h <= 0) goto invalid;
@@ -1222,30 +1464,42 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
 #endif
     } else if (IS(wl_subsurface) && s && s->parent) {
         if (REQ(set_position)) {
-            s->dx = bounded(a[0].i);
-            s->dy = bounded(a[1].i);
+            s->pending_dx = bounded(a[0].i);
+            s->pending_dy = bounded(a[1].i);
         } else if (REQ(set_sync) || REQ(set_desync)) {
             /* Walk with the old inherited sync so desynchronized descendants flush too. */
-            if (s->sync && REQ(set_desync) && !synced(s->parent)) apply(s, true);
+            if (s->sync && REQ(set_desync) && !synced(s->parent)) {
+                advance_commits(s, 1, DESYNC_STATE);
+            }
             s->sync = REQ(set_sync);
         } else {
             Surface *ref = data((Resource *)a[0].o), *p = s->parent;
-            if (ref == s || (ref != p && (ref->popup || ref->parent != p))) goto invalid;
+            if (ref == s || (ref != p && (ref->parent != p || wl_list_empty(&ref->pending_link)))) goto invalid;
             bool below = REQ(place_below);
-            invalidate(s);
-            wl_list_remove(&s->link);
-            s->below = ref == p ? below : ref->below;
-            struct wl_list *at = ref == p ? &p->children : &ref->link;
-            wl_list_insert(below ? at->prev : at, &s->link);
+            wl_list_remove(&s->pending_link);
+            s->pending_below = ref == p ? below : ref->pending_below;
+            struct wl_list *at = ref == p ? &p->pending_children : &ref->pending_link;
+            wl_list_insert(below ? at->prev : at, &s->pending_link);
         }
-    } else if (REQ(grab) && s) grab = s;
-    else if (REQ(set_window_geometry) && s) {
+    } else if (REQ(grab) && s) {
+        s->grabbing = true;
+        grab = s;
+    } else if (REQ(set_window_geometry) && s) {
         s->gx = bounded(a[0].i);
         s->gy = bounded(a[1].i);
     } else if (REQ(set_title) && s && *a[0].s) {
         optional_error(N2T_OP_SURFACE_TITLE, n2t_client_surface_title(client, target, a[0].s));
     } else if (REQ(get_pinch_gesture)) {
         wl_resource_set_user_data(child, a[1].o);
+    } else if (REQ(get_pointer)) {
+        unsigned *held = calloc(1, sizeof *held);
+        if (!held) { wl_resource_destroy(child); goto oom; }
+        wl_resource_set_user_data(child, held);
+        if (owns(child, hover)) {
+            wl_pointer_send_enter(child, serial(), hover->wl, wl_fixed_from_double(pointer_x - hover->x),
+                                  wl_fixed_from_double(pointer_y - hover->y));
+            if (wl_resource_get_version(child) >= 5) wl_pointer_send_frame(child);
+        }
     } else if (REQ(get_keyboard)) {
         wl_keyboard_send_keymap(child, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
         if (v >= 4) wl_keyboard_send_repeat_info(child, 25, 400);
@@ -1257,11 +1511,12 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         else if (!s && !strcmp(a[0].s, "text/plain")) wl_resource_set_user_data(r, "text/plain");
     } else if (REQ(set_selection)) selection(r, (Resource *)a[0].o);
     else if (REQ(receive)) {
-        if (paste_fd >= 0 || !owns(r, focus) || strcmp(a[0].s, mime)) close(a[1].h);
+        if (paste_pending || paste_fd >= 0 || !focused || !owns(r, focus) ||
+            strcmp(a[0].s, mime) || fcntl(a[1].h, F_SETFL, O_NONBLOCK) < 0) close(a[1].h);
         else {
             paste_fd = a[1].h;
-            fcntl(paste_fd, F_SETFL, O_NONBLOCK);
-            if (optional_error(N2T_OP_CLIPBOARD_GET, n2t_client_clipboard_get(client, target, mime))) paste();
+            paste_pending = !optional_error(N2T_OP_CLIPBOARD_GET, n2t_client_clipboard_get(client, target, mime));
+            if (!paste_pending) cancel_paste();
         }
     }
     return 0;
@@ -1311,6 +1566,11 @@ static int receive(int timeout) {
     size_t len;
     int fd;
     if (n2t_client_poll_frame(client, &h, &p, &len, &fd) != 1) return -EPROTO;
+    uint32_t viewer = pointer_source;
+    pointer_source = 0;
+    if (viewer && viewer == pointer_owner && !pointer_visible &&
+        (h.opcode != N2T_OP_POINTER_EVENT || h.target_id != target))
+        leave_pointer(true);
 #ifdef N2T_WL_HAVE_DMABUF
     if (h.opcode == N2T_OP_GPU_LINK) {
         int type;
@@ -1334,14 +1594,18 @@ static int receive(int timeout) {
     if (h.opcode == N2T_OP_VISIBILITY_EVENT && h.target_id != target) return -EPROTO;
     if (h.opcode == N2T_OP_ERROR) {
         DECODE(error);
+        if (m.code >= 0 || m.code == INT32_MIN) return -EPROTO;
         if (m.failed_opcode == N2T_OP_CLIPBOARD_GET || m.failed_opcode == N2T_OP_CLIPBOARD_SET ||
             m.failed_opcode == N2T_OP_SURFACE_TITLE) {
-            if (m.failed_opcode == N2T_OP_CLIPBOARD_GET) paste();
+            if (m.failed_opcode == N2T_OP_CLIPBOARD_GET && paste_pending) {
+                paste_pending = false;
+                cancel_paste();
+            }
             optional_error(m.failed_opcode, m.code);
             return 1;
         }
         fprintf(stderr, "n2t-wl: %s (%d)\n", n2t_opcode_name(m.failed_opcode), m.code);
-        return m.code < 0 ? m.code : -EPROTO;
+        return m.code;
     }
     if (!session && h.opcode == N2T_OP_SESSION_CREATE) {
         DECODE(session_create);
@@ -1364,15 +1628,32 @@ static int receive(int timeout) {
         })
         EVENT(KEY_EVENT, key_event, key(m))
         EVENT(TEXT_INPUT, text_input, if (focused && m.text.len) input_pending = true)
-        EVENT(POINTER_EVENT, pointer_event, pointer(m, NULL))
-        EVENT(SCROLL_EVENT, scroll_event, pointer((n2t_pointer_event){0}, &m))
+        EVENT(CURSOR_PRESENCE, cursor_presence, {
+            if (n2t_client_get_info(client)->caps & N2T_CAP_POINTER_SOURCE) {
+                if (!m.client_id || m.visible > 1) return -EPROTO;
+                pointer_source = m.client_id;
+                pointer_visible = m.visible;
+                /* A standalone cancellation needs a following frame even on an idle connection. */
+                if (!m.visible && m.client_id == pointer_owner) {
+                    rc = n2t_client_ping(client, m.client_id);
+                    if (rc) return rc;
+                }
+            }
+        })
+        EVENT(POINTER_EVENT, pointer_event, {
+            if (!valid_pointer_source(n2t_client_get_info(client)->caps, viewer, pointer_visible, m.action))
+                return -EPROTO;
+            pointer(m, NULL, viewer);
+        })
+        EVENT(SCROLL_EVENT, scroll_event, pointer((n2t_pointer_event){0}, &m, 0))
         EVENT(FOCUS_EVENT, focus_event, {
             focused = m.focused != 0;
             if (!focused) {
                 right_alt = false;
                 last_mods = last_keys = 0;
-                cancel_gestures();
+                leave_pointer(true);
                 cancel_copy();
+                cancel_paste();
                 input_pending = early_frame = false;
                 damage_ns = 0;
             }
@@ -1392,16 +1673,19 @@ static int receive(int timeout) {
         })
         EVENT(RESIZE_EVENT, resize_event, resize(m.width, m.height))
         EVENT(SURFACE_CONFIGURE, surface_configure, resize(m.width, m.height))
-        EVENT(SHM_RELEASE, shm_release, busy = false)
+        EVENT(SHM_RELEASE, shm_release, if (m.buffer_id == 1) busy = false)
         if (h.opcode == N2T_OP_SURFACE_DESTROY) quit = true;
         if (h.opcode == N2T_OP_CLIPBOARD_DATA) {
             DECODE(clipboard_data);
-            if (paste_fd < 0 || !m.data.len) {
-                paste();
+            if (!paste_pending) return 1;
+            paste_pending = false;
+            if (paste_fd < 0) return 1;
+            if (!n2t_paste_matches(m, mime)) {
+                cancel_paste();
                 return 1;
             }
             paste_data = malloc(m.data.len);
-            if (!paste_data) { paste(); return 1; }
+            if (!paste_data) { cancel_paste(); return 1; }
             memcpy(paste_data, m.data.data, m.data.len);
             remaining = m.data.len;
         }
@@ -1416,9 +1700,10 @@ static int connect_server(const char *url, uint64_t caps) {
     if (rc) return rc;
     caps = n2t_client_get_info(client)->caps;
     focused = !(caps & N2T_CAP_VISIBILITY);
-    use_shm = caps & N2T_CAP_SHM;
+    use_shm = (caps & N2T_CAP_SHM) && n2t_client_get_info(client)->max_payload_len >= 34;
     if (!(caps & N2T_CAP_RASTER_TILE)) return -ENOTSUP;
-    if (codec < 0) codec = caps & N2T_CAP_LZ4 ? N2T_FLAG_COMPRESSED_LZ4 : N2T_FLAG_COMPRESSED_ZSTD;
+    if (codec < 0) codec = caps & N2T_CAP_LZ4 ? N2T_FLAG_COMPRESSED_LZ4 :
+                           caps & N2T_CAP_ZSTD ? N2T_FLAG_COMPRESSED_ZSTD : 0;
     rc = session ? n2t_client_session_attach(client, session, false) : n2t_client_session_create(client, "Wayland");
     if (rc) return rc;
     while (!session)
@@ -1430,32 +1715,27 @@ static int connect_server(const char *url, uint64_t caps) {
     return failure;
 }
 
-static int wait_child(pid_t pid, int options) {
-    int status;
-    if (waitpid(pid, &status, options) != pid) return -1;
-    if (WIFEXITED(status)) {
-        n2t_log_msg(N2T_LOG_INFO, "child exited with status %d", WEXITSTATUS(status));
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status)) {
-        n2t_log_msg(N2T_LOG_WARN, "child killed by signal %d", WTERMSIG(status));
-        return 128 + WTERMSIG(status);
-    }
-    return -1;
+/* Observe exit without releasing the process group ID before escalation. */
+static int observe_child(pid_t pid, siginfo_t *info) {
+    int rc;
+    do rc = waitid(P_PID, pid, info, WEXITED | WNOHANG | WNOWAIT);
+    while (rc && errno == EINTR);
+    return rc ? -errno : 0;
 }
 
 static int loop(int signals, pid_t pid) {
     struct wl_event_loop *events = wl_display_get_event_loop(display);
     uint32_t last = 0, finished = 0;
-    bool copy_ready = false, retry_read = false;
+    bool copy_ready = false, paste_ready = false, retry_read = false;
     while (!failure && !quit) {
         int rc;
         while ((rc = receive(0)) > 0 && !quit && !failure) {}
         if (rc < 0) return fatal("server receive", rc);
         if (quit || failure) break;
-        /* Process queued focus changes before accepting copy EOF. */
+        /* Process queued focus changes before transferring clipboard data. */
         if (copy_ready && copy_fd >= 0) copy();
-        copy_ready = false;
+        if (paste_ready && remaining) paste();
+        copy_ready = paste_ready = false;
         int delay = -1;
         bool background = !focused && throttle;
         bool suspended = hidden || (background && !bg_fps && sequence);
@@ -1557,12 +1837,18 @@ static int loop(int signals, pid_t pid) {
             struct signalfd_siginfo info;
             if (read(signals, &info, sizeof info) != sizeof info) return fatal("signal read", -errno);
             if (info.ssi_signo != SIGCHLD) break;
-            rc = wait_child(pid, WNOHANG);
-            if (rc >= 0) return rc;
+            siginfo_t child = {0};
+            rc = observe_child(pid, &child);
+            if (rc) return rc;
+            if (child.si_pid) {
+                int code = child.si_code == CLD_EXITED ? child.si_status : 128 + child.si_status;
+                n2t_log_msg(N2T_LOG_INFO, "child exited (%d)", code);
+                return code;
+            }
         }
-        if (fds[5].revents) paste();
         if (fds[0].revents && wl_event_loop_dispatch(events, 0) < 0) return fatal("Wayland dispatch", -errno);
         copy_ready = fds[4].revents && copy_fd == fds[4].fd;
+        paste_ready = fds[5].revents && paste_fd == fds[5].fd;
     }
     return failure;
 }
@@ -1599,6 +1885,7 @@ static int run(char **cmd) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR) return -errno;
     sigaddset(&mask, SIGCHLD);
     if (sigprocmask(SIG_BLOCK, &mask, &old)) return -errno;
     int signals = signalfd(-1, &mask, SFD_CLOEXEC);
@@ -1630,14 +1917,12 @@ static int run(char **cmd) {
     }
     setpgid(pid, pid);
     rc = loop(signals, pid);
-    if (!kill(-pid, SIGTERM)) {
-        for (int i = 0; i < 50 && !kill(-pid, 0); i++) {
-            wait_child(pid, WNOHANG);
-            usleep(10000);
-        }
+    siginfo_t child;
+    if (!observe_child(pid, &child) && !kill(-pid, SIGTERM)) {
+        usleep(500000);
         kill(-pid, SIGKILL);
     }
-    wait_child(pid, 0);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     close(signals);
     return rc;
 }
@@ -1666,7 +1951,8 @@ int main(int argc, char **argv) {
     trace_input = stages && !strcmp(stages, "1");
     const char *background = getenv("N2T_BACKGROUND_FPS");
     const char *url = "unix://";
-    uint64_t caps = N2T_CAP_KEYMAP | N2T_CAP_SCROLL_GESTURES | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
+    uint64_t caps = N2T_CAP_KEYMAP | N2T_CAP_POINTER_SOURCE | N2T_CAP_SCROLL_GESTURES |
+                    N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
                     N2T_CAP_SHM | N2T_CAP_LZ4 | N2T_CAP_ZSTD;
     codec = -1;
     int i = 1;
@@ -1683,7 +1969,8 @@ int main(int argc, char **argv) {
             if (!strcmp(v, "raw")) codec = 0;
             else if (!strcmp(v, "lz4")) codec = N2T_FLAG_COMPRESSED_LZ4;
             else if (!strcmp(v, "zstd")) codec = N2T_FLAG_COMPRESSED_ZSTD;
-            else if (strcmp(v, "auto")) goto usage;
+            else if (!strcmp(v, "auto")) codec = -1;
+            else goto usage;
         } else if (!strcmp(opt, "--background-fps")) {
             background = NULL;
             bg_fps = background_fps(v);
@@ -1746,7 +2033,7 @@ int main(int argc, char **argv) {
     n2t_shm_destroy(&keys);
     xkb_keymap_unref(keymap);
     free(copy_data);
-    free(paste_data);
+    cancel_paste();
     if (rc < 0) {
         n2t_log_msg(N2T_LOG_ERROR, "bridge failed: %s (%d)", strerror(-rc), rc);
         fprintf(stderr, "n2t-wl: %s\n", strerror(-rc));
@@ -1758,3 +2045,4 @@ usage:
                     "[--background-fps N] [--no-throttle] [--] COMMAND [ARGS...]\n");
     return 2;
 }
+#endif

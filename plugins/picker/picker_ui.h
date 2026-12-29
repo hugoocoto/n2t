@@ -13,13 +13,13 @@ typedef struct {
 } box_rect;
 enum { KEY, LABEL, ALIASES, GROUP, PROGRAM, PROMPT, CHOOSER, COLUMNS };
 enum { SEARCH, NAME, PATH };
-enum { OVERVIEW_SIDE = 4, OVERVIEW_CARDS = 36 };
+enum { OVERVIEW_CARDS = 36 };
 typedef struct {
     char *value[COLUMNS];
     bool app, matched;
     size_t match, group;
     char *caption;
-    uint32_t session, viewers;
+    uint32_t session;
     uint8_t uuid[16];
     n2t_activity activity;
     bool persistent, pinned, spectator;
@@ -42,9 +42,8 @@ typedef struct {
 } entry;
 
 typedef struct {
-    bool read_only, local;
+    bool read_only;
     n2t_origin origin;
-    box_rect caret;
     card cards[OVERVIEW_CARDS];
     size_t card_count, *groups, group_count;
     const char *clicked_key;
@@ -55,21 +54,20 @@ typedef struct {
     row *rows, *current, *form, **matches;
     size_t hits;
     size_t count, capacity;
-    const char *host, *action, *message;
+    const char *action, *message;
     const char *offline;
-    bool overview, attention_only, tree, renaming, searching, running, folders, browsing, done;
+    bool overview, attention_only, tree, renaming, searching, running, folders, done;
     enum { CONFIRM_NONE, CONFIRM_STOP, CONFIRM_UNPIN } confirm;
     entry *inputs;
     int extra;
     char *schema;
     n2t_grid grid;
     uint64_t frame, guard_frame;
-    bool changed;
+    bool changed, confirm_clipped;
     int focus, first, width, height;
-    box_rect list, browse;
+    box_rect list;
 } picker_ui;
 
-int picker_title_bytes(const char *title, size_t limit);
 row *picker_append(picker_ui *p, const char *values[COLUMNS]);
 int picker_move_tab(picker_ui *p, const char *action);
 int picker_index(picker_ui *p);

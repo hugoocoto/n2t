@@ -27,6 +27,7 @@ static inline uint32_t n2t_vt_ansi(const n2t_theme *theme, unsigned index)
 n2t_vt *n2t_vt_create(uint16_t cols, uint16_t rows, uint32_t max_scrollback,
                       const uint32_t palette16[16], const n2t_theme *theme);
 void n2t_vt_destroy(n2t_vt *vt);
+void n2t_vt_set_theme(n2t_vt *vt, const n2t_theme *theme, const uint32_t palette[16]);
 /* Forward these borrowed bytes to the PTY. Called synchronously during feed/resize. */
 void n2t_vt_set_reply_cb(n2t_vt *vt, n2t_vt_reply_cb cb, void *ctx);
 int n2t_vt_feed(n2t_vt *vt, const uint8_t *bytes, size_t len);

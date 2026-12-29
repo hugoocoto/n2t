@@ -10,6 +10,7 @@
   "capabilities": {"required": ["DRAW_LIST"], "optional": ["PUBSUB", "RASTER_TILE", "LZ4"]},
   "arguments": [
     {"name": "cwd", "type": "dir", "required": false, "positional": true, "prompt": "Working directory", "option": true},
+    {"name": "publish-cwd", "type": "boolean", "required": false, "option": true},
     {"name": "shell", "type": "string", "required": false, "option": true},
     {"name": "width", "type": "integer", "required": false, "option": true},
     {"name": "height", "type": "integer", "required": false, "option": true},

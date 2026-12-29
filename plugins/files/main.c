@@ -34,8 +34,7 @@ static int event(browser *b, n2t_header h, const uint8_t *data, size_t len)
 {
     if (h.opcode == N2T_OP_ERROR) {
         DECODE(error);
-        fprintf(stderr, "Server rejected %s (%d) %.*s\n", n2t_opcode_name(m.failed_opcode),
-                m.code, (int)m.message.len, m.message.data);
+        fprintf(stderr, "Server rejected %s (%d)\n", n2t_opcode_name(m.failed_opcode), m.code);
         return -EPROTO;
     }
     if (!b->session && h.opcode == N2T_OP_SESSION_CREATE) {
@@ -217,7 +216,7 @@ int main(int argc, char **argv)
     b.files = n2t_files_create(path);
     if (!b.files) {
         rc = -errno;
-        fprintf(stderr, "n2t-files: cannot browse %s (%s)\n", path, strerror(-rc));
+        fprintf(stderr, "n2t-files: cannot open directory (%d)\n", rc);
         goto done;
     }
     signal(SIGPIPE, SIG_IGN);

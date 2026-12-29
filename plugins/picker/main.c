@@ -91,8 +91,7 @@ static int run(n2t_client *c, n2t_picker *p, uint32_t session, const char *promp
         if (h.opcode == N2T_OP_ERROR) {
             n2t_error e;
             if (n2t_decode_error(&e, data, len) == (int)len)
-                fprintf(stderr, "Server error %d: %.*s\n", e.code, (int)e.message.len,
-                        e.message.data);
+                fprintf(stderr, "Server rejected %s (%d)\n", n2t_opcode_name(e.failed_opcode), e.code);
             return -EPROTO;
         }
         if (!session && h.opcode == N2T_OP_SESSION_CREATE) {

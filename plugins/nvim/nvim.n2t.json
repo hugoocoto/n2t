@@ -16,6 +16,7 @@
     {"name": "height", "type": "integer", "required": false, "option": true},
     {"name": "cell-w", "type": "integer", "required": false, "option": true},
     {"name": "cell-h", "type": "integer", "required": false, "option": true},
+    {"name": "cwd-sync", "type": "boolean", "required": false, "option": true},
     {"name": "no-cwd-sync", "type": "boolean", "required": false, "option": true}
   ],
   "default_persistent": true

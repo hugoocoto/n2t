@@ -110,6 +110,7 @@ static int reply(desktop *d, int rc, unsigned opcode)
             free(d->snapshot);
             d->snapshot = copy;
             if (state.width != d->state.width || state.height != d->state.height) {
+                d->prompt_frame = 0;
                 d->width = state.width;
                 d->height = state.height;
                 d->ui.changed = true;
@@ -138,7 +139,8 @@ static int reply(desktop *d, int rc, unsigned opcode)
         if (n2t_client_decode_management(&d->reply, &h, data, len)) return -EPROTO;
         if (h.opcode == N2T_OP_MGMT_ERROR) {
             n2t_mgmt_error e = d->reply.mgmt_error;
-            snprintf(d->error, sizeof d->error, "%.*s", (int)e.message.len, e.message.data);
+            snprintf(d->error, sizeof d->error, "Server rejected %s (%u)",
+                     n2t_opcode_name(e.failed_opcode), e.code);
             if (e.code == N2T_MGMT_CODE_CATALOG_CHANGED) return -ESTALE;
             return e.code == N2T_MGMT_CODE_CONFLICT ? -EAGAIN : -EREMOTEIO;
         }
@@ -237,7 +239,6 @@ static int sessions(desktop *d, picker_ui *p)
             r->match = index;
             r->session = info.session_id;
             r->pinned = info.persistent;
-            r->viewers = info.viewers;
             memcpy(r->uuid, info.launch_id.data, 16);
             if (p->overview) {
                 row *old = session_row(&d->ui, r->session, r->uuid);
@@ -312,7 +313,7 @@ static int load(desktop *d)
     p.read_only |= old->read_only;
     if (!rc) rc = picker_init(&p, NULL);
     if (!rc && old->core) rc = picker_search_step(&d->search, &p, true);
-    if (!rc && p.folders && !p.count) p.message = "No permitted folder launches";
+    if (!rc && p.folders && !p.count && !p.message) p.message = "No permitted folder launches";
     if (rc) {
         picker_free(&p);
         return rc;
@@ -332,9 +333,9 @@ static int load(desktop *d)
                 continue;
             picker_select(&p, r);
             replaced = false;
-            if (p.groups && !p.read_only && (old->renaming || old->confirm) &&
+            if (p.groups && !p.read_only && !*r->value[CHOOSER] && (old->renaming || old->confirm) &&
                 !strcmp(r->value[LABEL], old->current->value[LABEL]) &&
-                (old->confirm != CONFIRM_UNPIN || (r->pinned && !r->viewers))) {
+                (old->confirm != CONFIRM_UNPIN || r->pinned)) {
                 p.renaming = old->renaming;
                 p.confirm = old->confirm;
                 p.focus = old->focus;
@@ -527,6 +528,7 @@ static int layout(desktop *d, bool close_picker)
         rc = reply(d, n2t_client_desktop_set_layout(d->manager, &q), N2T_OP_DESKTOP_RESULT);
         if (rc && rc != -EAGAIN) return rc;
         bool retry = rc == -EAGAIN;
+        if (retry) d->error[0] = 0;
         rc = reply(d, 0, N2T_OP_DESKTOP_EVENT);
         if (rc || !retry) return rc;
     }
@@ -740,7 +742,8 @@ static int action(desktop *d)
                    N2T_OP_SESSION_RESULT);
         if (!rc) p->renaming = false;
     } else if (!strcmp(a, "toggle") || !strcmp(a, "unpin")) {
-        uint16_t op = !strcmp(a, "unpin") ? N2T_PERSIST_ACTION_UNPIN : N2T_PERSIST_ACTION_TOGGLE;
+        /* A stale picker row must never turn a pin into an unconfirmed unpin. */
+        uint16_t op = !strcmp(a, "unpin") ? N2T_PERSIST_ACTION_UNPIN : N2T_PERSIST_ACTION_PIN;
         rc = reply(d,
                    n2t_client_session_set_persist(
                        d->manager, &(n2t_session_set_persist){++d->request, r->session, uuid, op}),
@@ -891,7 +894,7 @@ static int run(desktop *d)
             if (!rc) rc = n2t_client_send_draw_list(d->producer, d->surface, &p->draw);
             if (!rc) rc = n2t_client_frame_commit(d->producer, d->surface, ++p->frame);
             /* A coalesced redraw can be the first visible frame of this prompt. */
-            if (!p->confirm || !p->width || !p->height)
+            if (!p->confirm || p->confirm_clipped)
                 d->prompt_frame = 0;
             else if (!d->prompt_frame) {
                 n2t_ui_init(&d->prompt, NULL, p->grid.cw, p->grid.ch);

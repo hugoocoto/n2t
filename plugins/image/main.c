@@ -85,8 +85,6 @@ static int resize(viewer *a, uint32_t w, uint32_t h)
     return n2t_image_resize(&a->view, &a->image, w, h);
 }
 
-int n2t_image_decode(FILE *f, n2t_image_rgba *out);
-
 /* Probe in a child because the final sandbox cannot reopen the prompt. */
 static int probe_image(viewer *a, FILE *f)
 {
@@ -208,8 +206,7 @@ static int event(viewer *a, n2t_header h, const uint8_t *p, size_t len)
     n2t_image_output *o = &a->out;
     if (h.opcode == N2T_OP_ERROR) {
         DECODE(error);
-        fprintf(stderr, "server rejected %s (%d) %.*s\n", n2t_opcode_name(m.failed_opcode), m.code,
-                (int)m.message.len, m.message.data);
+        fprintf(stderr, "server rejected %s (%d)\n", n2t_opcode_name(m.failed_opcode), m.code);
         return -EPROTO;
     }
     if (!a->session && h.opcode == N2T_OP_SESSION_CREATE) {
@@ -301,8 +298,10 @@ static int run(viewer *a, bool shm, bool hud)
         rc = n2t_client_handshake(c, N2T_CLIENT_ROLE_PLUGIN, caps, "n2t-image");
     if (rc)
         return rc;
-    caps = n2t_client_get_info(c)->caps;
-    o->shm = caps & N2T_CAP_SHM;
+    enum { SHM_ATTACH_BYTES = 34 };
+    const n2t_client_info *info = n2t_client_get_info(c);
+    caps = info->caps;
+    o->shm = (caps & N2T_CAP_SHM) && info->max_payload_len >= SHM_ATTACH_BYTES;
     if (!(caps & codec))
         o->compression = 0;
     if (!a->name && !(caps & N2T_CAP_DRAW_LIST))
@@ -320,7 +319,7 @@ static int run(viewer *a, bool shm, bool hud)
         return rc;
     while (!a->quit) {
         rc = n2t_client_step(c, -1);
-        if (rc == -ECONNRESET)
+        if (rc == -ECONNRESET && o->surface)
             return 0;
         if (rc < 0)
             return rc;

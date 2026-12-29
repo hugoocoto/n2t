@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <png.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ghostty/vt.h>
@@ -39,6 +40,8 @@ struct n2t_vt {
     char osc[257];
     size_t osc_len;
     bool osc_esc;
+    char theme[512];
+    size_t theme_len;
     uint8_t *clipboard;
     size_t clipboard_len;
     n2t_vt_reply_cb reply;
@@ -568,6 +571,36 @@ static void short_status(n2t_vt *vt, char *state)
     update_report(vt, (GhosttyString){0}, report_state);
 }
 
+static void write_chunk(n2t_vt *vt, const uint8_t *bytes, size_t len)
+{
+    if (vt->theme_len) {
+        GhosttyTerminalWriteStop stop = GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+        GhosttyResult rc = ghostty_terminal_vt_write_until(
+            vt->term, bytes, len, GHOSTTY_TERMINAL_BOUNDARY_GROUND, &stop);
+        if (rc == GHOSTTY_NO_VALUE) return;
+        if (rc == GHOSTTY_SUCCESS) {
+            ghostty_terminal_vt_write(vt->term, (const uint8_t *)vt->theme, vt->theme_len);
+            vt->theme_len = 0;
+            vt->stale = true;
+            vt->last_bg = 0; /* Force a full repaint even for a palette-only change. */
+            bytes += stop.consumed;
+            len -= stop.consumed;
+        }
+    }
+    if (len) ghostty_terminal_vt_write(vt->term, bytes, len);
+}
+
+void n2t_vt_set_theme(n2t_vt *vt, const n2t_theme *theme, const uint32_t palette[16])
+{
+    /* A newer theme replaces any still waiting for a complete PTY sequence. */
+    int n = snprintf(vt->theme, sizeof vt->theme, "\033]10;#%06x\a\033]11;#%06x\a\033]12;#%06x\a",
+                     theme->fg >> 8, theme->bg >> 8, theme->cursor >> 8);
+    for (int i = 0; i < 16; ++i)
+        n += snprintf(vt->theme + n, sizeof vt->theme - n, "\033]4;%d;#%06x\a", i, palette[i] >> 8);
+    vt->theme_len = n;
+    write_chunk(vt, (const uint8_t *)"", 0);
+}
+
 /* Ghostty handles state= reports. Observe the short form alongside it, flushing
  * through each terminator so mixed forms take effect in byte order. */
 static void write_vt(n2t_vt *vt, const uint8_t *bytes, size_t len)
@@ -586,7 +619,7 @@ static void write_vt(n2t_vt *vt, const uint8_t *bytes, size_t len)
         }
         size_t body = n - (sizeof prefix - 1);
         if (vt->osc_esc ? *p == '\\' : *p == '\a') {
-            ghostty_terminal_vt_write(vt->term, bytes, p + 1 - bytes);
+            write_chunk(vt, bytes, p + 1 - bytes);
             bytes = p + 1;
             vt->osc[body] = 0;
             short_status(vt, vt->osc);
@@ -602,7 +635,7 @@ static void write_vt(n2t_vt *vt, const uint8_t *bytes, size_t len)
         }
         vt->osc_esc = false;
     }
-    if (bytes < end) ghostty_terminal_vt_write(vt->term, bytes, end - bytes);
+    if (bytes < end) write_chunk(vt, bytes, end - bytes);
 }
 
 int n2t_vt_feed(n2t_vt *vt, const uint8_t *bytes, size_t len)
@@ -662,8 +695,10 @@ int n2t_vt_capture(n2t_vt *vt, uint32_t lines, bool scrollback, n2t_buf *out)
     CHECK(ghostty_terminal_grid_ref(vt->term, b, &selection.end));
     /* Find the longest suffix that fits, keeping whole rows when possible. */
     uint64_t low = 0, high = count;
+    bool columns = false;
     for (;;) {
-        a.value.coordinate.y = end - count;
+        if (columns) a.value.coordinate.x = vt->width - count;
+        else a.value.coordinate.y = end - count;
         CHECK(ghostty_terminal_grid_ref(vt->term, a, &selection.start));
         n2t_buf_clear(out);
         int rc = copy_text(vt, &selection, out);
@@ -672,9 +707,9 @@ int n2t_vt_capture(n2t_vt *vt, uint32_t lines, bool scrollback, n2t_buf *out)
             low = count;
         } else if (rc != -EMSGSIZE) return rc;
         else if (count == 1) {
-            if (a.value.coordinate.x == vt->width - 1) return 0;
-            a.value.coordinate.x += (vt->width - a.value.coordinate.x) / 2;
-            continue;
+            if (columns || vt->width == 1) return 0;
+            columns = true;
+            high = vt->width - 1;
         } else high = count - 1;
         count = (low + high + 1) / 2;
     }

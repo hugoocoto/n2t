@@ -16,9 +16,10 @@ typedef struct {
     n2t_nvim_ui *ui;
     n2t_draw_builder draw;
     uint32_t session, surface, width, height, row, col;
-    uint16_t cw, ch, pressed;
+    uint16_t cw, ch;
+    uint8_t pressed[3], held;
     uint64_t seq;
-    bool sync;
+    bool sync, editor_eof;
     mp_buf in, out;
     char *title;
 } app;
@@ -31,6 +32,7 @@ static void stop(int sig)
 
 static int start_editor(pid_t *pid, char **args, int *rd, int *wr)
 {
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR) return -errno;
     int in[2], out[2];
     if (pipe(in) < 0)
         return -errno;
@@ -72,19 +74,34 @@ static int start_editor(pid_t *pid, char **args, int *rd, int *wr)
     return 0;
 }
 
-static void reap(pid_t pid)
+static int reap(pid_t pid, bool editor_eof)
 {
-    for (int i = 0; i < 40; i++) {
-        pid_t p = waitpid(pid, NULL, WNOHANG);
-        if (p == pid || (p < 0 && errno == ECHILD))
-            return;
-        if (i == 19)
-            kill(pid, SIGTERM);
-        poll(NULL, 0, 25);
+    int status;
+    for (int i = 0;; i++) {
+        pid_t p;
+        do {
+            p = waitpid(pid, &status, i > 40 ? 0 : WNOHANG);
+        } while (p < 0 && errno == EINTR);
+        if (p == pid)
+            break;
+        if (p < 0) {
+            if (!editor_eof || stopped) return 0;
+            perror("waitpid Neovim");
+            return 1;
+        }
+        if (i == 19) kill(pid, SIGTERM);
+        if (i == 40) kill(pid, SIGKILL);
+        else poll(NULL, 0, 25);
     }
-    kill(pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
-    }
+    if (!editor_eof || stopped)
+        return 0;
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "Neovim terminated by signal %d\n", WTERMSIG(status));
+    else if (WIFEXITED(status) && WEXITSTATUS(status))
+        fprintf(stderr, "Neovim exited with status %d\n", WEXITSTATUS(status));
+    else
+        return 0;
+    return 1;
 }
 
 static uint32_t units(uint32_t pixels, uint16_t size) { return pixels < size ? 1 : pixels / size; }
@@ -102,40 +119,66 @@ static void pointer(app *a, n2t_pointer_event e)
     a->row = coord(e.y, a->ch, a->height);
     a->col = coord(e.x, a->cw, a->width);
     if (e.action == N2T_POINTER_ACTION_MOVE) {
-        n2t_nvim_mouse(&a->out, names[a->pressed], a->pressed ? "drag" : "", e.modifiers, a->row,
-                       a->col);
+        unsigned button = a->held ? a->pressed[a->held - 1] : 0;
+        n2t_nvim_mouse(&a->out, names[button], button ? "drag" : "", e.modifiers, a->row, a->col);
     } else if (e.button >= 1 && e.button <= 3 &&
                (e.action == N2T_POINTER_ACTION_PRESS || e.action == N2T_POINTER_ACTION_RELEASE)) {
         bool press = e.action == N2T_POINTER_ACTION_PRESS;
-        a->pressed = press ? e.button : 0;
+        for (unsigned i = 0; i < a->held; i++) {
+            if (a->pressed[i] != e.button)
+                continue;
+            a->held--;
+            memmove(a->pressed + i, a->pressed + i + 1, a->held - i);
+            break;
+        }
+        if (press)
+            a->pressed[a->held++] = e.button;
         n2t_nvim_mouse(&a->out, names[e.button], press ? "press" : "release", e.modifiers, a->row,
                        a->col);
     }
 }
 
+static bool valid_size(const app *a, uint32_t width, uint32_t height)
+{
+    /* Match the renderer's MAX_CELLS in nvim_ui.c. */
+    return width && height && width <= UINT16_MAX && height <= UINT16_MAX &&
+           units(width, a->cw) <= 800000 / units(height, a->ch);
+}
+
+static int resize(app *a, uint32_t width, uint32_t height)
+{
+    if (!valid_size(a, width, height)) return -EPROTO;
+    a->width = width;
+    a->height = height;
+    n2t_nvim_resize(&a->out, units(width, a->cw), units(height, a->ch));
+    return a->out.error;
+}
+
+#define DECODE(type, var) \
+    n2t_##type var; \
+    if (n2t_decode_##type(&var, p, n) != (int)n) return -EPROTO
+
 static int frame(app *a, n2t_header h, const uint8_t *p, size_t n)
 {
     if (h.opcode == N2T_OP_ERROR) {
-        n2t_error e;
-        if (n2t_decode_error(&e, p, n) >= 0)
-            fprintf(stderr, "server error %d for opcode %u: %.*s\n", e.code, e.failed_opcode,
-                    (int)e.message.len, e.message.data);
+        DECODE(error, e);
+        fprintf(stderr, "server rejected %s (%d)\n", n2t_opcode_name(e.failed_opcode), e.code);
         return -EPROTO;
     }
-    if (h.opcode == N2T_OP_SURFACE_CREATE && !a->surface) {
-        n2t_surface_create s;
-        if (n2t_decode_surface_create(&s, p, n) < 0 || !s.surface_id)
+    if (h.opcode == N2T_OP_SURFACE_CREATE && !a->surface && h.target_id == a->session) {
+        DECODE(surface_create, s);
+        if (!s.surface_id || !valid_size(a, s.width, s.height))
             return -EPROTO;
         a->surface = s.surface_id;
+        a->width = s.width;
+        a->height = s.height;
         printf("session=%u surface=%u\n", a->session, a->surface);
         fflush(stdout);
         n2t_nvim_attach(&a->out, units(a->width, a->cw), units(a->height, a->ch));
         return a->out.error;
     }
     if (h.opcode == N2T_OP_EVENT_PUBLISH && a->sync && h.target_id == a->session) {
-        n2t_event_publish e;
-        if (n2t_decode_event_publish(&e, p, n) < 0)
-            return -EPROTO;
+        DECODE(event_publish, e);
         if (e.topic.len == 11 && !memcmp(e.topic.data, "cwd.changed", 11))
             (void)n2t_nvim_chdir(&a->out, e.payload);
         return a->out.error;
@@ -144,14 +187,14 @@ static int frame(app *a, n2t_header h, const uint8_t *p, size_t n)
         return 0;
     switch (h.opcode) {
     case N2T_OP_SURFACE_DESTROY:
+        if (n)
+            return -EPROTO;
         a->surface = 0;
         stopped = 1;
         break;
     case N2T_OP_KEY_EVENT: {
-        n2t_key_event e;
+        DECODE(key_event, e);
         char key[32];
-        if (n2t_decode_key_event(&e, p, n) < 0)
-            return -EPROTO;
         if (n2t_nvim_key_to_vim_notation(&e, key, sizeof key) > 0) {
             n2t_mp_pack_notify(&a->out, "nvim_input", 1);
             mp_str(&a->out, key);
@@ -159,23 +202,17 @@ static int frame(app *a, n2t_header h, const uint8_t *p, size_t n)
         break;
     }
     case N2T_OP_TEXT_INPUT: {
-        n2t_text_input t;
-        if (n2t_decode_text_input(&t, p, n) < 0)
-            return -EPROTO;
+        DECODE(text_input, t);
         n2t_nvim_text(&a->out, t);
         break;
     }
     case N2T_OP_POINTER_EVENT: {
-        n2t_pointer_event e;
-        if (n2t_decode_pointer_event(&e, p, n) < 0)
-            return -EPROTO;
+        DECODE(pointer_event, e);
         pointer(a, e);
         break;
     }
     case N2T_OP_SCROLL_EVENT: {
-        n2t_scroll_event e;
-        if (n2t_decode_scroll_event(&e, p, n) < 0)
-            return -EPROTO;
+        DECODE(scroll_event, e);
         if (e.dy)
             n2t_nvim_mouse(&a->out, "wheel", e.dy > 0 ? "up" : "down", e.modifiers, a->row, a->col);
         if (e.dx)
@@ -183,19 +220,18 @@ static int frame(app *a, n2t_header h, const uint8_t *p, size_t n)
                            a->col);
         break;
     }
-    case N2T_OP_RESIZE_EVENT:
+    case N2T_OP_RESIZE_EVENT: {
+        DECODE(resize_event, e);
+        return resize(a, e.width, e.height);
+    }
     case N2T_OP_SURFACE_CONFIGURE: {
-        n2t_resize_event e;
-        if (n2t_decode_resize_event(&e, p, n) < 0)
-            return -EPROTO;
-        a->width = e.width;
-        a->height = e.height;
-        n2t_nvim_resize(&a->out, units(e.width, a->cw), units(e.height, a->ch));
-        break;
+        DECODE(surface_configure, e);
+        return resize(a, e.width, e.height);
     }
     }
     return a->out.error;
 }
+#undef DECODE
 
 static int service(app *a)
 {
@@ -210,7 +246,7 @@ static int service(app *a)
         if (fd >= 0)
             close(fd);
         rc = frame(a, h, p, n);
-        if (rc < 0)
+        if (rc < 0 || stopped)
             return rc;
     }
     return rc;
@@ -283,8 +319,10 @@ static int run(app *a, int rd, int wr)
                     continue;
                 return -errno;
             }
-            if (!n)
+            if (!n) {
+                a->editor_eof = true;
                 return a->seq ? 0 : -EPIPE;
+            }
             mp_append(&a->in, buf, (size_t)n);
             if (a->in.error)
                 return a->in.error;
@@ -324,7 +362,7 @@ static uint32_t positive(const char *s, uint32_t limit)
 
 int main(int argc, char **argv)
 {
-    const char *uri, *session, *bin, *cwd, *width, *height, *cw, *ch, *no_sync;
+    const char *uri, *session, *bin, *cwd, *width, *height, *cw, *ch, *cwd_sync, *no_sync;
     flag_program(.help = "Run Neovim in an n2t surface. Optional trailing files open in Neovim.");
     flag_add(&uri, "--connect", .nargs = 1, .required = 1, .help = "Server URI");
     flag_add(&session, "--session", .nargs = 1, .required = 1, .help = "Session ID");
@@ -334,6 +372,8 @@ int main(int argc, char **argv)
     flag_add(&height, "--height", .nargs = 1, .defaults = "640", .help = "Height in pixels");
     flag_add(&cw, "--cell-w", .nargs = 1, .help = "Cell width");
     flag_add(&ch, "--cell-h", .nargs = 1, .help = "Cell height");
+    flag_add(&cwd_sync, "--cwd-sync",
+             .help = "Follow cwd.changed from all members of a trusted direct session (requires PUBSUB)");
     flag_add(&no_sync, "--no-cwd-sync", .help = "Ignore cwd.changed events");
     if (flag_parse(&argc, &argv)) {
         flag_free();
@@ -344,11 +384,11 @@ int main(int argc, char **argv)
              .width = positive(width, 65535),
              .height = positive(height, 65535),
              .cw = (uint16_t)(cw ? positive(cw, 65535) : (unsigned)grid.cw),
-             .ch = (uint16_t)(ch ? positive(ch, 65535) : (unsigned)grid.ch),
-             .sync = !no_sync};
+             .ch = (uint16_t)(ch ? positive(ch, 65535) : (unsigned)grid.ch)};
+    bool sync_requested = cwd_sync && !no_sync;
     int rc = -EINVAL, rd = -1, wr = -1;
     pid_t pid = -1;
-    if (!a.session || !a.width || !a.height || !a.cw || !a.ch)
+    if (!a.session || !a.cw || !a.ch || !valid_size(&a, a.width, a.height))
         goto done;
     if (cwd && chdir(cwd) < 0) {
         rc = -errno;
@@ -385,11 +425,18 @@ int main(int argc, char **argv)
         goto done;
     }
     rc = n2t_client_handshake(a.client, N2T_CLIENT_ROLE_PLUGIN,
-                              N2T_CAP_DRAW_LIST | (a.sync ? N2T_CAP_PUBSUB : 0), "n2t-nvim");
+                              N2T_CAP_DRAW_LIST | (sync_requested ? N2T_CAP_PUBSUB : 0), "n2t-nvim");
     if (!rc)
         rc = n2t_client_session_attach(a.client, a.session, false);
-    if (!rc && a.sync && (n2t_client_get_info(a.client)->caps & N2T_CAP_PUBSUB))
-        rc = n2t_client_event_subscribe(a.client, a.session, "cwd.changed");
+    if (!rc && sync_requested) {
+        if (!(n2t_client_get_info(a.client)->caps & N2T_CAP_PUBSUB)) {
+            fprintf(stderr, "n2t-nvim: --cwd-sync requires PUBSUB in a direct session\n");
+            rc = -ENOTSUP;
+        } else {
+            rc = n2t_client_event_subscribe(a.client, a.session, "cwd.changed");
+            a.sync = !rc;
+        }
+    }
     if (!rc)
         rc = n2t_client_surface_create(a.client, a.session, a.width, a.height, 1);
     if (!rc)
@@ -399,8 +446,8 @@ done:
         close(wr);
     if (rd >= 0)
         close(rd);
-    if (pid > 0)
-        reap(pid);
+    if (pid > 0 && reap(pid, !rc && a.editor_eof))
+        rc = 1;
     if (a.client) {
         if (a.surface) {
             n2t_client_surface_destroy(a.client, a.surface);
@@ -416,5 +463,5 @@ done:
     flag_free();
     if (rc < 0)
         fprintf(stderr, "n2t-nvim: %s\n", strerror(-rc));
-    return rc < 0;
+    return rc != 0;
 }

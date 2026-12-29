@@ -56,13 +56,36 @@ bool n2t_pty_status(n2t_pty *p, uint8_t *exit_code, uint8_t *signal)
 void n2t_pty_close(n2t_pty *p)
 {
     if (!p) return;
+    /* Closing the master can itself hang up the leader. Check ownership first. */
+    struct sigaction action;
+    bool owned = p->pid > 1 && !p->reaped && !sigaction(SIGCHLD, NULL, &action) &&
+                 action.sa_handler == SIG_DFL && !(action.sa_flags & SA_NOCLDWAIT) &&
+                 n2t_pty_alive(p);
+    bool group = owned && getsid(p->pid) == p->pid && getpgid(p->pid) == p->pid;
     if (p->master_fd >= 0) close(p->master_fd);
     p->master_fd = -1;
+    if (!owned) return;
     const int signals[] = {SIGHUP, SIGTERM, SIGKILL};
-    for (size_t i = 0; i < 3 && n2t_pty_alive(p); i++) {
-        if (kill(-p->pid, signals[i]) < 0) kill(p->pid, signals[i]);
+    for (size_t i = 0; i < 3; i++) {
+        if (group) {
+            /* Keep the child's PID reserved until the last group signal. */
+            siginfo_t info;
+            int rc;
+            do {
+                rc = waitid(P_PID, p->pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            } while (rc < 0 && errno == EINTR);
+            if (rc < 0 && errno == ECHILD) {
+                p->pid = 0;
+                return;
+            }
+            if (rc < 0 || kill(-p->pid, signals[i]) < 0) group = false;
+        }
+        if (!group) {
+            if (!n2t_pty_alive(p)) return;
+            kill(p->pid, signals[i]);
+        }
         if (signals[i] == SIGKILL) reap(p, 0);
-        else for (int j = 0; j < 20 && n2t_pty_alive(p); j++)
+        else for (int j = 0; j < 20 && (group || n2t_pty_alive(p)); j++)
             nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
     }
 }

@@ -246,7 +246,10 @@ int n2t_wl_dmabuf_copy(Buffer *source, n2t_gpu_frame *frame, Buffer **retained,
     if (trace) trace->start = n2t_gpu_now_ns();
     n2t_wl_dmabuf *ctx = source->ctx;
     if (source->flags) return -ENOTSUP;
-    if (!ctx->slot && !allocate_slot(ctx, source->w, source->h)) return -ENOTSUP;
+    if (!ctx->slot && !allocate_slot(ctx, source->w, source->h)) {
+        n2t_wl_dmabuf_retire(ctx);
+        return -ENOTSUP;
+    }
     Buffer *slot = ctx->slot;
     if (slot->refs != 1 || slot->w != source->w || slot->h != source->h) return -EBUSY;
     EGLImageKHR image = attach(source);

@@ -35,7 +35,7 @@ struct key_repeat {
     int64_t deadline;
     n2t_input_source source;
     n2t_key_event key;
-    bool waiting;
+    bool waiting, deferred;
     /* shortcut: one layout grapheme up to 32 bytes, grow for longer key mappings. */
     char text[32];
     size_t len;
@@ -66,9 +66,12 @@ struct n2t_term {
     struct local_key local_keys[64];
     struct key_repeat repeat;
     uint8_t app_buttons;
-    n2t_input_source source;
+    n2t_input_source source, pointer_owner;
     struct viewer_input inputs[65]; /* Slot zero is the untagged attachment. */
     unsigned input_next;
+    uint32_t displaced[64];
+    unsigned displaced_count;
+    bool paste_overflow;
     uint32_t selection_fg, selection_bg;
     bool custom_selection;
     /* Anchor is in the entry viewport. Endpoint is in the scrolled viewport. */
@@ -347,13 +350,7 @@ void n2t_term_set_theme(n2t_term *t, const n2t_theme *theme, const char *selecti
     n2t_term_parse_selection(selection, &t->selection_fg, &t->selection_bg);
     uint32_t palette[16];
     term_colors(t, colors, palette);
-    /* Recolor already displayed cells. */
-    char osc[512];
-    int n = snprintf(osc, sizeof osc, "\033]10;#%06x\a\033]11;#%06x\a\033]12;#%06x\a",
-                     t->theme.fg >> 8, t->theme.bg >> 8, t->theme.cursor >> 8);
-    for (int i = 0; i < 16; ++i)
-        n += snprintf(osc + n, sizeof osc - n, "\033]4;%d;#%06x\a", i, palette[i] >> 8);
-    n2t_vt_feed(t->vt, (const uint8_t *)osc, n);
+    n2t_vt_set_theme(t->vt, &t->theme, palette);
     n2t_buf_clear(&t->last_frame);
     t->redraw = true;
 }
@@ -385,7 +382,7 @@ static int update(char **old, const char *value, bool *changed)
 
 bool n2t_term_needs_redraw(const n2t_term *t) { return t->redraw; }
 
-void n2t_term_end_drag(n2t_term *t)
+static void n2t_term_end_drag(n2t_term *t)
 {
     if (t->dragging) t->redraw |= n2t_vt_copy_end(t->vt);
     t->redraw |= t->highlight;
@@ -471,11 +468,22 @@ int n2t_term_handle_text(n2t_term *t, const char *text, size_t len)
     return type_text(t, &t->inputs[0], text, len);
 }
 
+static void block_displaced(n2t_term *t, uint32_t viewer)
+{
+    if (t->paste_overflow) return;
+    for (unsigned i = 0; i < t->displaced_count; ++i)
+        if (t->displaced[i] == viewer) return;
+    if (t->displaced_count == sizeof t->displaced / sizeof *t->displaced)
+        t->paste_overflow = true;
+    else
+        t->displaced[t->displaced_count++] = viewer;
+}
+
 static struct viewer_input *viewer_input(n2t_term *t, uint32_t viewer, uint16_t kind)
 {
     if (!viewer) return &t->inputs[0];
     struct viewer_input *empty = NULL, *cancelled = NULL, *blocked = NULL;
-    struct viewer_input *completed = NULL, *waiting = NULL;
+    struct viewer_input *completed = NULL, *waiting = NULL, *idle = NULL;
     bool pending = t->inputs[0].state == PASTE_PENDING;
     bool composing = t->inputs[0].composing;
     for (unsigned i = 0; i < 64; i++) {
@@ -491,10 +499,21 @@ static struct viewer_input *viewer_input(n2t_term *t, uint32_t viewer, uint16_t 
             if (!blocked || kind == N2T_OP_TEXT_INPUT) blocked = v;
         } else if (v->awaiting_text) {
             if (!waiting) waiting = v;
-        } else if (!completed) completed = v;
+        } else {
+            if (!completed) completed = v;
+            if (!idle && !v->skip_repeat_text &&
+                !(t->repeat.deadline && t->repeat.source.viewer_id == v->viewer))
+                idle = v;
+        }
     }
     if (!kind) return NULL;
-    struct viewer_input *slot = empty ? empty : cancelled;
+    unsigned i = 0;
+    while (i < t->displaced_count && t->displaced[i] != viewer) ++i;
+    /* Once a barrier cannot be retained, unknown sources need a key or preedit. */
+    if (kind == N2T_OP_TEXT_INPUT && (t->paste_overflow || i < t->displaced_count)) return NULL;
+    struct viewer_input *slot = empty;
+    if (!slot && (!pending || kind != N2T_OP_TEXT_INPUT)) slot = idle;
+    if (!slot) slot = cancelled;
     if (!slot && kind != N2T_OP_TEXT_INPUT)
         slot = blocked ? blocked : completed ? completed : waiting;
     if (!slot && blocked && !pending && !composing && !completed && !waiting) {
@@ -504,15 +523,37 @@ static struct viewer_input *viewer_input(n2t_term *t, uint32_t viewer, uint16_t 
         if (!slot) return NULL;
         if (!empty) t->input_next = slot - t->inputs;
     }
+    if (i < t->displaced_count) t->displaced[i] = t->displaced[--t->displaced_count];
+    if (slot->state == PASTE_BLOCKED) block_displaced(t, slot->viewer);
+    if (kind == N2T_OP_TEXT_INPUT && t->paste_overflow) return NULL;
     *slot = (struct viewer_input){.viewer = viewer, .state = pending ? PASTE_BLOCKED : TYPING};
     return slot;
 }
 
-static void cancel_pointer(n2t_term *t)
+static int mouse(n2t_term *t, unsigned button, unsigned action, unsigned mods, bool *sent)
 {
+    uint8_t data[128];
+    size_t len;
+    int rc = n2t_vt_encode_mouse(t->vt, t->col, t->row, button, action, mods,
+                                 data, sizeof data, &len);
+    if (rc) return rc;
+    *sent = len != 0;
+    return send_input(t, data, len);
+}
+
+static int cancel_pointer(n2t_term *t)
+{
+    while (t->app_buttons) {
+        unsigned button = __builtin_ffs(t->app_buttons);
+        bool sent;
+        int rc = mouse(t, button, N2T_POINTER_ACTION_RELEASE, 0, &sent);
+        if (rc) return rc;
+        t->app_buttons &= ~(1u << (button - 1));
+    }
+    t->pointer_owner = (n2t_input_source){0};
     t->local_left = false;
-    t->app_buttons = 0;
     n2t_term_end_drag(t);
+    return 0;
 }
 
 void n2t_term_cancel_input(n2t_term *t)
@@ -526,7 +567,8 @@ void n2t_term_cancel_input(n2t_term *t)
         if (t->inputs[i].state == PASTE_PENDING) t->inputs[i].state = PASTE_BLOCKED;
     }
     memset(t->scrolls, 0, sizeof t->scrolls);
-    cancel_pointer(t);
+    int rc = cancel_pointer(t);
+    if (rc && !t->reply_error) t->reply_error = rc;
 }
 
 static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source);
@@ -540,7 +582,7 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
         n2t_input_source next;
         if (n2t_decode_input_source(&next, p, n) != (int)n || !next.viewer_id || !next.epoch)
             return -EPROTO;
-        if (next.kind == N2T_OP_SCROLL_EVENT) {
+        if (next.kind == N2T_OP_SCROLL_EVENT || next.kind == N2T_OP_POINTER_EVENT) {
             t->source = next;
             return 0;
         }
@@ -563,7 +605,8 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
                 if (t->local_keys[i].viewer == next.viewer_id) t->local_keys[i].id = 0;
             for (size_t i = 1; i < sizeof t->scrolls / sizeof t->scrolls[0]; i++)
                 if (t->scrolls[i].viewer == next.viewer_id) t->scrolls[i].acc = 0;
-            cancel_pointer(t);
+            if (next.viewer_id == t->pointer_owner.viewer_id && next.epoch == t->pointer_owner.epoch)
+                return cancel_pointer(t);
             return 0;
         }
         if (v && v->state == PASTE_PENDING && next.epoch != v->epoch)
@@ -614,6 +657,7 @@ int n2t_term_handle_focus(n2t_term *t, bool focused)
 {
     if (focused) n2t_vt_acknowledge(t->vt);
     n2t_term_cancel_input(t);
+    if (t->reply_error) return t->reply_error;
     t->focused = focused;
     return n2t_vt_focus_reporting(t->vt) ? send_input(t, focused ? "\033[I" : "\033[O", 3) : 0;
 }
@@ -653,45 +697,12 @@ static uint16_t coordinate(float px, uint16_t cell, uint16_t count)
     return px / cell >= count ? count - 1 : (uint16_t)(px / cell);
 }
 
-static int mouse(n2t_term *t, unsigned button, unsigned action, unsigned mods, bool *sent)
-{
-    uint8_t data[128];
-    size_t len;
-    int rc = n2t_vt_encode_mouse(t->vt, t->col, t->row, button, action, mods,
-                                 data, sizeof data, &len);
-    if (rc) return rc;
-    *sent = len != 0;
-    return send_input(t, data, len);
-}
-
 static int64_t viewport_anchor(const n2t_term *t)
 {
     return t->anchor + (int64_t)t->drag_scroll * t->cols;
 }
 
-int n2t_term_copy_begin(n2t_term *t, int *x, int *y)
-{
-    n2t_term_end_drag(t);
-    uint16_t col, row;
-    bool visible;
-    int rc = n2t_vt_cursor(t->vt, &col, &row, &visible, NULL);
-    if (rc) return rc;
-    *x = visible ? col : 0;
-    *y = visible ? row : 0;
-    return n2t_vt_copy_begin(t->vt);
-}
-
-bool n2t_term_copy_hold(n2t_term *t, int scroll, int first)
-{
-    return n2t_vt_copy_hold(t->vt, scroll, first);
-}
-
-void n2t_term_copy_end(n2t_term *t)
-{
-    n2t_vt_copy_end(t->vt);
-}
-
-int n2t_term_copy_scroll(n2t_term *t, int lines, int *moved)
+static int n2t_term_copy_scroll(n2t_term *t, int lines, int *moved)
 {
     uint64_t before, after;
     int rc = n2t_vt_viewport_offset(t->vt, &before);
@@ -699,11 +710,6 @@ int n2t_term_copy_scroll(n2t_term *t, int lines, int *moved)
     if (!rc) rc = n2t_vt_viewport_offset(t->vt, &after);
     if (!rc) *moved = (int)((int64_t)before - (int64_t)after);
     return rc;
-}
-
-int n2t_term_copy_range(n2t_term *t, int x0, int y0, int x1, int y1, n2t_buf *out)
-{
-    return n2t_vt_copy_range(t->vt, x0, y0, x1, y1, out);
 }
 
 n2t_bytes n2t_term_take_selection(n2t_term *t)
@@ -723,8 +729,8 @@ static int copy_selection(n2t_term *t, bool publish)
         int ax = t->anchor % t->cols, ay = (int)(t->anchor / t->cols) + t->drag_scroll;
         int x = t->endpoint % t->cols, y = t->endpoint / t->cols;
         int rc = viewport_anchor(t) < t->endpoint
-               ? n2t_term_copy_range(t, ax, ay, x, y, &t->selection)
-               : n2t_term_copy_range(t, x, y, ax, ay, &t->selection);
+               ? n2t_vt_copy_range(t->vt, ax, ay, x, y, &t->selection)
+               : n2t_vt_copy_range(t->vt, x, y, ax, ay, &t->selection);
         if (rc == -EMSGSIZE) n2t_buf_clear(&t->selection);
         else if (rc) return rc;
     }
@@ -800,14 +806,21 @@ static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source so
         if (paste) {
             if (!v && key->action == N2T_KEY_ACTION_PRESS)
                 v = viewer_input(t, source.viewer_id, N2T_OP_KEY_EVENT);
-            if (!v) return 0;
+            if (!v) {
+                block_displaced(t, source.viewer_id);
+                return 0;
+            }
             v->awaiting_text = false;
             v->epoch = source.epoch;
             v->state = t->focused && key->action == N2T_KEY_ACTION_PRESS
                      ? PASTE_PENDING : PASTE_BLOCKED;
             return 0;
         }
-        if (copy) return key->action == N2T_KEY_ACTION_PRESS ? copy_selection(t, true) : 0;
+        if (copy) {
+            if (source.viewer_id != t->pointer_owner.viewer_id ||
+                source.epoch != t->pointer_owner.epoch) return 0;
+            return key->action == N2T_KEY_ACTION_PRESS ? copy_selection(t, true) : 0;
+        }
         n2t_term_end_drag(t);
         return lines ? scroll_lines(t, lines) : scroll_edge(t, id == 0x4d);
     }
@@ -842,7 +855,7 @@ static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source)
     if (key.action == N2T_KEY_ACTION_REPEAT) return 0;
 
     struct key_repeat *r = &t->repeat;
-    if (key.action == N2T_KEY_ACTION_PRESS) {
+    if (key.action == N2T_KEY_ACTION_PRESS && (id < 0xe0 || id > 0xe7)) {
         *r = (struct key_repeat){0};
         if (id >= 4 && id < 0xe0 && id != 0x39 && id != 0x47 && id != 0x53 &&
             !(v && v->composing)) {
@@ -858,21 +871,28 @@ static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source)
 
 int64_t n2t_term_repeat_deadline(const n2t_term *t)
 {
-    return t->repeat.waiting ? 0 : t->repeat.deadline;
+    return t->repeat.waiting || t->source.kind == N2T_OP_KEY_EVENT ? 0 : t->repeat.deadline;
 }
 
-int n2t_term_repeat(n2t_term *t, int64_t now)
+int n2t_term_repeat(n2t_term *t, int64_t now, bool full_batch)
 {
     int64_t due = n2t_term_repeat_deadline(t);
     if (!due || now < due) return 0;
+    /* Give a queued release one more batch, even under continuous traffic. */
+    if (full_batch && !t->repeat.deferred) {
+        t->repeat.deferred = true;
+        return 0;
+    }
+    t->repeat.deferred = false;
     t->repeat.deadline = now + 40;
     return handle_key(t, &t->repeat.key, t->repeat.source, NULL);
 }
 
-static int begin_selection(n2t_term *t, uint32_t pos)
+static int begin_selection(n2t_term *t, uint32_t pos, n2t_input_source source)
 {
     int64_t now = now_ms();
-    unsigned count = pos == t->click_pos && now - t->click_ms <= 400 && t->clicks < 3
+    unsigned count = source.viewer_id == t->pointer_owner.viewer_id &&
+                     pos == t->click_pos && now - t->click_ms <= 400 && t->clicks < 3
                    ? t->clicks + 1 : 1;
     n2t_term_end_drag(t);
     int rc = n2t_vt_copy_begin(t->vt);
@@ -884,6 +904,7 @@ static int begin_selection(n2t_term *t, uint32_t pos)
         return moved < 0 ? moved : -EIO;
     }
     t->history_drag = moved != 0;
+    t->pointer_owner = source;
     t->dragging = t->local_left = true;
     t->click_ms = now;
     t->click_pos = t->anchor = t->endpoint = pos;
@@ -935,6 +956,17 @@ int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty)
 
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
 {
+    n2t_input_source source = t->source;
+    t->source = (n2t_input_source){0};
+    if (source.kind && source.kind != N2T_OP_POINTER_EVENT) return -EPROTO;
+    if (source.viewer_id == t->pointer_owner.viewer_id) {
+        if (source.epoch < t->pointer_owner.epoch) return 0;
+        if (source.epoch > t->pointer_owner.epoch) {
+            int rc = cancel_pointer(t);
+            if (rc) return rc;
+            if (e->action == N2T_POINTER_ACTION_RELEASE) return 0;
+        }
+    } else if (t->local_left || t->app_buttons) return 0;
     if (e->action == N2T_POINTER_ACTION_PRESS) n2t_vt_acknowledge(t->vt);
     t->col = coordinate(e->x - t->pad_x, t->cell_w, t->cols);
     t->row = coordinate(e->y - t->pad_y, t->cell_h, t->rows);
@@ -971,19 +1003,26 @@ int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
     }
     bool press = e->button == 1 && e->action == N2T_POINTER_ACTION_PRESS;
     unsigned button = e->button;
+    /* A source cancellation may already have released this button to the PTY. */
+    if (e->action == N2T_POINTER_ACTION_RELEASE && !(t->app_buttons & (1u << (button - 1))))
+        return 0;
     if (e->action == N2T_POINTER_ACTION_MOVE) {
         if (!t->app_buttons && (e->modifiers & N2T_MODIFIER_SHIFT)) return 0;
         if (!button) button = __builtin_ffs(t->app_buttons);
     }
-    if (press && (e->modifiers & N2T_MODIFIER_SHIFT)) return begin_selection(t, pos);
+    if (press && (e->modifiers & N2T_MODIFIER_SHIFT)) return begin_selection(t, pos, source);
     bool sent;
     int rc = mouse(t, button, e->action, e->modifiers, &sent);
-    if (!rc && sent && e->action == N2T_POINTER_ACTION_PRESS)
+    if (!rc && sent && e->action == N2T_POINTER_ACTION_PRESS) {
+        if (source.viewer_id != t->pointer_owner.viewer_id || source.epoch != t->pointer_owner.epoch)
+            n2t_term_end_drag(t);
+        t->pointer_owner = source;
         t->app_buttons |= 1u << (button - 1);
+    }
     if (!rc && e->action == N2T_POINTER_ACTION_RELEASE)
         t->app_buttons &= ~(1u << (button - 1));
     if (!rc && press) {
-        if (!sent) return begin_selection(t, pos);
+        if (!sent) return begin_selection(t, pos, source);
         t->local_left = false;
         n2t_term_end_drag(t);
     }
@@ -1021,11 +1060,13 @@ static struct viewer_scroll *viewer_scroll(n2t_term *t, uint32_t viewer)
 
 int n2t_term_dispatch_scroll(n2t_term *t, const n2t_scroll_event *e, bool *dirty)
 {
-    uint32_t viewer = t->source.viewer_id;
+    n2t_input_source source = t->source;
     t->source = (n2t_input_source){0};
+    if (source.kind && source.kind != N2T_OP_SCROLL_EVENT) return -EPROTO;
+    uint32_t viewer = source.viewer_id;
     if (!isfinite(e->dy) || !e->dy) return 0;
-    n2t_term_end_drag(t);
-    *dirty |= t->redraw;
+    if ((t->local_left || t->app_buttons) &&
+        (viewer != t->pointer_owner.viewer_id || source.epoch != t->pointer_owner.epoch)) return 0;
     uint8_t data[128];
     size_t len = 0;
     if (!(e->modifiers & N2T_MODIFIER_SHIFT)) {
@@ -1044,6 +1085,8 @@ int n2t_term_dispatch_scroll(n2t_term *t, const n2t_scroll_event *e, bool *dirty
     int steps = (int)truncf(s->acc);
     s->acc -= steps;
     if (!steps) return 0;
+    n2t_term_end_drag(t);
+    *dirty |= t->redraw;
     if (!reporting) {
         int rc = scroll_lines(t, steps);
         *dirty |= t->redraw;

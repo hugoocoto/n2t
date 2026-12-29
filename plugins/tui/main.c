@@ -197,6 +197,7 @@ static int apply_delta(viewer *v, n2t_draw_cell_grid_delta d, bool first)
 static int draw(viewer *v)
 {
     grid *g = &v->screen;
+    bool raster = v->unsupported;
     n2t_draw_iter it;
     n2t_bytes commands = {v->pending.data, v->pending.len};
     int rc = n2t_draw_iter_init_commands(&it, commands);
@@ -213,6 +214,7 @@ static int draw(viewer *v)
         case N2T_DRAW_CLEAR:
             cleared = true;
             have_grid = false;
+            if (!it.depth && (cmd.body.clear.color & 255) == 255) v->unsupported = raster;
             g->background = cmd.body.clear.color;
             /* A list can contain many clears. Invalidate old cells in constant time. */
             ++g->generation;
@@ -411,6 +413,28 @@ static int forward(viewer *v, input event)
     return rc ? rc : n2t_client_send_key(v->client, v->surface, &event.key);
 }
 
+static int forward_input(viewer *v, char *buf, size_t *used, bool timeout)
+{
+    const char *quit = memchr(buf, 0x1d, *used);
+    size_t end = quit ? (size_t)(quit - buf) : *used;
+    size_t pos = 0;
+    while (pos < end) {
+        input event;
+        size_t n = parse_input(buf + pos, end - pos, timeout && !quit, &event);
+        if (!n) break;
+        int rc = forward(v, event);
+        if (rc) return rc;
+        pos += n;
+    }
+    if (quit) {
+        int rc = n2t_client_flush(v->client, 500);
+        return rc ? rc : 1;
+    }
+    *used -= pos;
+    memmove(buf, buf + pos, *used);
+    return 0;
+}
+
 static uint32_t parse_id(const char *s)
 {
     if (!s || !*s || strspn(s, "0123456789") != strlen(s)) return 0;
@@ -421,21 +445,32 @@ static uint32_t parse_id(const char *s)
 
 static int select_session(viewer *v, n2t_bytes data)
 {
-    uint32_t id = parse_id(v->name);
+    const char *resolved = v->name ? getenv("N2T_VIEW_SESSION_ID") : NULL;
+    uint32_t id = parse_id(resolved ? resolved : v->name), match = 0;
+    bool exact = false, ambiguous = false;
     while (data.len) {
         n2t_session_info session;
         int n = n2t_decode_session_info(&session, data.data, data.len);
         if (n <= 0 || !session.session_id) return -EPROTO;
-        if (!v->name || (strlen(v->name) == session.name.len &&
-                         !memcmp(v->name, session.name.data, session.name.len))) {
-            v->session = session.session_id;
+        if (!v->name) {
+            match = session.session_id;
             break;
         }
-        if (id == session.session_id) v->session = id;
+        if (id == session.session_id) {
+            if (exact) return -EPROTO;
+            exact = true;
+            match = id;
+        } else if (!resolved && !exact && strlen(v->name) == session.name.len &&
+                   !memcmp(v->name, session.name.data, session.name.len)) {
+            if (match) ambiguous = true;
+            match = session.session_id;
+        }
         data.data += n;
         data.len -= n;
     }
-    if (!v->session) return -ENOENT;
+    if (!exact && ambiguous) return -EINVAL;
+    if (!match) return -ENOENT;
+    v->session = match;
     int rc = n2t_client_session_attach(v->client, v->session, v->spectator);
     if (!rc && v->target) rc = n2t_client_surface_attach(v->client, v->target);
     return rc;
@@ -591,21 +626,13 @@ static int run(viewer *v)
             ssize_t n = read(STDIN_FILENO, buf + used, sizeof buf - used);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return n ? -errno : 0;
-            if (memchr(buf + used, 0x1d, n)) break;
             used += n;
             deadline = now_ms() + 50;
         }
-        bool timeout = used && now_ms() >= deadline;
-        size_t pos = 0;
-        while (pos < used) {
-            input event;
-            size_t n = parse_input(buf + pos, used - pos, timeout, &event);
-            if (!n) break;
-            if ((rc = forward(v, event))) return rc;
-            pos += n;
+        if (used) {
+            rc = forward_input(v, buf, &used, now_ms() >= deadline);
+            if (rc) return rc < 0 ? rc : 0;
         }
-        used -= pos;
-        memmove(buf, buf + pos, used);
     }
     return 0;
 }

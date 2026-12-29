@@ -3,6 +3,7 @@
 
 #include "n2t_client.h"
 #include "n2t_grid.h"
+#include <stdio.h>
 /* The SHM function collides with a protocol typedef. Give the function
  * a local C name while retaining its library symbol and header signature. */
 #define n2t_shm_attach(...) n2t_image_map(__VA_ARGS__) __asm__("n2t_shm_attach")
@@ -16,6 +17,7 @@ typedef struct {
     uint8_t *pixels;
 } n2t_image_rgba;
 
+int n2t_image_decode(FILE *f, n2t_image_rgba *out);
 int n2t_image_load(const char *path, n2t_image_rgba *out);
 void n2t_image_free(n2t_image_rgba *image);
 

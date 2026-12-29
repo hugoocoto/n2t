@@ -23,15 +23,29 @@ void n2t_ui_init(n2t_ui *u, const n2t_theme *theme, float cw, float ch)
     *u = (n2t_ui){.theme = theme ? *theme : n2t_theme_env(), .cw = cw, .ch = ch};
 }
 
+/* Only the first span can have an already resolved focus. Later presses
+ * need the widget pass to hit-test them, even if another press follows. */
+static void save_input(n2t_ui *u)
+{
+    if (u->input_start < u->used && (u->pressed || u->focus)) {
+        if (!u->pressed)
+            u->input_focus = u->focus;
+        u->spans[u->span_count++] =
+            (n2t_ui_input_span){u->press_x, u->press_y, u->input_start, u->used};
+    }
+    u->input_start = u->used;
+}
+
 void n2t_ui_feed_pointer(n2t_ui *u, const n2t_pointer_event *e)
 {
     u->x = e->x;
     u->y = e->y;
     u->inside = e->action != N2T_POINTER_ACTION_LEAVE;
-    if (!u->inside) {
+    if (!u->inside && !u->released) {
         u->pressed = false;
         u->active = 0;
     } else if (e->button == 1 && e->action == N2T_POINTER_ACTION_PRESS) {
+        save_input(u);
         u->pressed = true;
         u->released = false;
         u->press_x = e->x;
@@ -39,6 +53,7 @@ void n2t_ui_feed_pointer(n2t_ui *u, const n2t_pointer_event *e)
         u->focus = u->active = 0;
     } else if (e->button == 1 && e->action == N2T_POINTER_ACTION_RELEASE) {
         u->released = true;
+        u->release_at = u->used;
         u->release_x = e->x;
         u->release_y = e->y;
     }
@@ -46,8 +61,8 @@ void n2t_ui_feed_pointer(n2t_ui *u, const n2t_pointer_event *e)
 
 void n2t_ui_feed_scroll(n2t_ui *u, const n2t_scroll_event *e) { u->wheel += e->dy; }
 
-/* Reserve ASCII controls in the input stream for HID editing actions. */
-enum { UP = 1, DOWN, CLEAR, SPACE, BACK, ENTER };
+/* Reserve ASCII controls in the input stream for keys and the retained click. */
+enum { UP = 1, DOWN, CLEAR, SPACE, BACK, ENTER, CLICK };
 
 static void enqueue(n2t_ui *u, const void *data, size_t len)
 {
@@ -150,6 +165,7 @@ static layout *top(n2t_ui *u) { return &u->stack[u->depth - 1]; }
 
 void n2t_ui_begin(n2t_ui *u, n2t_draw_builder *b, uint32_t width, uint32_t height)
 {
+    save_input(u);
     n2t_draw_builder_reset(b);
     u->draw = b;
     u->depth = 1;
@@ -172,7 +188,8 @@ int n2t_ui_end(n2t_ui *u)
         u->focus = 0;
     u->pressed = u->released = u->full = false;
     u->wheel = 0;
-    u->used = 0;
+    u->used = u->input_start = u->span_count = 0;
+    u->input_focus = 0;
     return u->error;
 }
 
@@ -296,9 +313,14 @@ n2t_confirm_result n2t_ui_confirm_modal(n2t_ui *u, const char *title, const char
         h += u->ch;
         s += len + 1;
     }
+    if (w < 8 * u->cw + 32) w = 8 * u->cw + 32;
     // Keep both margins equal after rounding to pixels.
     w += n2t_grid_pixel(w) & 1;
-    n2t_ui_begin_modal(u, title, clamp(w + 16, root.w), clamp(h + 3 * u->ch + 36, root.h));
+    if (w + 16 > root.w || h + 3 * u->ch + 36 > root.h) {
+        n2t_ui_label(u, "Resize to confirm or Esc to cancel", u->theme.accent);
+        return N2T_CONFIRM_NONE;
+    }
+    n2t_ui_begin_modal(u, title, w + 16, h + 3 * u->ch + 36);
     rect r = take(u, 0, h);
     for (const char *s = question;;) {
         size_t len = strcspn(s, "\n");
@@ -334,13 +356,35 @@ static bool hit(n2t_ui *u, rect r, float x, float y)
     return true;
 }
 
-static bool interact(n2t_ui *u, rect r, uint32_t id)
+/* Collect this widget's bytes, reserving one extra slot for the retained click. */
+static size_t interact(n2t_ui *u, rect r, uint32_t id, unsigned char *input)
 {
     if (u->pressed && hit(u, r, u->press_x, u->press_y)) {
         u->active = u->focus = id;
         u->pressed = false;
     }
-    return u->released && u->active == id && hit(u, r, u->release_x, u->release_y);
+    bool click = u->released && u->active == id && hit(u, r, u->release_x, u->release_y);
+    size_t len = 0;
+    for (size_t i = 0; i < u->span_count; ++i) {
+        n2t_ui_input_span *span = &u->spans[i];
+        if (span->begin == span->end)
+            continue;
+        if (!i && u->input_focus) {
+            if (u->input_focus != id || u->blocked != u->in_modal)
+                continue;
+        } else if (!hit(u, r, span->x, span->y))
+            continue;
+        while (span->begin < span->end) {
+            if (click && span->begin == u->release_at) {
+                input[len++] = CLICK;
+                click = false;
+            }
+            input[len++] = u->input[span->begin++];
+        }
+    }
+    if (click)
+        input[len++] = CLICK;
+    return len;
 }
 
 static bool focused(n2t_ui *u, uint32_t id)
@@ -352,9 +396,9 @@ static bool hover(n2t_ui *u, rect r) { return u->inside && hit(u, r, u->x, u->y)
 
 static bool activate(n2t_ui *u, rect r, uint32_t id)
 {
-    if (interact(u, r, id))
-        return true;
-    return focused(u, id) && (memchr(u->input, ENTER, u->used) || memchr(u->input, SPACE, u->used));
+    unsigned char input[N2T_UI_INPUT_CAP + 1];
+    size_t len = interact(u, r, id, input);
+    return memchr(input, CLICK, len) || memchr(input, ENTER, len) || memchr(input, SPACE, len);
 }
 
 void n2t_ui_label(n2t_ui *u, const char *s, uint32_t color)
@@ -399,12 +443,12 @@ bool n2t_ui_checkbox(n2t_ui *u, uint32_t id, const char *s, bool *checked)
     return change;
 }
 
-static int edit(n2t_ui *u, char *buf, size_t cap)
+static int edit(const unsigned char *input, size_t used, char *buf, size_t cap)
 {
     size_t len = strlen(buf);
     bool changed = false;
-    for (size_t i = 0; i < u->used;) {
-        unsigned char c = u->input[i++];
+    for (size_t i = 0; i < used;) {
+        unsigned char c = input[i++];
         if (c == ENTER)
             return 2;
         if (c == BACK && len) {
@@ -413,11 +457,11 @@ static int edit(n2t_ui *u, char *buf, size_t cap)
             len = 0;
         } else if (c >= 32) {
             size_t start = i - 1;
-            size_t n = n2t_utf8_next((const char *)u->input + start, u->used - start, NULL);
+            size_t n = n2t_utf8_next((const char *)input + start, used - start, NULL);
             i = start + n;
             if (n >= cap - len)
                 continue;
-            memcpy(buf + len, u->input + start, n);
+            memcpy(buf + len, input + start, n);
             len += n;
         } else
             continue;
@@ -430,13 +474,14 @@ static int edit(n2t_ui *u, char *buf, size_t cap)
 int n2t_ui_text_input(n2t_ui *u, uint32_t id, char *buf, size_t cap, const char *placeholder)
 {
     rect r = widget(u, 0, u->ch + 8);
-    interact(u, r, id);
+    unsigned char input[N2T_UI_INPUT_CAP + 1];
+    size_t len = interact(u, r, id, input);
     bool focus = focused(u, id);
     if (!cap || !memchr(buf, 0, cap)) {
         u->error = -EINVAL;
         return 0;
     }
-    int result = focus ? edit(u, buf, cap) : 0;
+    int result = len ? edit(input, len, buf, cap) : 0;
     card(u, r, 4, focus ? u->theme.accent : u->theme.border);
     card(u, inset(r, 1), 3, u->theme.bg);
     r = inset(r, 4);
@@ -468,16 +513,19 @@ bool n2t_ui_scroll_list(n2t_ui *u, uint32_t id, const char *const *items, size_t
     float offset = clamp(*scroll_y, limit);
     if (hover(u, r))
         offset = clamp(offset - u->wheel * step, limit);
-    if (interact(u, r, id)) {
-        float index = (u->release_y - r.y + offset) / step;
-        if (index >= 0 && index < (float)n)
-            sel = (int)index;
-    }
-    if (focused(u, id) && n) {
-        for (size_t i = 0; i < u->used; ++i) {
-            if (u->input[i] == DOWN)
+    unsigned char input[N2T_UI_INPUT_CAP + 1];
+    size_t len = interact(u, r, id, input);
+    if (n) {
+        for (size_t i = 0; i < len; ++i) {
+            if (input[i] == CLICK) {
+                float index = (u->release_y - r.y + offset) / step;
+                if (index >= 0 && index < (float)n)
+                    sel = (int)index;
+                continue;
+            }
+            if (input[i] == DOWN)
                 sel += sel < n - 1;
-            else if (u->input[i] == UP)
+            else if (input[i] == UP)
                 sel = sel > 0 ? sel - 1 : 0;
             else
                 continue;
@@ -564,7 +612,7 @@ int n2t_prompt_event(n2t_prompt *p, n2t_header h, const uint8_t *data, size_t le
         n2t_ui_feed_key(&ui, &key);
     } else
         return 0;
-    int action = edit(&ui, p->value, sizeof p->value);
+    int action = edit(ui.input, ui.used, p->value, sizeof p->value);
     return action == N2T_PROMPT_SUBMIT && !*p->value ? 0 : action;
 }
 

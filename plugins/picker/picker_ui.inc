@@ -194,7 +194,7 @@ static void filter_rows(picker_ui *p)
     picker_select(p, p->hits ? p->matches[0] : NULL);
 }
 
-int picker_title_bytes(const char *title, size_t limit)
+static int picker_title_bytes(const char *title, size_t limit)
 {
     size_t bytes = strlen(title), used = 0;
     while (used < bytes) {
@@ -315,7 +315,6 @@ static void input(picker_ui *p, int id, box_rect box)
         box_rect caret = picker_pixels(p, (box_rect){box.x + col, box.y, 1, 1});
         caret.w = MIN(2, caret.w);
         if (!p->error) p->error = n2t_grid_fill(&p->draw, caret.x, caret.y, caret.w, caret.h, p->core->theme.cursor);
-        p->caret = caret;
     }
 }
 
@@ -391,9 +390,11 @@ static void tree_rows(picker_ui *p)
         int y = box.y + (int)(start + g) - p->first;
         if (y >= bottom) break;
         if (y >= box.y) {
-            char header[128];
-            snprintf(header, sizeof header, "▾ %s (%zu tab%s)", p->matches[start]->value[GROUP],
-                     count, count == 1 ? "" : "s");
+            char header[128], suffix[32];
+            const char *name = p->matches[start]->value[GROUP];
+            snprintf(suffix, sizeof suffix, " (%zu tab%s)", count, count == 1 ? "" : "s");
+            int len = picker_title_bytes(name, sizeof header - sizeof "▾ " - strlen(suffix));
+            snprintf(header, sizeof header, "▾ %.*s%s", len, name, suffix);
             group_header(p, y, box.w, g == p->current->group ? ACCENT : MUTED, header);
         }
         for (int line = MAX(box.y, y + 1); line < bottom && line <= y + (int)count; line++) {
@@ -514,14 +515,6 @@ static void form(picker_ui *p, int x, int y, int w, int bottom)
                                              : e->prompt;
         if (bottom - y >= 2) text(p, x, y++, w, MUTED, prompt);
         box_rect box = {x, y, w, 1};
-        if (i == p->focus && e->type && p->local && !p->host && w >= 12 &&
-            (!strcmp(e->type, "file") || !strcmp(e->type, "dir") ||
-             !strcmp(e->type, "directory"))) {
-            box.w -= 8;
-            p->browse = (box_rect){x + w - 7, y, 7, 1};
-            fill_box(p, p->browse, FIELD);
-            text(p, p->browse.x, y, 7, ACCENT, "Browse…");
-        }
         if (e->type && !strcmp(e->type, "boolean")) {
             e->box = box;
             text(p, x, y, w, i == p->focus ? ACCENT : TEXT, *e->text ? "[x]" : "[ ]");
@@ -533,7 +526,7 @@ static void form(picker_ui *p, int x, int y, int w, int bottom)
 
 static void toggle_pin(picker_ui *p)
 {
-    if (p->groups && p->current->pinned && !p->current->viewers) {
+    if (p->current->pinned) {
         p->focus = 0;
         p->confirm = CONFIRM_UNPIN;
     } else
@@ -545,7 +538,7 @@ static void confirm_result(picker_ui *p, n2t_confirm_result result)
     if (result == N2T_CONFIRM_NO) {
         p->confirm = CONFIRM_NONE;
         p->focus = SEARCH;
-    } else if (result == N2T_CONFIRM_YES)
+    } else if (result == N2T_CONFIRM_YES && !p->confirm_clipped)
         finish(p, p->confirm == CONFIRM_UNPIN ? "unpin" : "stop");
 }
 
@@ -557,26 +550,30 @@ static int confirm_modal(picker_ui *p, n2t_ui *ui)
     int w = p->width * ui->cw, h = p->height * ui->ch;
     n2t_ui_begin(ui, &p->draw, w, h);
     if (!unpin) {
-        const char *host = p->host ? p->host : "this computer";
+        const char *host = p->origin.kind == N2T_ORIGIN_UNKNOWN ? "" : p->origin.label;
         const char *key = p->current->value[KEY];
         size_t room = sizeof title - sizeof "Stop # on ?";
         int n = picker_title_bytes(key, room);
-        snprintf(title, sizeof title, "Stop #%.*s on %.*s?", n, key,
+        snprintf(title, sizeof title, "Stop #%.*s%s%.*s?", n, key, *host ? " on " : "",
                  picker_title_bytes(host, room - n), host);
-        snprintf(question, sizeof question, "%.*s\nAll viewers will disconnect.\nUnsaved work may be lost.",
-                 picker_title_bytes(name, 512), name);
+        int cols = MAX(0, (int)((w - 16) / ui->cw));
+        bool shorten = n2t_utf8_width(name, strlen(name)) > cols;
+        int len = n2t_utf8_fit(name, picker_title_bytes(name, 512), MAX(0, cols - shorten));
+        snprintf(question, sizeof question, "%.*s%s\nAll viewers will disconnect.\nUnsaved work may be lost.",
+                 len, name, shorten ? "…" : "");
     } else {
         char suffix[24];
         snprintf(suffix, sizeof suffix, " (#%u)?", p->current->session);
         int cols = (w - 16) / ui->cw - 6 - (int)strlen(suffix);
         bool shorten = n2t_utf8_width(name, strlen(name)) > cols;
         int len = n2t_utf8_fit(name, picker_title_bytes(name, 512), MAX(0, cols - shorten));
-        snprintf(question, sizeof question, "Unpin %.*s%s%s\nIt has no viewers and will exit.",
+        snprintf(question, sizeof question, "Unpin %.*s%s%s\nWithout viewers, it can expire.",
                  len, name, shorten ? "…" : "", suffix);
     }
     n2t_confirm_result result = n2t_ui_confirm_modal(ui, unpin ? "Unpin session" : title,
                                                       question, p->focus);
     int rc = n2t_ui_end(ui);
+    p->confirm_clipped = !ui->modal;
     if (!rc) confirm_result(p, result);
     return rc;
 }
@@ -598,14 +595,15 @@ int picker_layout(picker_ui *p, int cols, int rows)
     int top = rows >= 10;
     int width = cols - 2 * pad;
     int bottom = rows - (rows >= 4);
-    p->caret = p->browse = p->list = (box_rect){0};
+    p->list = (box_rect){0};
     p->card_count = 0;
     for (int i = 0; i <= p->extra; ++i) p->inputs[i].box = (box_rect){0};
     n2t_draw_builder_reset(&p->draw);
     p->error = n2t_draw_builder_clear(&p->draw, &(n2t_draw_clear){BG});
-    const char *hint = p->host ? p->host : "";
+    const char *hint;
     int hint_offset = 0;
-    if (!cols || !rows) return p->error;
+    p->confirm_clipped = !cols || !rows;
+    if (p->confirm_clipped) return p->error;
     if (p->renaming) {
         int y = MAX(0, (bottom - 3) / 2);
         text(p, pad, y, width, ACCENT, "Rename session");
@@ -858,10 +856,6 @@ void picker_click(picker_ui *p, float x, float y, bool twice)
         accept_row(p);
         return;
     }
-    if (p->form && inside(col_index, line_index, &p->browse)) {
-        p->browsing = true;
-        return;
-    }
     if (!p->form && inside(col_index, line_index, &p->list)) {
         if (p->overview) {
             for (size_t i = 0; i < p->card_count; ++i) {
@@ -944,7 +938,7 @@ static void overview_key(picker_ui *p, unsigned key)
     }
     bool moving = action >= CMD_MOVE_LEFT && action <= CMD_MOVE_RIGHT;
     if (p->guard_frame || p->read_only || (p->attention_only && moving) ||
-        (*r->value[CHOOSER] && (p->local || !moving)))
+        (*r->value[CHOOSER] && !moving))
         return;
     switch (action) {
     case CMD_RENAME:
@@ -1059,6 +1053,11 @@ int picker_merge(picker_ui *p, FILE *input)
     row **matches = realloc(p->matches, p->capacity * sizeof *matches);
     if (!matches) return -ENOMEM;
     p->matches = matches;
+    if (p->groups) {
+        size_t *groups = realloc(p->groups, (p->count + 1) * sizeof *groups);
+        if (!groups) return -ENOMEM;
+        p->groups = groups;
+    }
     rc = picker_index(p);
     if (rc) return rc;
     picker_rematch(p);
@@ -1103,6 +1102,9 @@ int picker_move_tab(picker_ui *p, const char *action)
         free(r->value[GROUP]);
         r->value[GROUP] = group;
     }
+    /* Grouped matches omit application rows. */
+    i = r - p->rows;
+    target = p->matches[target] - p->rows;
     row moving = *r;
     if (target < i)
         memmove(p->rows + target + 1, p->rows + target, (i - target) * sizeof(row));

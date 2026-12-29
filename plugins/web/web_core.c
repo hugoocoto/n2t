@@ -38,7 +38,7 @@ static void mark(web_frame *f, web_rect r)
         f->dirty[y] |= bits;
 }
 
-bool web_valid_size(uint32_t w, uint32_t h)
+static bool web_valid_size(uint32_t w, uint32_t h)
 {
     return w && h && w <= WEB_MAX_SIDE && h <= WEB_MAX_SIDE;
 }
@@ -191,6 +191,17 @@ bool web_http_url(const char *url)
         prefix = 7;
     else
         return false;
-    return url[prefix] && !strchr("/?#\\", url[prefix]) &&
-           !strpbrk(url, " \t\r\n\v\f");
+    if (strpbrk(url, " \t\r\n\v\f"))
+        return false;
+    const char *host = url + prefix;
+    const char *end = host + strcspn(host, "/?#\\");
+    for (const char *p = host; p < end; p++)
+        if (*p == '@')
+            host = p + 1;
+    if (host == end || *host == ':')
+        return false;
+    if (*host != '[')
+        return true;
+    const char *close = memchr(host, ']', end - host);
+    return close && close > host + 1 && (close + 1 == end || close[1] == ':');
 }

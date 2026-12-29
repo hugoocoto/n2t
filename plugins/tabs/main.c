@@ -347,8 +347,9 @@ static bool detach_window(tabs_id target)
                 if (!view(&tabs.rows[parked], false, m->mode))
                     tabs_transfer(&tabs, parked, 0, 0);
             }
-            tabs.active = active;
-            tabs.selected = selected;
+            if (tabs_find(&tabs, active) < tabs_window(&tabs))
+                tabs.active = active;
+            tabs.selected = tabs_find(&tabs, selected) < tabs.count ? selected : tabs.active;
             save();
             return false;
         }
@@ -605,7 +606,10 @@ static void sync_desktop(void)
     check(!action && !n2t_client_send_draw_list(ui, strip, &draw) &&
               !n2t_client_frame_commit(ui, strip, ++frame) && !n2t_client_flush(ui, 5000),
           "cannot draw tabs");
-    if (tabs.prompt.session && !tabs.prompt_frame && desktop.surface_id == strip)
+    if (tabs.prompt.session && !tabs.popup.modal) {
+        tabs.prompt_frame = 0;
+        tabs.presented = false;
+    } else if (tabs.prompt.session && !tabs.prompt_frame && desktop.surface_id == strip)
         tabs.prompt_frame = frame;
     repaint = false;
 }
@@ -769,7 +773,8 @@ int main(int argc, char **argv)
                 repaint = true;
                 sync_desktop();
                 puts(ok ? "ok" : "denied");
-                if (!strcmp(line, "open") || !strcmp(line, "spectate") || !strcmp(line, "switch"))
+                if (ok && (!strcmp(line, "open") || !strcmp(line, "spectate") ||
+                           !strcmp(line, "switch")))
                     had_tabs = true;
                 if (tabs_window(&tabs) > 0)
                     had_tabs = true;

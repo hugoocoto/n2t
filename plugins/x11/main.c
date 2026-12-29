@@ -1,7 +1,37 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include <errno.h>
+
+static int send_tiles(n2t_client *client, uint32_t target, int codec, const uint8_t *src,
+                      int x, int y, int w, int h) {
+    uint32_t limit = n2t_client_get_info(client)->max_payload_len;
+    if (limit < 30) return -EMSGSIZE;
+    int pixels = (limit - 26) / 4;
+    int rows = pixels >= w ? pixels / w : 1;
+    size_t queued = 0;
+    for (int i = 0; i < h; i += rows) {
+        if (rows > h - i) rows = h - i;
+        for (int j = 0; j < w; j += pixels) {
+            int cols = w - j < pixels ? w - j : pixels;
+            n2t_raster_tile tile = {x + j, y + i, cols, rows, N2T_PIXEL_FORMAT_RGBA8, cols * 4,
+                                    {src + (i * w + j) * 4, cols * rows * 4}};
+            if (queued >= 8u * 1024 * 1024) {
+                int rc = n2t_client_flush(client, 5000);
+                if (rc) return rc;
+                queued = 0;
+            }
+            int rc = n2t_client_send_raster_tile(client, target, &tile, codec);
+            if (rc) return rc;
+            queued += tile.pixels.len + 64;
+        }
+    }
+    return 0;
+}
+
+#ifndef N2T_X11_TEST_TILES
 #include "../keymap.h"
 #include "n2t_log.h"
+#include "n2t_management_internal.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
 #undef n2t_shm_attach
@@ -13,7 +43,6 @@
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/keysym.h>
-#include <errno.h>
 #include <locale.h>
 #include <math.h>
 #include <poll.h>
@@ -22,6 +51,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/wait.h>
@@ -48,6 +79,8 @@ static int damage_event;
 static XImage *image;
 static XShmSegmentInfo segment;
 static pid_t app, xvfb;
+static char authority[] = "/tmp/n2t-xauth-XXXXXX";
+static bool have_authority;
 
 static int x_error(Display *d, XErrorEvent *e) {
     (void)d;
@@ -129,15 +162,7 @@ static int render(void) {
         if (!rc) rc = n2t_client_send_shm_damage(client, target, &d);
         busy = true;
     } else {
-        int rows = ((int)n2t_client_get_info(client)->max_payload_len - 64) / (4 * w);
-        if (rows <= 0) rc = -EMSGSIZE;
-        for (int i = 0; !rc && i < h; i += rows) {
-            if (rows > h - i) rows = h - i;
-            n2t_raster_tile tile = {x, y + i, w, rows, N2T_PIXEL_FORMAT_RGBA8, w * 4,
-                                    {(uint8_t *)src->data + i * w * 4, w * rows * 4}};
-            rc = n2t_client_send_raster_tile(client, target, &tile, codec);
-            if (!rc && i + rows < h) rc = n2t_client_flush(client, 5000);
-        }
+        rc = send_tiles(client, target, codec, (const uint8_t *)src->data, x, y, w, h);
     }
     if (!image) XDestroyImage(src);
     return rc ? rc : n2t_client_frame_commit(client, target, ++sequence);
@@ -151,9 +176,25 @@ static int title(void) {
     XGetWindowProperty(dpy, active, net_name, 0, 1024, False, AnyPropertyType, &type, &format, &n, &left, &name);
     if (!name || format != 8) {
         XFree(name);
-        if (!XFetchName(dpy, active, (char **)&name)) return 0;
+        if (!XFetchName(dpy, active, (char **)&name) || !name) return 0;
+        n = strlen((char *)name);
+    } else if (left && n) {
+        unsigned long start = n - 1;
+        while (start && (name[start] & 0xc0) == 0x80) start--;
+        unsigned char lead = name[start];
+        unsigned bytes = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+        if (n - start < bytes) n = start;
     }
-    int rc = n2t_client_surface_title(client, target, (char *)name);
+    size_t limit = n2t_client_get_info(client)->max_payload_len;
+    int rc = 0;
+    if (limit > 4 && n <= UINT32_MAX && n2t_valid_text((n2t_string){(char *)name, n})) {
+        if (n > limit - 4) {
+            n = limit - 4;
+            while (n && (name[n] & 0xc0) == 0x80) n--;
+        }
+        name[n] = 0;
+        rc = n2t_client_surface_title(client, target, (char *)name);
+    }
     XFree(name);
     return rc;
 }
@@ -256,6 +297,11 @@ static KeySym typed;
 
 static KeySym spare[256];
 static bool exhausted;
+static bool held_keys[256], held_buttons[4];
+
+static void inject_key(unsigned code, bool press) {
+    if (code && code < 256 && XTestFakeKeyEvent(dpy, code, press, 0)) held_keys[code] = press;
+}
 
 static void switch_layout(bool third) {
     memset(spare, 0, sizeof spare);
@@ -264,7 +310,7 @@ static void switch_layout(bool third) {
     if (altgr == third) return;
     altgr = third;
     if (right_alt) {
-        XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), third, 0);
+        inject_key(xkb_keymap_key_by_name(keymap, "RALT"), third);
         modifiers(mods | N2T_MODIFIER_ALT);
     }
 }
@@ -355,7 +401,7 @@ static void key(n2t_key_event k) {
             if (xkb_keymap_key_get_syms_by_level(keymap, code, 0, level, &syms) == 1)
                 typed = *syms;
         }
-        if (k.action != N2T_KEY_ACTION_REPEAT) XTestFakeKeyEvent(dpy, code, !!k.action, 0);
+        if (k.action != N2T_KEY_ACTION_REPEAT) inject_key(code, k.action);
         return;
     }
     modifiers(k.modifiers);
@@ -366,7 +412,7 @@ static void key(n2t_key_event k) {
     else if (id < sizeof keys / sizeof *keys) sym = keys[id];
     KeyCode code = sym ? XKeysymToKeycode(dpy, sym) : 0;
     typed = code && k.action ? XkbKeycodeToKeysym(dpy, code, 0, mods & 1) : NoSymbol;
-    if (code && k.action != N2T_KEY_ACTION_REPEAT) XTestFakeKeyEvent(dpy, code, !!k.action, 0);
+    if (k.action != N2T_KEY_ACTION_REPEAT) inject_key(code, k.action);
 }
 
 static void text(n2t_string s) {
@@ -423,13 +469,10 @@ static uint32_t now_ms(void) {
 static void wheel(float delta, float *acc, int positive, int negative) {
     if (!isfinite(delta)) return;
     if ((*acc > 0.0f && delta < 0.0f) || (*acc < 0.0f && delta > 0.0f)) *acc = 0.0f;
-    *acc += delta;
-    int steps = (int)*acc;
-    if (!steps) return;
-    *acc -= (float)steps;
+    float steps;
+    *acc = modff(*acc + delta, &steps);
     int b = steps > 0 ? positive : negative;
-    int count = steps > 0 ? steps : -steps;
-    if (count > 32) count = 32;
+    int count = (int)fminf(32, fabsf(steps));
     for (int i = 0; i < count; i++) {
         XTestFakeButtonEvent(dpy, b, True, 0);
         XTestFakeButtonEvent(dpy, b, False, 0);
@@ -440,8 +483,10 @@ static void send_pointer(n2t_pointer_event p) {
     if (!isfinite(p.x) || !isfinite(p.y)) return;
     modifiers(p.modifiers);
     XTestFakeMotionEvent(dpy, -1, fminf(width - 1, fmaxf(0, p.x)), fminf(height - 1, fmaxf(0, p.y)), 0);
-    if (p.button && p.button <= 3 && (p.action == 1 || p.action == 2))
-        XTestFakeButtonEvent(dpy, p.button, p.action == 1, 0);
+    if (p.button && p.button <= 3 && (p.action == N2T_POINTER_ACTION_PRESS || p.action == N2T_POINTER_ACTION_RELEASE)) {
+        bool press = p.action == N2T_POINTER_ACTION_PRESS;
+        if (XTestFakeButtonEvent(dpy, p.button, press, 0)) held_buttons[p.button] = press;
+    }
 }
 
 #define DECODE(type)                                                                                              \
@@ -485,8 +530,10 @@ static int receive(int timeout) {
         EVENT(FOCUS_EVENT, focus_event, {
             focused = m.focused != 0;
             if (!focused) {
-                if (right_alt && altgr)
-                    XTestFakeKeyEvent(dpy, xkb_keymap_key_by_name(keymap, "RALT"), False, 0);
+                for (unsigned i = 1; i < 256; i++)
+                    if (held_keys[i]) inject_key(i, false);
+                for (unsigned i = 1; i <= 3; i++)
+                    if (held_buttons[i] && XTestFakeButtonEvent(dpy, i, False, 0)) held_buttons[i] = false;
                 right_alt = false;
                 modifiers(0);
                 typed = NoSymbol;
@@ -498,7 +545,7 @@ static int receive(int timeout) {
         })
         EVENT(RESIZE_EVENT, resize_event, rc = windows(m.width, m.height))
         EVENT(SURFACE_CONFIGURE, surface_configure, rc = windows(m.width, m.height))
-        EVENT(SHM_RELEASE, shm_release, busy = false)
+        EVENT(SHM_RELEASE, shm_release, if (m.buffer_id == 1) busy = false)
         if (h.opcode == N2T_OP_SURFACE_DESTROY) quit = true;
     }
     return rc < 0 ? rc : 1;
@@ -511,9 +558,10 @@ static int connect_server(const char *url, uint64_t caps) {
     if (rc) return rc;
     caps = n2t_client_get_info(client)->caps;
     focused = !(caps & N2T_CAP_VISIBILITY);
-    use_shm = caps & N2T_CAP_SHM;
+    use_shm = (caps & N2T_CAP_SHM) && n2t_client_get_info(client)->max_payload_len >= 34;
     if (!(caps & N2T_CAP_RASTER_TILE)) return -ENOTSUP;
-    if (codec < 0) codec = caps & N2T_CAP_LZ4 ? N2T_FLAG_COMPRESSED_LZ4 : N2T_FLAG_COMPRESSED_ZSTD;
+    if (codec < 0) codec = caps & N2T_CAP_LZ4 ? N2T_FLAG_COMPRESSED_LZ4 :
+                           caps & N2T_CAP_ZSTD ? N2T_FLAG_COMPRESSED_ZSTD : 0;
     rc = session ? n2t_client_session_attach(client, session, false) : n2t_client_session_create(client, "X11");
     if (rc) return rc;
     while (!session)
@@ -525,19 +573,23 @@ static int connect_server(const char *url, uint64_t caps) {
     return 0;
 }
 
-static pid_t reap(pid_t group, int options, int *result) {
-    int status;
-    pid_t pid = waitpid(group, &status, options);
-    if (pid <= 0 || (pid != app && pid != xvfb)) return pid;
-    const char *name = pid == app ? "child" : "Xvfb";
-    if (WIFEXITED(status)) {
-        n2t_log_msg(N2T_LOG_INFO, "%s exited with status %d", name, WEXITSTATUS(status));
-        if (pid == app && result) *result = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        n2t_log_msg(N2T_LOG_WARN, "%s killed by signal %d", name, WTERMSIG(status));
-        if (pid == app && result) *result = 128 + WTERMSIG(status);
+/* Keep both leaders waitable until cleanup has sent the last group signal. */
+static int child_exit(bool *finished) {
+    for (;;) {
+        siginfo_t info = {0};
+        if (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT)) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (!info.si_pid) return 0;
+        if (info.si_pid == app || info.si_pid == xvfb) {
+            *finished = true;
+            int code = info.si_code == CLD_EXITED ? info.si_status : 128 + info.si_status;
+            n2t_log_msg(N2T_LOG_INFO, "%s exited (%d)", info.si_pid == app ? "child" : "Xvfb", code);
+            return info.si_pid == app ? code : -EIO;
+        }
+        while (waitpid(info.si_pid, NULL, 0) < 0 && errno == EINTR) {}
     }
-    return pid;
 }
 
 static int loop(int signals) {
@@ -582,32 +634,49 @@ static int loop(int signals) {
             struct signalfd_siginfo info;
             if (read(signals, &info, sizeof info) != sizeof info) return -EIO;
             if (info.ssi_signo != SIGCHLD) return 0;
-            int result = -EIO;
             bool finished = false;
-            pid_t pid;
-            while ((pid = reap(-1, WNOHANG, &result)) > 0) {
-                if (pid == app || pid == xvfb) finished = true;
-            }
-            if (finished) return result;
+            int result = child_exit(&finished);
+            if (finished || result < 0) return result;
         }
     }
 }
 
-static void stop(pid_t pid) {
-    if (pid <= 0) return;
-    kill(-pid, SIGTERM);
-    for (int i = 0; i < 50; i++) {
-        while (reap(-pid, WNOHANG, NULL) > 0) {}
-        if (kill(-pid, 0) && errno == ESRCH) return;
-        usleep(10000);
-    }
-    kill(-pid, SIGKILL);
-    while (reap(-pid, 0, NULL) > 0) {}
+static bool terminate_group(pid_t pid) {
+    if (pid <= 1) return false;
+    siginfo_t info;
+    while (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT))
+        if (errno != EINTR) return false;
+    return !kill(-pid, SIGTERM);
 }
 
 static void cleanup(void) {
-    stop(app);
-    stop(xvfb);
+    if (have_authority) unlink(authority);
+    bool stop_app = terminate_group(app);
+    bool stop_xvfb = terminate_group(xvfb);
+    if (stop_app || stop_xvfb) usleep(500000);
+    if (stop_app) kill(-app, SIGKILL);
+    if (stop_xvfb) kill(-xvfb, SIGKILL);
+    if (app > 1) while (waitpid(-app, NULL, 0) > 0 || errno == EINTR) {}
+    if (xvfb > 1) while (waitpid(-xvfb, NULL, 0) > 0 || errno == EINTR) {}
+}
+
+static int authorize(const char *number) {
+    /* Xauthority FamilyWild, no address, three-digit display, name and cookie. */
+    struct {
+        unsigned char family[2], address_len[2], number_len[2], display[3];
+        unsigned char name_len[2], name[18], cookie_len[2], cookie[16];
+    } record = {.family = {255, 255}, .number_len = {0, 3}, .name_len = {0, 18},
+                .name = "MIT-MAGIC-COOKIE-1", .cookie_len = {0, 16}};
+    memcpy(record.display, number, sizeof record.display);
+    if (getrandom(record.cookie, sizeof record.cookie, 0) != sizeof record.cookie) return -EIO;
+    int fd = mkstemp(authority);
+    if (fd < 0) return -errno;
+    have_authority = true;
+    int rc = 0;
+    if (fchmod(fd, 0600) || write(fd, &record, sizeof record) != sizeof record) rc = -EIO;
+    if (close(fd) && !rc) rc = -errno;
+    if (!rc && setenv("XAUTHORITY", authority, 1)) rc = -errno;
+    return rc;
 }
 
 static pid_t spawn(char **cmd, const sigset_t *old) {
@@ -640,6 +709,7 @@ static int run(char **cmd) {
     if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return -errno;
     sigset_t mask, old;
     sigemptyset(&mask);
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR) return -errno;
     sigaddset(&mask, SIGCHLD);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
@@ -655,11 +725,11 @@ static int run(char **cmd) {
         max_width = MAX_PIXELS / height;
     }
     snprintf(size, sizeof size, "%ux%ux24", max_width, max_height);
-    char *args[] = {"Xvfb", name, "-screen", "0", size, "-nolisten", "tcp", "-noreset", NULL};
-    // Xvfb uses software GL (llvmpipe); hardware VA-API/VDPAU DMA-BUFs render green.
+    int rc = authorize(name + 1);
+    if (rc) return rc;
+    char *args[] = {"Xvfb", name, "-auth", authority, "-screen", "0", size, "-nolisten", "tcp", "-noreset", NULL};
     if (setenv("DISPLAY", name, 1) || setenv("MOZ_NO_REMOTE", "1", 0) ||
-        setenv("MOZ_DBUS_REMOTE", "0", 0) || setenv("LIBVA_DRIVER_NAME", "none", 0) ||
-        setenv("VDPAU_DRIVER", "none", 0) || unsetenv("WAYLAND_DISPLAY") ||
+        setenv("MOZ_DBUS_REMOTE", "0", 0) || unsetenv("WAYLAND_DISPLAY") ||
         unsetenv("WAYLAND_SOCKET")) return -errno;
     xvfb = spawn(args, &old);
     if (xvfb < 0) return -errno;
@@ -685,7 +755,7 @@ static int run(char **cmd) {
     XSync(dpy, True);
     app = spawn(cmd, &old);
     if (app < 0) return -errno;
-    int rc = loop(signals);
+    rc = loop(signals);
     close(signals);
     return rc;
 }
@@ -742,7 +812,7 @@ int main(int argc, char **argv) {
     n2t_log_crash_init();
     signal(SIGPIPE, SIG_IGN);
     setlocale(LC_CTYPE, "C.UTF-8");
-    atexit(cleanup);
+    if (atexit(cleanup)) return 1;
     int rc = connect_server(url, caps);
     if (!rc) rc = run(argv + i);
     if (dpy) {
@@ -750,7 +820,8 @@ int main(int argc, char **argv) {
         xkb_keymap_unref(keymap);
         XCloseDisplay(dpy);
     }
-    if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 1000);
+    /* Leave time for both groups within the managed one-second shutdown window. */
+    if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 250);
     if (client) n2t_client_destroy(client);
     n2t_shm_destroy(&shared);
     if (rc < 0) {
@@ -764,3 +835,4 @@ usage:
                     "[--] COMMAND [ARGS...]\n");
     return 2;
 }
+#endif

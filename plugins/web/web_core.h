@@ -20,7 +20,6 @@ typedef struct {
 } web_frame;
 
 /* Initialize with zero. Resize drops stale paints and waits for a new view. */
-bool web_valid_size(uint32_t width, uint32_t height);
 int web_frame_resize(web_frame *frame, uint32_t width, uint32_t height);
 void web_frame_free(web_frame *frame);
 

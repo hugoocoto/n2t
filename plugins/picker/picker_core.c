@@ -387,11 +387,6 @@ n2t_picker_action n2t_picker_handle_pointer(n2t_picker *p, const n2t_pointer_eve
         if (rc_) return rc_;                                                                       \
     } while (0)
 
-static int rect(n2t_draw_builder *b, int x, int y, unsigned w, unsigned h, uint32_t color)
-{
-    return n2t_grid_fill(b, x, y, w, h, color);
-}
-
 typedef struct {
     n2t_draw_builder *b;
     unsigned x, y, left, cw;
@@ -412,7 +407,7 @@ static int draw_prompt(const n2t_picker *p, n2t_draw_builder *b)
 {
     const uint32_t *c = p->theme.base;
     unsigned cw = p->grid.cw, ch = p->grid.ch, cols = p->width / cw;
-    TRY(rect(b, 0, 0, p->width, ch, p->theme.status_bg));
+    TRY(n2t_grid_fill(b, 0, 0, p->width, ch, p->theme.status_bg));
     if (cols < 2) return 0;
     char count[64];
     unsigned n = snprintf(count, sizeof count, "%zu/%zu", p->count, fstr_pool_len(p->pool));
@@ -435,7 +430,7 @@ static int draw_prompt(const n2t_picker *p, n2t_draw_builder *b)
     }
     unsigned cursor_x = bar.x + before * cw;
     TRY(write_run(&bar, p->query + start, strlen(p->query + start), p->theme.status_fg));
-    return rect(b, cursor_x, 0, cw > 1 ? 2 : 1, ch, p->theme.cursor);
+    return n2t_grid_fill(b, cursor_x, 0, cw > 1 ? 2 : 1, ch, p->theme.cursor);
 }
 
 static int draw_item(const n2t_picker *p, line l, size_t rank)
@@ -488,8 +483,8 @@ int n2t_picker_render(const n2t_picker *p, n2t_draw_builder *b)
     for (size_t r = 0; r < page && p->offset + r < p->count; ++r) {
         unsigned y = (r + 1) * ch;
         if (p->offset + r == p->selection) {
-            TRY(rect(b, 0, y, w, ch, p->theme.selection));
-            TRY(rect(b, 0, y, cw > 2 ? 3 : 1, ch, p->list_accent));
+            TRY(n2t_grid_fill(b, 0, y, w, ch, p->theme.selection));
+            TRY(n2t_grid_fill(b, 0, y, cw > 2 ? 3 : 1, ch, p->list_accent));
         }
         if (w / cw > 2) TRY(draw_item(p, (line){b, cw, y, w / cw - 2, cw}, p->offset + r));
     }
@@ -498,10 +493,10 @@ int n2t_picker_render(const n2t_picker *p, n2t_draw_builder *b)
         unsigned thumb = (double)track * page / p->count;
         if (thumb < ch) thumb = ch;
         unsigned y = ch + (double)(track - thumb) * p->offset / (p->count - page);
-        TRY(rect(b, w - 3, y, 3, thumb, p->theme.border));
+        TRY(n2t_grid_fill(b, w - 3, y, 3, thumb, p->theme.border));
     }
     if (w < p->width) {
-        TRY(rect(b, w, ch, 1, p->height - ch, p->theme.border));
+        TRY(n2t_grid_fill(b, w, ch, 1, p->height - ch, p->theme.border));
         const char *s = p->count ? p->preview_cb(p->ctx, n2t_picker_selected(p)) : NULL;
         for (size_t r = 0; s && *s && r < page; ++r) {
             line l = {b, w + cw, (r + 1) * ch, (p->width - w) / cw - 2, cw};
