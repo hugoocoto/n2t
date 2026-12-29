@@ -88,8 +88,8 @@ int main(int argc, char **argv)
     if (flag_parse(&argc, &argv)) return 1;
     char *end;
     errno = 0;
-    unsigned long id = session ? strtoul(session, &end, 10) : 0;
-    if (session && (errno || *end || !id || id > UINT32_MAX || *session == '-')) {
+    long long id = session ? strtoll(session, &end, 10) : 0;
+    if (session && (errno || *end || id <= 0 || id > UINT32_MAX)) {
         flag_free();
         fprintf(stderr, "Invalid session ID\n");
         return 1;

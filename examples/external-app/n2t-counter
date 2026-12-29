@@ -85,8 +85,8 @@ def run(reader, writer, session, label, count):
             if len(header) != 12:
                 raise ValueError("connection closed")
             length, op, flags, target = unpack("<IHHI", header)
-            if length > 16777216:
-                raise ValueError("oversized message")
+            if length > limit or flags != (END_OF_FRAME if op == FRAME_COMMIT else 0):
+                raise ValueError("oversized message or invalid flags")
             data = reader.read(length)
             if len(data) != length:
                 raise ValueError("truncated message")

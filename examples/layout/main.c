@@ -23,6 +23,10 @@ typedef struct {
     uint64_t sequence;
     Placement previous[N2T_LAYOUT_LIMIT];
     size_t count;
+    uint32_t splits[N2T_LAYOUT_LIMIT];
+    size_t split_count;
+    Placement trial;
+    bool trial_started;
 } App;
 
 static bool number(const char *text, uint32_t *value)
@@ -46,6 +50,12 @@ static const Placement *visible(const Placement *items, size_t count, uint32_t i
     return NULL;
 }
 
+static int embed(App *a, const Placement *p)
+{
+    n2t_compose_embed m = {p->surface_id, p->x, p->y, p->w, p->h, p->z_order};
+    return n2t_client_compose_embed(a->client, a->surface, &m);
+}
+
 static int compose(App *a)
 {
     Placement next[N2T_LAYOUT_LIMIT];
@@ -53,6 +63,18 @@ static int compose(App *a)
     int rc = n2t_layout_solve(a->root, a->w, a->h, next, N2T_LAYOUT_LIMIT, &count);
     if (rc)
         return rc;
+    // Embed errors lack a child ID. Isolate each new child between two ordered replies.
+    for (size_t i = 0; i < a->split_count; i++) {
+        const Placement *p = visible(next, count, a->splits[i]);
+        if (!p)
+            continue;
+        a->trial = *p;
+        a->splits[i] = a->splits[--a->split_count];
+        rc = n2t_client_ping(a->client, 0);
+        if (!rc)
+            rc = embed(a, p);
+        return rc ? rc : n2t_client_ping(a->client, p->surface_id);
+    }
     uint32_t first = 0, added = 0;
     for (size_t i = 0; i < count; i++) {
         const Placement *p = &next[i];
@@ -89,8 +111,7 @@ static int compose(App *a)
         if (old && old->x == p->x && old->y == p->y && old->w == p->w && old->h == p->h &&
             old->z_order == p->z_order)
             continue;
-        n2t_compose_embed embed = {p->surface_id, p->x, p->y, p->w, p->h, p->z_order};
-        rc = n2t_client_compose_embed(a->client, a->surface, &embed);
+        rc = embed(a, p);
         if (rc)
             return rc;
     }
@@ -104,10 +125,10 @@ static int compose(App *a)
 
 static int refresh(App *a)
 {
-    if (a->prompt && a->root && a->count)
+    if (a->trial.surface_id || (a->prompt && a->root && a->count))
         return 0;
     int rc = compose(a);
-    if (rc || (a->prompt && a->root))
+    if (rc || a->trial.surface_id || (a->prompt && a->root))
         return rc;
     n2t_draw_builder_reset(&a->draw);
     if (a->prompt)
@@ -168,7 +189,10 @@ static bool command(App *a, const n2t_event_publish *event)
             if (*end || strtok_r(NULL, space, &state))
                 return false;
         }
-        return !n2t_layout_split(a->root, a->focus, kind, r, value);
+        if (n2t_layout_split(a->root, a->focus, kind, r, value))
+            return false;
+        a->splits[a->split_count++] = value;
+        return true;
     }
     if (second)
         return false;
@@ -210,12 +234,44 @@ static int handle(App *a, n2t_header hdr, const uint8_t *data, size_t len)
         if (a->prompt && e.failed_opcode == N2T_OP_COMPOSE_REMOVE && e.code == -ENOENT)
             return 0;
         fprintf(stderr, "server rejected %s (%d)\n", n2t_opcode_name(e.failed_opcode), e.code);
-        if (a->prompt && a->count && e.failed_opcode == N2T_OP_COMPOSE_EMBED &&
+        if (e.failed_opcode == N2T_OP_COMPOSE_EMBED &&
             (e.code == -EACCES || e.code == -EBUSY || e.code == -ENOENT)) {
-            a->error = "Cannot embed surface. Check surface IDs and try again";
+            if (a->trial_started)
+                a->trial.visible = false;
+            else if (a->prompt && a->count)
+                a->error = "Cannot embed surface. Check surface IDs and try again";
+            else
+                return -EPROTO;
             return 0;
         }
         return -EPROTO;
+    }
+    if (a->trial.surface_id && hdr.opcode == N2T_OP_PONG) {
+        n2t_pong pong;
+        if (hdr.target_id || n2t_decode_pong(&pong, data, len) != (int)len ||
+            pong.nonce != (a->trial_started ? a->trial.surface_id : 0))
+            return -EPROTO;
+        if (!a->trial_started) {
+            a->trial_started = true;
+            return 0;
+        }
+        a->trial_started = false;
+        if (a->trial.visible) {
+            size_t i = 0;
+            while (i < a->count && a->previous[i].surface_id != a->trial.surface_id)
+                i++;
+            if (i == N2T_LAYOUT_LIMIT)
+                return -ENOSPC;
+            if (i == a->count)
+                a->count++;
+            a->previous[i] = a->trial;
+        } else {
+            int rc = n2t_layout_close_leaf(&a->root, a->trial.surface_id);
+            if (rc)
+                return rc;
+        }
+        a->trial = (Placement){0};
+        return refresh(a);
     }
     if (a->prompt && a->count && hdr.opcode == N2T_OP_SESSION_LIST_REPLY) {
         n2t_session_list_reply reply;

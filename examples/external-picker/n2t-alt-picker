@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A standalone n2t desktop picker using the public 1.1 wire protocol."""
+"""A standalone n2t picker. The host must scope private UI and control to the same desktop."""
 
 import json
 import os
@@ -13,7 +13,7 @@ if sys.argv[1:] == ["--n2t-describe"] or os.getenv("N2T_DESCRIBE") == "1":
         "schema_version": 1, "id": "alt-picker", "name": "Alt Picker",
         "description": "Search applications and running sessions.",
         "version": "1.0.0", "roles": ["desktop"], "provides": ["picker", "overview"],
-        "protocol_version": "1.1", "min_protocol": "1.0",
+        "protocol_version": "1.2", "min_protocol": "1.0",
         "capabilities": {"required": ["DRAW_LIST"], "optional": OPTIONAL},
         "arguments": [],
     }))
@@ -40,6 +40,23 @@ REPLY = {CAT_LIST: CAT_REPLY, SNAP_LIST: SNAPSHOT, SUBSCRIBE: SNAPSHOT,
 def check(condition, message="invalid n2t message"):
     if not condition:
         raise ValueError(message)
+
+
+def verify_host(sock):
+    if sys.platform in ("linux", "android") and hasattr(socket, "SO_PEERCRED"):
+        _, uid, _ = unpack("=iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    elif hasattr(sock, "getpeereid"):
+        uid, _ = sock.getpeereid()
+    elif sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd", "dragonfly")):
+        import ctypes
+        getpeereid = getattr(ctypes.CDLL(None), "getpeereid", None)
+        user, group = ctypes.c_uint(), ctypes.c_uint()
+        check(getpeereid and getpeereid(sock.fileno(), ctypes.byref(user), ctypes.byref(group)) == 0,
+              "cannot verify Unix peer")
+        uid = user.value
+    else:
+        raise ValueError("Unix peer credentials unavailable")
+    check(uid == os.geteuid(), "Unix peer UID mismatch")
 
 
 def blob(data):
@@ -76,14 +93,15 @@ class Peer:
     def __init__(self, sock, offer):
         self.sock = sock
         self.limit = MAX
-        self.send(1, pack("<4sHHQB", b"N2T0", 1, 1, offer, 1) + blob(b"alt-picker"))
+        self.send(1, pack("<4sHHQB", b"N2T0", 1, 2, offer, 1) + blob(b"alt-picker"))
         magic, major, minor, caps, role, client = unpack("<4sHHQBI", self.expect(2))
-        check((magic, major, role) == (b"N2T0", 1, 1) and minor <= 1 and client
+        check((magic, major, role) == (b"N2T0", 1, 1) and minor <= 2 and client
               and not caps & ~offer, "invalid PLUGIN HELLO_ACK")
         self.send(6, pack("<QI", caps, MAX))
         mask, limit = unpack("<QI", self.expect(6))
         check(mask == caps and limit >= (256 if caps & ~DRAW else 10), "invalid CAPABILITIES")
         self.limit = min(limit, MAX)
+        self.minor = minor
         self.caps = caps if minor else caps & DRAW
 
     def send(self, op, data=b"", target=0, flags=0):
@@ -153,6 +171,7 @@ class Picker:
         self.apps, self.sessions, self.pending = {}, {}, {}
         self.serial = self.watch = self.sequence = self.generation = self.offset = 0
         self.selected = self.confirm = None
+        self.prompt_frame = self.presented = 0
         self.searching = self.slash = False
         self.query = self.status = ""
         self.poll = None
@@ -164,7 +183,9 @@ class Picker:
         required = (("Sessions", LIST), ("Preview", VIEW)) if preview else (
             ("Catalog", CATALOG), ("Sessions", LIST))
         missing = [name for name, bit in required if not peer.caps & bit]
-        if missing:
+        if peer.caps == DRAW:
+            self.status = "Stop and session data unavailable. Need private 1.2 UI ACK and control."
+        elif missing:
             self.status = " / ".join(missing) + " unavailable. Requires an n2t 1.1 desktop grant."
             print(self.status, file=sys.stderr)
 
@@ -286,6 +307,9 @@ class Picker:
     def act(self, key):
         selected = self.selected
         caps = self.peer.caps
+        if key == 27 and (self.readonly or not caps & MANAGE):
+            self.status = "Stop requires a private 1.2 UI ACK and management permission."
+            return
         if any(op in (START, ATTACH, PERSIST, STOP) for op, _ in self.pending.values()):
             self.status = "Waiting for the previous action"
             return
@@ -311,6 +335,7 @@ class Picker:
                   and self.sessions[selected][1]):
                 if key == 27:
                     self.confirm = selected
+                    self.prompt_frame = 0
                     return
                 self.request(PERSIST, body + pack("<H", 2), selected)
             else:
@@ -336,7 +361,9 @@ class Picker:
             return True
         self.slash = False
         if self.confirm:
-            if key == 28 and action == 1 and self.confirm in self.sessions:  # Y
+            if key == 28 and self.confirm in self.sessions:  # Y
+                if action != 1 or not self.prompt_frame or self.presented < self.prompt_frame:
+                    return True
                 sid, launch = self.confirm
                 self.request(STOP, pack("<I", sid) + blob(launch), self.confirm)
                 self.status = "Stopping..."
@@ -412,12 +439,13 @@ class Picker:
         flush()
 
 
-def run(ui, control, session, readonly, preview=False):
+def run(ui, open_control, session, readonly, preview=False):
     surface, width, height = ui.surface(session)
-    picker = Picker(control, readonly, preview)
+    control = None
+    picker = Picker(ui, True)
     if preview:
         root, summary = None, ""
-    peers = {ui.sock: ui, control.sock: control}
+    peers = {ui.sock: ui}
     frame = 0
     dirty = True
     while True:
@@ -425,6 +453,8 @@ def run(ui, control, session, readonly, preview=False):
             picker.draw(ui, surface, width, height)
             frame += 1
             ui.send(0x204, pack("<Q", frame), surface, 8)
+            if picker.confirm and not picker.prompt_frame:
+                picker.prompt_frame = frame
             dirty = False
         timeout = None if picker.poll is None else max(0, picker.poll - time.monotonic())
         ready, _, _ = select.select(list(peers), [], [], timeout)
@@ -462,6 +492,17 @@ def run(ui, control, session, readonly, preview=False):
                 continue
             elif op == 0x111:
                 return
+            elif op == 0x205:
+                sequence, _ = unpack("<QI", data)
+                check(0 < sequence <= frame)
+                # Only private SESSION_CREATE producers receive forwarded desktop ACKs.
+                if not control and open_control and ui.minor == 2 and session is None:
+                    control = open_control()
+                    peers[control.sock] = control
+                    picker = Picker(control, readonly, preview)
+                    dirty = True
+                picker.presented = max(picker.presented, sequence)
+                continue
             elif op == 0x305:
                 width, height, scale = unpack("<IIf", data)
                 check(width and height)
@@ -500,7 +541,7 @@ def main():
     endpoint.add_argument("--socket", help="Unix socket path")
     endpoint.add_argument("--connect", default="unix://", help="unix://[PATH]")
     parser.add_argument("--session", type=int, help="assigned UI session ID")
-    parser.add_argument("--control-socket", help="separate authorized desktop Unix socket")
+    parser.add_argument("--control-socket", help="authorized control for the same private 1.2 UI (omit --session)")
     parser.add_argument("--read-only", action="store_true", help="spectator attaches only")
     parser.add_argument("--preview", action="store_true", help="preview one session as text")
     args = parser.parse_args()
@@ -519,13 +560,19 @@ def main():
         def connect(path, caps):
             sock = stack.enter_context(socket.socket(socket.AF_UNIX))
             sock.connect(path)
+            if args.control_socket and args.session is None:
+                verify_host(sock)
             return Peer(sock, caps)
 
         path = args.connect[7:] if args.connect.startswith("unix://") else args.connect
-        ui = connect(args.socket or path or default_socket_path(),
-                     DRAW if args.control_socket else DRAW | offer)
-        control = connect(args.control_socket, offer) if args.control_socket else ui
-        run(ui, control, args.session, args.read_only, args.preview)
+        path = args.socket or path or default_socket_path()
+        ui = connect(path, DRAW)
+
+        def open_control():
+            check(not os.path.samefile(path, args.control_socket), "control requires a separate socket")
+            return connect(args.control_socket, offer)
+
+        run(ui, open_control if args.control_socket else None, args.session, args.read_only, args.preview)
 
 
 if __name__ == "__main__":

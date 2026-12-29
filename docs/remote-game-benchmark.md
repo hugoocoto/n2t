@@ -225,16 +225,21 @@ no network listener. Build the programs for both endpoints as above. Pick a
 fresh directory for every run.
 
 ```sh
-out=$(mktemp -d)
-python3 tools/bench/remote-game.py loopback --production \
-  --game-trace "$out/game.log" --server-log "$out/server.log" \
-  >"$out/viewer.json" 2>"$out/gui.log"
-python3 tools/bench/remote-game.py compare --game-trace "$out/game.log" \
-  --viewer-json "$out/viewer.json" --server-log "$out/server.log" \
-  --gui-log "$out/gui.log" >"$out/comparison.json"
+out=$(mktemp -d) && (
+  viewer=0
+  compare=0
+  python3 tools/bench/remote-game.py loopback --production \
+    --game-trace "$out/game.log" --server-log "$out/server.log" \
+    >"$out/viewer.json" 2>"$out/gui.log" || viewer=$?
+  python3 tools/bench/remote-game.py compare --game-trace "$out/game.log" \
+    --viewer-json "$out/viewer.json" --server-log "$out/server.log" \
+    --gui-log "$out/gui.log" >"$out/comparison.json" || compare=$?
+  printf 'viewer=%s compare=%s\n' "$viewer" "$compare"
+  [ "$viewer" -eq 0 ] && [ "$compare" -eq 0 ]
+)
 ```
 
-Check both exit codes. A backend change on a predicted frame or a missing
+Both exit codes must be zero. A backend change on a predicted frame or a missing
 final exact presentation invalidates a trial. The measurement window runs
 from input 1 to 20 plus the final input interval. Traffic in that window
 excludes initial setup and can exclude the final repair. The video count
@@ -410,7 +415,7 @@ All pairs share the same H.264 8-bit 4:2:0 format at 1080p60 without B frames. N
 
 Use `python3 tools/bench/remote-game.py video --encoder auto --decoder auto` to opt in on both ends, or set either flag independently. For each requested run the host encodes a synthetic 1080p test access unit using the live FFmpeg settings. Encoder auto tries h264_nvenc, h264_vaapi, then libx264. Decoder auto tests that packet locally with cuda, vaapi, then software, including hardware surface download. Even with a fixed encoder, decoder auto needs the host packet. Probes run before starting either source. SSH uses the same host checks for probes and trials. Install matching binaries on both ends.
 
-JSON records requested and effective codecs and probe exits under `probes`. A rejected codec probe costs no measurement. A runtime codec error on automatically selected hardware permits one fresh software retry per affected endpoint, keeping any unaffected selection. If both automatic hardware endpoints report codec errors together, one fresh attempt switches both to software. A simultaneous failure involving a fixed codec or a malformed trace stops retries. An attached `--source-socket` cannot be restarted. Timeouts, SSH errors, source errors, rendering errors and missed markers never trigger fallback. When a retry occurs, the result uses the repeated-run format even for one requested run. Each attempt retains its raw trace, exits and available summary in `trials`, grouped by `run`. A failed attempt still fails the batch and contributes any full measurement window to the pooled statistics. Inspect individual codec pairs before comparing results.
+JSON records requested and effective codecs. Each entry under `probes` gives the role, codec, exit status (null if unavailable) and any failure category. Keep detailed stderr diagnostics private. A rejected codec probe costs no measurement. A runtime codec error on automatically selected hardware permits one fresh software retry per affected endpoint, keeping any unaffected selection. If both automatic hardware endpoints report codec errors together, one fresh attempt switches both to software. A simultaneous failure involving a fixed codec or a malformed trace stops retries. An attached `--source-socket` cannot be restarted. Timeouts, SSH errors, source errors, rendering errors and missed markers never trigger fallback. When a retry occurs, the result uses the repeated-run format even for one requested run. Each attempt retains its raw trace, exits and available summary in `trials`, grouped by `run`. A failed attempt still fails the batch and contributes any full measurement window to the pooled statistics. Inspect individual codec pairs before comparing results.
 
 ```sh
 make build/game-video
@@ -419,7 +424,7 @@ python3 tools/bench/test-game-video.py -v
 python3 tools/bench/remote-game.py video --encoder h264_vaapi --decoder cuda
 ```
 
-The tests check local and SSH command routing offline for all nine pairs and both sources. Local synthetic smoke trials require the software pair and skip hardware pairs with missing device nodes. Driver or codec failures on detected devices fail the test.
+The tests check local and SSH command routing offline for all nine pairs and both sources. Before each local synthetic trial, the tests probe the encoder and feed its packet to the decoder probe. They skip a pair only when a hardware probe returns `CODEC_ERROR` (70). The software pair is required. All other probes and every trial that starts must succeed.
 
 ### Integrated 1080p60 local control
 
@@ -481,7 +486,12 @@ For a one-host control, use fresh files in a private directory. For separate pro
 python3 tools/bench/remote-game.py loopback --game-trace game.log >viewer.json
 ```
 
-Run the offline comparison even if the viewer exits 1. It requires viewer JSON with a summary.
+Run the offline comparison even if the viewer exits 1. Supply one trial’s JSON.
+A failed trial may omit its summary or have only partial byte snapshots.
+An early video codec probe failure can also lack a raw trace. Comparison
+keeps available diagnostics and returns 1 for an incomplete trial. A complete
+trial needs a response summary and both byte snapshots. Comparison checks
+the supplied measurements against raw events.
 
 ```sh
 python3 tools/bench/remote-game.py compare --game-trace game.log --viewer-json viewer.json
@@ -1344,9 +1354,11 @@ Compare the Debian NVENC presets with the same input on both runs. Use
 `N2T_NVENC_RGB=1` in the loop for packed RGBA.
 
 ```sh
-for preset in p4 p1; do
-    N2T_NVENC_RGB=0 N2T_BENCH_NVENC_PRESET="$preset" tools/bench/debian-video.sh user@host || break
-done
+(
+  for preset in p4 p1; do
+    N2T_NVENC_RGB=0 N2T_BENCH_NVENC_PRESET="$preset" tools/bench/debian-video.sh user@host || exit "$?"
+  done
+)
 ```
 
 Only `p4` (default) and `p1` are accepted before SSH. The choice applies

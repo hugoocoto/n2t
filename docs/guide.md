@@ -133,7 +133,9 @@ With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **We
 
 ### Unix sockets and temporary files
 
-The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default Unix socket is `$XDG_RUNTIME_DIR/n2t.sock`. If `$XDG_RUNTIME_DIR` is unset or empty, Android and Termux place `n2t.sock` in an absolute `$TMPDIR` or, failing that, an existing absolute `$PREFIX/tmp` directory. macOS uses `$TMPDIR/n2t.sock`. The final fallback on all platforms is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
+The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. The default Unix socket is `$XDG_RUNTIME_DIR/n2t.sock`. If `$XDG_RUNTIME_DIR` is unset or empty, Android and Termux place `n2t.sock` in an absolute `$TMPDIR` or, failing that, an existing absolute `$PREFIX/tmp` directory. macOS uses `$TMPDIR/n2t.sock`. The final native fallback on all platforms is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
+
+LuaSocket cannot check peer credentials, so Lua skips the shared `/tmp` fallback. For automatic discovery with `connect_unix()`, set `XDG_RUNTIME_DIR` for both the server and the Lua client to the same absolute directory you own with mode `0700`. The platform-specific directories above must meet the same requirements. Lua checks the parent directories and socket ownership too. To bypass discovery, pass a trusted path to `connect_unix("/private/path/n2t.sock")` or run the Lua demo with `--connect unix:///private/path/n2t.sock`.
 
 For temporary files, n2t uses an absolute `$TMPDIR`, then an existing absolute `$PREFIX/tmp` directory, then `/tmp`. The native CLI prefers `$XDG_RUNTIME_DIR` for its catalog, manager and tabs directories, using the temporary directory only if `$XDG_RUNTIME_DIR` is unset or empty.
 

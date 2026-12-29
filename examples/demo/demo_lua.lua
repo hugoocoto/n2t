@@ -17,13 +17,17 @@ while i<=#arg do
     else error("unknown argument "..option) end
     i=i+1
 end
-local function cell(axis)
-    local s=os.getenv("N2T_TERM_CELL_"..axis) or ""
+local function dimension(name)
+    local s=os.getenv("N2T_TERM_"..name) or ""
     local n=tonumber(s:match("^%d+$") or "")
     if n and n>0 and n<=65535 then return n end
 end
-local w,h=cell("W"),cell("H")
-if not w or not h then w,h=10,20 end
+local w,h=dimension("CELL_W"),dimension("CELL_H")
+if not w or not h then
+    local size=dimension("FONT_SIZE") or 0
+    w,h=(size*15+14)//29,(size*37+14)//29
+    if w==0 or h>65535 or 40.0*w*7*h>4096*4096 then w,h=10,20 end
+end
 local client
 if uri=="unix://" then client=p.connect_unix()
 elseif uri:match("^unix:///") then client=p.connect_unix(uri:sub(8))

@@ -35,19 +35,6 @@
   line
 }
 
-// Greedy word wrap. Returns an array of lines (without indentation).
-#let _wrap(s, width) = {
-  let lines = ()
-  let cur = ""
-  for w in s.split(" ").filter(w => w != "") {
-    if cur == "" { cur = w }
-    else if _len(cur) + 1 + _len(w) <= width { cur += " " + w }
-    else { lines.push(cur); cur = w }
-  }
-  if cur != "" { lines.push(cur) }
-  lines
-}
-
 // One line of verbatim text. Leading spaces become fixed horizontal space so
 // they survive at the start of a line; inner runs of spaces are kept as-is.
 // Characters past `max` columns are shown in red: RFC lines can't be longer.
@@ -231,13 +218,13 @@
   let lines = _verbatim(body).replace("\t", "        ").split("\n")
   while lines.len() > 0 and lines.last().trim() == "" { let _ = lines.pop() }
   let br = if breakable == auto { lines.len() > 40 } else { breakable }
-  let art = context {
+  let art = block(breakable: br, context {
     let c = _cfg.get()
     let max = c.columns - c.indent - indent
-    block(breakable: br, pad(left: indent * c.cw,
-      lines.map(l => _line(l, c.cw, max: max)).join(linebreak())))
-  }
-  if caption == none { block(art) }
+    pad(left: indent * c.cw,
+      lines.map(l => _line(l, c.cw, max: max)).join(linebreak()))
+  })
+  if caption == none { art }
   else { figure(art, kind: "rfc-figure", supplement: [Figure], caption: caption) }
 }
 
@@ -684,9 +671,10 @@
   show figure: set align(left)
   show figure.where(kind: "rfc-reference"): it => block(it.body)
   show figure: it => {
-    if it.kind == "rfc-reference" { return it }
+    if it.kind == "rfc-reference" or it.caption == none { return it }
     let cap = _str(it.supplement) + " " + it.counter.display(it.numbering) + ": " + _str(it.caption.body)
-    block(breakable: false, {
+    set block(breakable: it.kind == "rfc-figure" and it.body.at("breakable", default: false))
+    block({
       it.body
       block(above: blank, _grid-lines((_spaces(indent + _center-pos(cap, columns - indent, true)) + cap,)))
     })

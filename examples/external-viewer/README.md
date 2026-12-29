@@ -17,8 +17,9 @@ descriptor without opening a display or connection.
   is unset or empty, Android and Termux look for `n2t.sock` under an absolute
   `$TMPDIR`, then under an existing absolute `$PREFIX/tmp` directory. macOS
   uses `$TMPDIR/n2t.sock`. The final fallback is `/tmp/n2t-UID.sock`.
-- `--session` takes a decimal ID or an exact name. Omit it to use the
-  first listed session. `--surface ID` selects a surface in that session.
+- `--session` treats decimal values as IDs. An exact name must match a
+  single session. Use the ID for duplicate names. Omit `--session` to use
+  the first listed session. `--surface ID` selects a surface in that session.
   The default is the first configured surface.
 - Writers send focus and an initial `--width` × `--height` in pixels
   (800 × 480 by default). Fixed-size policy suppresses resize.
@@ -35,7 +36,9 @@ The direct examples require a session visible on the chosen listener. For manage
 
 `--headless` receives until disconnected. Either `--dump-frames FILE` or
 `--script FILE` implies headless mode. The dump is overwritten at startup
-and flushed as one JSON object per commit. Use separate files. Each line
+and flushed as one JSON object per commit. Use a private regular file
+separate from the script and both protocol streams. The `/dev/stdout`
+pipe option also requires a separate protocol channel. Each line
 contains `connection` (starting at 1), `session`, `surface`, `sequence`,
 `text` (text runs), `cells` (grid-local [column, row, grapheme] deltas)
 and `tiles` ([x, y, width, height, format, stride]). These are updates,
@@ -89,6 +92,8 @@ The ANSI preview scales text, cells, solid rectangles and sampled raw
 raster colors to terminal positions. It omits font metrics, styling,
 clipping, other vector primitives and surface composition. It negotiates
 DRAW_LIST and RASTER_TILE with optional SHARING. It declines compression
-and shared memory, and limits pending updates to 64 MiB per surface.
+and shared memory. It tracks up to 256 configured surfaces per connection
+with a shared 64 MiB budget for pending wire data and decoded metadata.
+A width or height change discards pending updates for that surface.
 The protocol's FRAME_COMMIT carries a single 64-bit sequence. FRAME_ACK
 echoes it on the same surface with two frames allowed in flight.

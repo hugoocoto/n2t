@@ -98,7 +98,7 @@
             <p>Open PDFs, images, and web pages on the host where you work. Configure plugins in Lua or build your own with the LGPL plugin SDK.</p>
           </article>
           <article>
-            <h3>Safe sharing &amp; terminal automation</h3>
+            <h3>Read-only sharing &amp; terminal automation</h3>
             <p>Give a teammate a read-only view while you debug together. Use <code>n2t capture</code> for structured terminal output and <code>n2t wait</code> to coordinate agents and CI jobs.</p>
           </article>
         </div>
@@ -173,13 +173,17 @@
             <span>Linux · Pre-alpha</span>
             <button type="button" id="copy-btn" aria-live="polite">Copy</button>
           </div>
-<pre class="code-block" id="clone-cmd">curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t &amp;&amp; chmod +x n2t &amp;&amp; ./n2t</pre>
+<pre class="code-block" id="clone-cmd">nightly=https://github.com/hugoocoto/n2t/releases/download/nightly
+curl -fLO "$nightly/n2t" &amp;&amp;
+  curl -fLO "$nightly/n2t.sha256" &amp;&amp;
+  sha256sum -c n2t.sha256 &amp;&amp;
+  chmod +x n2t &amp;&amp; ./n2t</pre>
         </div>
         <p class="connect-intro">Replace <code>user@host</code> with your <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-connections-and-recovery">SSH login</a>. Make sure SSH can find <code>n2t</code> on the host’s PATH and sign in without a prompt. In the download directory, use <code>./n2t</code> locally.</p>
         <div class="cards connect-grid">
           <article>
             <h3>From your laptop or desktop (SSH)</h3>
-            <p>Resume your last detached session or list sessions to find an ID.</p>
+            <p>Use <code>-c</code> to reopen the last viewer you closed or detached. If a temporary app stopped when you closed it, this can rerun its command and repeat any side effects.</p>
 <pre class="code-block">n2t --host user@host -c
 # or list sessions: n2t --host user@host list</pre>
           </article>
@@ -278,16 +282,12 @@
     }, { threshold: 0.35 }).observe(video);
 
     video.addEventListener('click', () => {
-      userPaused = !video.muted && !video.paused;
+      userPaused = !video.paused;
       if (userPaused) {
         video.pause();
-        return;
+      } else {
+        playPromo();
       }
-      if (video.muted) {
-        userMuted = false;
-        setMuted(false);
-      }
-      playPromo();
     });
     video.addEventListener('keydown', event => {
       if (event.key === ' ' || event.key === 'Enter') {

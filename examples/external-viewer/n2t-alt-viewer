@@ -21,16 +21,20 @@ import codecs
 import math
 import select
 import socket
+import stat
 import struct
 import termios
 import time
 import tty
+import unicodedata
 from contextlib import ExitStack
 from io import BytesIO
 from struct import pack, unpack
 from urllib.parse import urlsplit
 
 LIMIT = 1 << 24
+PENDING_LIMIT = 4 * LIMIT
+SURFACE_LIMIT = 256
 DRAW, RASTER, SHARING = 8, 16, 64
 HELLO, HELLO_ACK, PING, PONG, ERROR, CAPS = range(1, 7)
 LIST, LIST_REPLY, ATTACH = 0x102, 0x103, 0x104
@@ -70,13 +74,42 @@ def contents(data):
 
 
 class Frame:
-    def __init__(self):
+    def __init__(self, collect=True):
         self.size = 0
+        self.limit = PENDING_LIMIT
+        self.collect = collect
         self.text = []
         self.cells = []
         self.tiles = []
 
+    def charge(self, size):
+        self.size += size
+        if self.size > self.limit:
+            raise ValueError("uncommitted updates exceed 64 MiB budget")
+
     def draw(self, data, screen):
+        """A grid continuation preserves the wide glyph until a real overwrite.
+
+        >>> import runpy
+        >>> v = runpy.run_path("examples/external-viewer/n2t-alt-viewer")
+        >>> grid = object.__new__(v["Screen"])
+        >>> grid.width = grid.cols = 3
+        >>> grid.height = grid.rows = 1
+        >>> grid.grid = {}
+        >>> def update(*values):
+        ...     pack, blob = v["pack"], v["blob"]
+        ...     cells = b"".join(pack("<HHIIH", i, 0, 0, 0, 0) + blob(s.encode()) for i, s in values)
+        ...     body = pack("<iiHH", 0, 0, 1, 1) + blob(cells)
+        ...     v["Frame"]().draw(blob(pack("<H", 4) + blob(body)), grid)
+        >>> update((0, "界"), (1, ""), (2, "A"))
+        >>> assert grid.grid == {(0, 0): "界", (1, 0): "", (2, 0): "A"}
+        >>> update((1, "x"))
+        >>> assert (0, 0) not in grid.grid and grid.grid[1, 0] == "x"
+        >>> update((0, "e" + chr(0x301) * 1000))
+        >>> update((2, "B"))
+        >>> assert grid.grid[0, 0] == "�"
+
+        """
         for commands in Payload(contents(data)).records():
             op, size = commands.fields("HI")
             body = Payload(commands.take(size))
@@ -85,13 +118,18 @@ class Frame:
                 for cells in Payload(contents(body.read())).records():
                     col, row, fg, bg, style = cells.fields("HHIIH")
                     value = cells.string()
-                    self.cells.append([col, row, value])
+                    if self.collect:
+                        # Account for the row list, integers and list slot as well as decoded text.
+                        self.charge(192 + sys.getsizeof(value))
+                        self.cells.append([col, row, value])
                     if screen:
-                        screen.write(x + col*w, y + row*h, value or " ")
+                        screen.write(x + col*w, y + row*h, value, cell=True)
             elif op == 5:
                 x, y, font, size, color = body.fields("ffIfI")
                 value = body.string()
-                self.text.append(value)
+                if self.collect:
+                    self.charge(16 + sys.getsizeof(value))
+                    self.text.append(value)
                 if screen:
                     screen.write(x, y, value)
             elif screen and op == 9:
@@ -106,7 +144,9 @@ class Frame:
         bpp = 3 if fmt == 3 else 4
         if fmt not in (1, 2, 3) or stride < w*bpp or len(pixels) != stride*h:
             raise ValueError("invalid raster tile")
-        self.tiles.append([x, y, w, h, fmt, stride])
+        if self.collect:
+            self.charge(352)
+            self.tiles.append([x, y, w, h, fmt, stride])
 
         def sample(i, j):
             offset = j*stride + i*bpp
@@ -124,13 +164,62 @@ class Screen:
         self.width, self.height = width, height
         self.grid = {}
 
-    def write(self, x, y, text):
+    def resize(self):
+        cols, rows = os.get_terminal_size(self.terminal.fileno())
+        if (cols, rows) == (self.cols, self.rows):
+            return
+        old, self.grid = self.grid, {}
+        for (x, y), value in old.items():
+            if value:
+                width = 2 if old.get((x+1, y)) == "" else 1
+                col = x*cols//self.cols
+                if col + width <= cols and rows:
+                    self.put(col, y*rows//self.rows, value, width)
+        self.cols, self.rows = cols, rows
+
+    def put(self, col, row, value, width=1):
+        # An empty continuation cell reserves the second column of a wide glyph.
+        if self.grid.get((col, row)) == "":
+            self.grid.pop((col-1, row))
+        if self.grid.get((col+width, row)) == "":
+            self.grid.pop((col+width, row))
+        self.grid[col, row] = value
+        if width == 2:
+            self.grid[col+1, row] = ""
+
+    def write(self, x, y, text, cell=False):
         col = math.floor(x*self.cols/self.width)
         row = math.floor(y*self.rows/self.height)
-        if 0 <= row < self.rows:
-            for i, char in enumerate(text):
-                if 0 <= col+i < self.cols and char.isprintable():
-                    self.grid[col+i, row] = char
+        if not 0 <= row < self.rows:
+            return
+        if cell and not text and self.grid.get((col, row)) != "":
+            text = " "
+        i = 0
+        while i < len(text) and col < self.cols:
+            start, char = i, text[i]
+            i += 1
+            category = unicodedata.category(char)
+            if category == "Zs":
+                char = " "
+            elif not char.isprintable() or category in ("Mn", "Me"):
+                continue
+            # shortcut: approximate emoji clusters, use a grapheme library for full segmentation.
+            width = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+            while i < len(text):
+                mark = text[i]
+                if mark in ("\ufe0f", "\u20e3") or "\U0001f3fb" <= mark <= "\U0001f3ff":
+                    width = 2
+                elif mark == "\u200d" and i+1 < len(text) and text[i+1].isprintable():
+                    i += 1
+                    width = 2
+                elif unicodedata.category(mark) not in ("Mn", "Me"):
+                    break
+                i += 1
+            if 0 <= col and col + width <= self.cols:
+                # Bound persistent text even when a cluster contains many combining marks.
+                cluster = char + text[start+1:i] if i - start <= 64 else "�" * width
+                self.put(col, row, cluster, width)
+            col += width
 
     def paint(self, x, y, w, h, sample):
         for row in range(self.rows):
@@ -140,9 +229,10 @@ class Screen:
                     i = col*self.width//self.cols - x
                     if 0 <= i < w:
                         r, g, b = sample(i, j)
-                        self.grid[col, row] = f"\033[48;2;{r};{g};{b}m \033[0m"
+                        self.put(col, row, f"\033[48;2;{r};{g};{b}m \033[0m")
 
     def show(self):
+        self.resize()
         rows = ["".join(self.grid.get((x, y), " ") for x in range(self.cols))
                 for y in range(self.rows)]
         print("\033[H" + "\r\n".join(rows), end="", file=self.terminal, flush=True)
@@ -163,12 +253,7 @@ def default_socket_path():
     return os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
 
 
-def connect(args, stack):
-    uri = args.connect
-    if args.stdio or uri == "stdio://":
-        return 0, 1
-    if args.fd is not None:
-        return args.fd, args.fd
+def connect(uri, stack):
     if uri.startswith("tcp://"):
         addr = urlsplit(uri)
         if not addr.hostname or not addr.port or addr.username is not None or addr.path or addr.query or addr.fragment:
@@ -185,13 +270,66 @@ def connect(args, stack):
     return sock.fileno(), sock.fileno()
 
 
+NAVIGATION = {"A": 82, "B": 81, "C": 79, "D": 80, "H": 74, "F": 77,
+              "1~": 74, "2~": 73, "3~": 76, "4~": 77, "5~": 75, "6~": 78,
+              "7~": 74, "8~": 77}
+
+
+def terminal_keys(text, escape, keystroke):
+    r"""Return the pending escape sequence for the next read.
+
+    >>> import runpy
+    >>> v = runpy.run_path("examples/external-viewer/n2t-alt-viewer")
+    >>> keys = []
+    >>> pending = v["terminal_keys"]("\x1b\x1b", "", keys.append)
+    >>> assert keys == [41] and pending == "\x1b"
+    >>> pending = v["terminal_keys"]("\x1b[A", pending, keys.append)
+    >>> assert keys == [41, 41, 82] and not pending
+
+    """
+    for char in text:
+        if char == "\x1b":
+            if escape == "\x1b":
+                keystroke(41)
+            escape = char
+            continue
+        if escape:
+            if escape == "\x1b" and char in "[O":
+                escape += char
+                continue
+            if len(escape) >= 2 and " " <= char <= "?":
+                if len(escape) < 16:
+                    escape += char
+                continue
+            if len(escape) >= 2:
+                keystroke(NAVIGATION.get(escape[2:] + char))
+                escape = ""
+                continue
+            keystroke(41)
+            escape = ""
+        key = {"\n": 40, "\r": 40, "\x7f": 42, "\t": 43, " ": 44}.get(char)
+        if "a" <= char <= "z":
+            key = ord(char) - ord("a") + 4
+        keystroke(key, char)
+    return escape
+
+
 def run(args, reader, writer, terminal, dump, script, connection):
     limit = LIMIT
     role = 3 if args.read_only else 2
     root = None
     locked = fixed = False
     frames = {}
+    dimensions = {}
+    pending = 0
     screen = None
+
+    def discard(target):
+        nonlocal pending
+        frame = frames.pop(target, None)
+        if frame:
+            pending -= frame.size
+        return frame
 
     def send(op, target=0, data=b""):
         if len(data) > limit:
@@ -211,8 +349,8 @@ def run(args, reader, writer, terminal, dump, script, connection):
 
     def receive():
         length, op, flags, target = unpack("<IHHI", read(12))
-        if length > limit or flags & ~8:
-            raise ValueError("oversized message or unsupported flags")
+        if length > limit or flags != (8 if op == COMMIT else 0):
+            raise ValueError("oversized message or invalid flags")
         data = read(length)
         if op == ERROR:
             code, failed = unpack("<iH", data[:6])
@@ -245,13 +383,19 @@ def run(args, reader, writer, terminal, dump, script, connection):
         session = int(args.session)
     else:
         send(LIST)
+        session = None
         for record in Payload(contents(expect(LIST_REPLY))).records():
-            session, = record.fields("I")
+            candidate, = record.fields("I")
             name = record.string()
             record.fields("I")
-            if args.session is None or name == args.session:
+            if args.session is None:
+                session = candidate
                 break
-        else:
+            if name == args.session:
+                if session is not None:
+                    raise ValueError("ambiguous session name, use a numeric ID")
+                session = candidate
+        if session is None:
             raise ValueError("no matching session")
     if not 0 < session < 2**32:
         raise ValueError("invalid session ID")
@@ -263,7 +407,7 @@ def run(args, reader, writer, terminal, dump, script, connection):
             send(op, root, data)
 
     def update():
-        nonlocal root, screen, locked, fixed
+        nonlocal root, screen, locked, fixed, pending
         op, target, data = receive()
         if op == POLICY and target == session:
             locked, policy = unpack("<BB", data)
@@ -275,30 +419,45 @@ def run(args, reader, writer, terminal, dump, script, connection):
                 width, height, scale = unpack("<IIf", data)
             if not target or not width or not height:
                 raise ValueError("invalid surface")
-            if root is None and (not args.surface or target == args.surface):
+            if root is None and (args.surface is None or target == args.surface):
                 root = target
                 event(FOCUS, b"\1")
                 event(RESIZE, pack("<IIf", args.width, args.height, 1))
-            if terminal and target == root:
-                screen = Screen(terminal, width, height)
+            if target != root and not (dump and args.surface is None):
+                return
+            if target not in dimensions and len(dimensions) >= SURFACE_LIMIT:
+                raise ValueError("too many recorded surfaces")
+            if dimensions.get(target) != (width, height):
+                discard(target)
+                dimensions[target] = width, height
+                if terminal and target == root:
+                    screen = Screen(terminal, width, height)
         elif op == DESTROY:
-            frames.pop(target, None)
+            discard(target)
+            dimensions.pop(target, None)
             if target == root:
                 raise EOFError("surface destroyed")
         elif op in (DRAW_LIST, TILE):
-            frame = frames.setdefault(target, Frame())
-            frame.size += len(data)
-            if frame.size > 4 * LIMIT:
-                raise ValueError("uncommitted frame exceeds 64 MiB")
+            if target not in dimensions:
+                return
+            frame = frames.setdefault(target, Frame(bool(dump or script)))
+            pending -= frame.size
+            frame.limit = PENDING_LIMIT - pending
+            frame.charge(len(data))
             render = screen if target == root else None
+            if render:
+                render.resize()
             if op == DRAW_LIST:
                 frame.draw(data, render)
             else:
                 frame.tile(data, render)
+            pending += frame.size
         elif op == COMMIT:
             sequence, = unpack("<Q", data)
             send(ACK, target, pack("<QI", sequence, 2))
-            frame = frames.pop(target, Frame())
+            if target not in dimensions:
+                return
+            frame = discard(target) or Frame()
             if dump:
                 print(json.dumps(dict(connection=connection, session=session, surface=target,
                                       sequence=sequence, text=frame.text, cells=frame.cells,
@@ -363,26 +522,35 @@ def run(args, reader, writer, terminal, dump, script, connection):
                 raise ValueError(f"unknown command {command!r}")
         return False
 
+    def keystroke(key, char=""):
+        if key:
+            event(KEY, pack("<IHB", key, 0, 1))
+        if char and char.isprintable():
+            event(TEXT, blob(char.encode()))
+        if key:
+            event(KEY, pack("<IHB", key, 0, 0))
+
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    escape = ""
     while True:
-        ready = select.select([reader, terminal] if terminal else [reader], [], [])[0]
+        timeout = max(0, deadline - time.monotonic()) if escape else None
+        ready = select.select([reader, terminal] if terminal else [reader], [], [], timeout)[0]
         if reader in ready:
             update()
-        if terminal in ready:
-            for char in decoder.decode(os.read(terminal.fileno(), 4096)):
-                if char == "\x1d":
-                    return False
-                if root is None:
-                    continue
-                key = {"\n": 40, "\r": 40, "\x1b": 41, "\x7f": 42, "\t": 43, " ": 44}.get(char)
-                if "a" <= char <= "z":
-                    key = ord(char) - ord("a") + 4
-                if key:
-                    event(KEY, pack("<IHB", key, 0, 1))
-                if char.isprintable():
-                    event(TEXT, blob(char.encode()))
-                if key:
-                    event(KEY, pack("<IHB", key, 0, 0))
+        if terminal not in ready:
+            if escape and time.monotonic() >= deadline:
+                # Only a lone Escape is a key. Discard incomplete CSI/SS3 sequences.
+                if escape == "\x1b":
+                    keystroke(41)
+                escape = ""
+            continue
+        text, quit_key, _ = decoder.decode(os.read(terminal.fileno(), 4096)).partition("\x1d")
+        if root is not None:
+            escape = terminal_keys(text, escape, keystroke)
+        if quit_key:
+            return False
+        if escape:
+            deadline = time.monotonic() + 0.05
 
 
 def main():
@@ -392,25 +560,51 @@ def main():
     endpoint.add_argument("--connect", "--socket", default="unix://", metavar="URI")
     endpoint.add_argument("--stdio", action="store_true")
     endpoint.add_argument("--fd", type=int)
-    parser.add_argument("--session", help="ID or name (default first listed session)")
-    parser.add_argument("--surface", type=int, default=0)
+    parser.add_argument("--session", help="ID or unique name (default first listed session)")
+    parser.add_argument("--surface", type=int)
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--width", type=int, default=800)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--headless", action="store_true")
-    parser.add_argument("--dump-frames", metavar="FILE")
+    parser.add_argument("--dump-frames", metavar="FILE",
+                        help="record all surfaces or only --surface to a private file")
     parser.add_argument("--script", metavar="FILE")
     args = parser.parse_args()
+    if args.surface is not None and not 0 < args.surface < 2**32:
+        parser.error("--surface must be a positive 32-bit ID")
     if not all(0 < n < 2**32 for n in (args.width, args.height)):
         parser.error("dimensions must be positive 32-bit integers")
+    inherited = ()
+    if args.stdio or args.connect == "stdio://":
+        inherited = (0, 1)
+    elif args.fd is not None:
+        inherited = (args.fd, args.fd)
     with ExitStack() as stack:
         terminal = dump = script = None
         if args.script:
             script = stack.enter_context(open(args.script, encoding="utf-8"))
         if args.dump_frames:
+            def check_recording(fd):
+                if any(os.path.sameopenfile(fd, channel) for channel in inherited):
+                    parser.error("--dump-frames destination carries protocol traffic")
+
+            if args.dump_frames == "/dev/stdout":
+                check_recording(1)
             if script and os.path.exists(args.dump_frames) and os.path.samefile(script.fileno(), args.dump_frames):
                 parser.error("--script and --dump-frames must be different files")
-            dump = stack.enter_context(open(args.dump_frames, "w", encoding="utf-8"))
+            if args.dump_frames == "/dev/stdout" and stat.S_ISFIFO(os.fstat(1).st_mode):
+                dump = sys.stdout
+            else:
+                fd = os.open(args.dump_frames, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                dump = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8"))
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o077):
+                    parser.error("--dump-frames requires a private regular file")
+                if script and os.path.sameopenfile(script.fileno(), fd):
+                    parser.error("--script and --dump-frames must be different files")
+                check_recording(fd)
+                dump.truncate(0)
         if not (args.headless or script or dump):
             fd = os.open("/dev/tty", os.O_RDWR)
             terminal = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8"))
@@ -421,10 +615,10 @@ def main():
         connection = 1
         while True:
             with ExitStack() as transport:
-                reader, writer = connect(args, transport)
+                reader, writer = inherited or connect(args.connect, transport)
                 if not run(args, reader, writer, terminal, dump, script, connection):
                     return
-            if args.stdio or args.connect == "stdio://" or args.fd is not None:
+            if inherited:
                 parser.error("reconnect requires a socket address")
             connection += 1
 

@@ -1,15 +1,20 @@
 # Alt Picker
 
-A Unix desktop plugin for the `picker` and `overview` slots. Copy
-`n2t-alt-picker` to a trusted plugin directory or run it directly with
-Python 3.6+ and the standard library. The executable runs on the destination
-host. A viewer displays its surface. The descriptor offers protocol 1.1 with a 1.0 minimum. Management requires 1.1 and a grant.
+A standalone picker and overview example for a custom Unix host. Run
+`n2t-alt-picker` directly on the destination with Python 3.6+ and the
+standard library. Its descriptor illustrates discovery. The native CLI's
+positional mode and inherited `fd:3,4` provider interface are unsupported.
+The descriptor offers protocol 1.2 with a 1.0 minimum for drawing.
+Session data, previews and management require a private 1.2 desktop UI
+and a separate host-authorized control channel.
 
 ```sh
 ./n2t-alt-picker --n2t-describe
 ./n2t-alt-picker --socket /path/to/n2t.sock
-./n2t-alt-picker --connect unix:///path/to/ui.sock --session 7 \
+./n2t-alt-picker --connect unix:///path/to/ui.sock \
     --control-socket /path/to/desktop.sock --read-only
+./n2t-alt-picker --socket /path/to/ui.sock \
+    --control-socket /path/to/preview.sock --preview
 ```
 
 - `--socket PATH` and `--connect unix://[PATH]` are alternatives.
@@ -18,14 +23,28 @@ host. A viewer displays its surface. The descriptor offers protocol 1.1 with a 1
   empty, Android and Termux look for `n2t.sock` under an absolute `$TMPDIR`,
   then under an existing absolute `$PREFIX/tmp` directory. macOS uses
   `$TMPDIR/n2t.sock`. The final fallback is `/tmp/n2t-UID.sock`.
-- `--session ID` joins an assigned UI room. Omit it to create a room named
-  **Alt Picker**. Attach a viewer to that room to interact.
-- By default one PLUGIN connection requests drawing and management.
-  The current server separates these permissions. Its ordinary socket
-  allows drawing and shows an unavailable message. Use `--control-socket PATH`
-  for a separate, host-authorized PLUGIN channel when provisioned. The picker
-  cannot grant itself access. **Only expose a privileged picker in a private
-  UI room** since anyone able to send it input can request its actions.
+- The UI connection requests only `DRAW_LIST`. On the ordinary server socket,
+  a viewer can discover **Alt Picker** and see the unavailable message.
+  `--session ID` joins an existing room for drawing only. Neither case opens
+  the control socket.
+- For private use, omit `--session`. The host must admit the UI connection
+  with `desktop_ui` bound to an authorized desktop output and scope
+  `--control-socket PATH` to that same desktop. The picker creates its own
+  private room. The layout manager places and focuses its surface, and the
+  output acknowledges the first frame. Only after the server forwards that
+  acknowledgment does the picker open the control channel and request the
+  permitted operations. The picker verifies that both Unix peers have its
+  effective UID. The host must still bind the grants to the same desktop,
+  scope and read-only ceiling and revoke them together.
+- Keep `DESKTOP_LAYOUT` with the host's layout manager. For preview, issue
+  a separate `preview_only` grant bound to the output. For writable use,
+  provide an independently authorized PLUGIN management channel on a
+  distinct private socket. A desktop-bound manager connection requires
+  `DESKTOP_LAYOUT`, which this example does not negotiate. The custom host
+  must enforce desktop scope on the independent grant, including
+  `SESSION_LIST` and `SESSION_MANAGE` for Stop. A forwarded ACK only
+  establishes that the output acknowledged the frame. See the
+  [integration fixture](../../tests/test_m6_2_external.sh).
 - `--read-only` omits launch and management capabilities, blocks mutations
   locally and requests spectator views. The host must enforce its own grants.
 
@@ -42,7 +61,7 @@ no focus or resize to the app. Reopen the picker to preview another session.
 | / | Filter by name, ID or plugin using committed text. Backspace deletes one character. Use arrows while typing. |
 | Enter | Request a session view or launch the selected application |
 | p | Toggle persistence for a managed session |
-| x then y | Stop the identified session for everyone. Any other key cancels. |
+| x then y | Wait for the desktop to acknowledge the confirmation prompt, then press y to stop the identified session for everyone. An early y is ignored. Any other key cancels. |
 | Esc | Clear search, cancel confirmation or dismiss the surface |
 
 Sessions use a watch when granted and poll every three seconds otherwise.
@@ -68,6 +87,7 @@ env = dict(PATH="/usr/bin:/bin", LC_ALL="C")
 d = json.loads(subprocess.check_output([exe, "--n2t-describe"], env=env, timeout=.75))
 assert d == json.loads(subprocess.check_output([exe], env=dict(env, N2T_DESCRIBE="1"), timeout=.75))
 assert (d["schema_version"], d["id"], d["roles"]) == (1, "alt-picker", ["desktop"])
+assert (d["protocol_version"], d["min_protocol"]) == ("1.2", "1.0")
 assert d["provides"] == ["picker", "overview"] and d["arguments"] == []
 assert d["capabilities"]["required"] == ["DRAW_LIST"]
 module = runpy.run_path(exe)

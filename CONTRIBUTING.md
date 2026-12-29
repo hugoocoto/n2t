@@ -32,7 +32,7 @@ make -j4 test
 
 Run the baseline tests, add a focused regression test and rerun the suites after your change. Use native C or C++ for the core, first-party plugins and benchmarks. Examples in `examples/` and optional sidecars in `contrib/` may use any language.
 
-Linux CI builds the core, runs the headless tests and checks the executable ZIP. macOS CI builds the core and runs the portable tests. The Termux job compiles the headless apps and portable tests in an x86_64 container without running them. Run `make test` locally for desktop coverage and `make smoke-picker smoke-ssh-cli` for local and SSH folder launches.
+Linux CI builds the core, runs the headless tests and checks the executable ZIP. macOS CI builds the core and runs the portable tests. The Termux job builds the headless apps and runs the portable tests in an x86_64 container. Run `make test` locally for desktop coverage and `make smoke-picker smoke-ssh-cli` for local and SSH folder launches.
 
 See [Packaging](docs/guide.md#packaging) for release archive contents and manifest requirements. Use the full Git tree for `make docs`, `make smoke`, `make test-bench-native`, the archived codec comparison and `make dist`.
 

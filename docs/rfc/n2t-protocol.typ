@@ -38,10 +38,10 @@ revise this RFC and update the checks in `protocol/tests/check.sh`.
 Version 1.0 covers surfaces, input, composition within a session
 and retained delivery. Version 1.1 adds optional destination-scoped
 catalog, lease, session and continuation operations. Version 1.2
-adds per-viewer desktops, source-specific input, visibility reports
-and GPU links. It supports H.264 for remote viewers and opaque
-RGB8 tiles for remote viewers and spectators. Peers can negotiate
-draw prefixes and SHM_REPLAY even below minor 2.
+adds per-viewer desktops, source-specific input, visibility reports,
+GPU links and terminal automation. It supports H.264 for remote
+viewers and opaque RGB8 tiles for remote viewers and spectators.
+Peers can negotiate draw prefixes and SHM_REPLAY even below minor 2.
 
 Use only negotiated operations within the connection’s grant.
 Plugin installation, shortcut registration and the bundled SDL
@@ -371,6 +371,28 @@ viewer only when the last SET targeted that surface.
     client_id:u32 x:f32 y:f32 color:u32 visible:u8 name:string
 ```
 
+== Managed terminal owner (minor 2) <term-owner>
+
+```
+ 0x0410  TERM_CAPTURE_REQUEST  surface
+    client_id:u32 request_id:u32 lines:u32 scrollback:u8
+ 0x0411  TERM_CAPTURE_REPLY  surface
+    client_id:u32 request_id:u32 text:string
+ 0x0412  TERM_EXIT  surface
+    exit_code:u8 signal:u8
+```
+
+These messages require TERM_AUTOMATION, zero flags and the
+managed terminal's root surface. Only the bound producer that
+owns the root may reply. The server forwards an authorized
+capture request (@capture) with the requester's client_id.
+The owner MUST echo both IDs in TERM_CAPTURE_REPLY.
+
+After its final frame, the owner sends TERM_EXIT once if child
+status is available and waits for the server to echo it before
+disconnecting. A nonzero signal requires exit_code zero. The
+server can defer the echo until it publishes a new launch.
+
 == Publish and Subscribe
 
 ```
@@ -386,11 +408,31 @@ Pub/sub is session-scoped and available to members. Topics are
 case-sensitive UTF-8 names of 1 through 256 octets. A subscription
 such as `cwd.*` matches one nonempty component after the prefix,
 for example `cwd.changed`. The server allows 128 subscriptions
-per client per session. A publication is forwarded once to each
-matching subscriber, excluding the publisher. There is no retained
-publication history or delivery acknowledgment.
+per client per session. The ordinary broker forwards each publication
+once to each matching subscriber, excluding the publisher. It keeps
+no publication history and sends no delivery acknowledgment.
 
-== Catalog and session management (minor 1)
+Managed terminal producers with PUBSUB bypass the broker. The
+server discards `cwd.changed` and accepts only `term.activity`
+with one state octet (0 IDLE, 1 WORKING, 2 ATTENTION, 3 DONE,
+4 ERROR). It retains the current state per launch.
+
+For each visible launch, active SESSION_WATCH clients with
+DESKTOP_LAYOUT and PUBSUB receive changes without subscribing
+to the topic. After a session snapshot they also receive current
+non-IDLE states. The server targets each `term.activity` update
+to the session and sends the 16 launch UUID octets followed by
+the state octet.
+
+Only the current writable desktop manager watching this way may
+publish `term.activity.ack` with zero flags. Echo the session
+target and all 17 payload octets. The session and UUID MUST match
+the visible launch of the focused writer. The echoed state MUST
+match the current state and be ATTENTION, DONE or ERROR. The
+server ignores stale acknowledgments. On a match it sets IDLE
+and forwards the acknowledgment to the focused surface owner.
+
+== Catalog and session management (minor 1 and later)
 
 These operations use global targets and zero flags. Managed
 listing and attachment are separate from SESSION_LIST and
@@ -448,13 +490,21 @@ SESSION_ATTACH.
  0x0620  SESSION_CONTINUE  global
     request_id:u32 revision:u64 launch_id:bytes
     allow_relaunch:u8
+ 0x0621  SESSION_CAPTURE  global
+    request_id:u32 session_id:u32 launch_id:bytes
+    lines:u32 scrollback:u8
+ 0x0622  SESSION_CAPTURE_REPLY  global
+    request_id:u32 text:string
 ```
 
 Record sequences contain no padding or item count. Decode whole
 records until the byte field ends. The argv sequence contains
 text_item records, entries contains catalog_item records and
-sessions contains managed_info records. Each row field contains
-exactly one managed_info. Require progress and exact consumption.
+sessions contains managed_info records. Each row field starts
+with exactly one managed_info. The server MAY append one
+two-octet TERM_EXIT payload (@term-owner) inside the row only
+for an EXITED or EXPIRED SESSION_EVENT when the watcher negotiated
+TERM_AUTOMATION. Require progress and exact consumption.
 Reject invalid UTF-8, NUL, trailing bytes, unknown enum values
 and Boolean values other than zero or one. Preserve all 64 bits
 of revisions, generations and sequences.
@@ -519,6 +569,7 @@ events and out-of-order replies. The following table abbreviates
  RELEASE                             RELEASED
  RENAME, SET_PERSIST, STOP           RESULT
  HISTORY_GET                         HISTORY_REPLY
+ CAPTURE                             CAPTURE_REPLY
 ```
 
 MGMT_ERROR replaces the terminal reply on failure. Match both
@@ -594,6 +645,25 @@ and launch_id. LIVE reattaches only that instance. RELAUNCH
 requires explicit consent and LAUNCH, revalidates the provider
 and returns a new pair. EMPTY carries zero ID and mode and empty
 launch_id and prefix.
+
+=== Terminal capture (minor 2) <capture>
+
+SESSION_CAPTURE requires both TERM_AUTOMATION and SESSION_VIEW.
+The server checks that the session ID and launch UUID identify
+a visible, live managed terminal whose producer negotiated
+TERM_AUTOMATION. Only one capture may be pending per requester.
+
+Set scrollback to zero for the viewport or one for the active
+screen's history and live text. Set lines to zero for all text
+or to N from 1 through 10,000 for the last N lines. The owner
+returns at most 65,536 octets of NUL-free UTF-8 within its
+payload limit, keeping the end of the text if necessary.
+
+The server accepts a reply only from the root owner (@term-owner)
+and matches the client, session and pending request IDs. It
+rechecks visibility before sending SESSION_CAPTURE_REPLY. Return
+DENIED if visibility was lost or LIMIT if the reply exceeds the
+requester's payload limit.
 
 == Desktop presentation and input (minor 2)
 
@@ -857,12 +927,21 @@ CAPABILITIES.
 0x8000000 H264            VIEWER
 0x10000000 RGB8_REPLAY    VIEWER or SPECTATOR
 0x20000000 KEYMAP         VIEWER or PLUGIN
+0x40000000 TERM_AUTOMATION admitted ADMIN or bound term PLUGIN
 ```
 
-At minor zero both peers MUST omit the seven management bits.
+At minor zero both peers MUST omit all eight management bits.
 Below minor two omit DESKTOP_OUTPUT, DESKTOP_LAYOUT, INPUT_CONTEXT,
-VISIBILITY, GPU_LINK and GPU_REPAIR. H264 and RGB8_REPLAY require
-minor two, REMOTE_REPLAY and RASTER_TILE.
+VISIBILITY, GPU_LINK, GPU_REPAIR and TERM_AUTOMATION.
+H264 and RGB8_REPLAY require minor two, REMOTE_REPLAY and
+RASTER_TILE.
+
+On the management channel TERM_AUTOMATION requires a verified
+ADMIN grant that includes both TERM_AUTOMATION and SESSION_VIEW
+and is not preview-only. Negotiating SESSION_VIEW is required
+for capture, but a watcher may receive exit status without it.
+On the producer channel only a PLUGIN bound to a managed `term`
+launch can negotiate TERM_AUTOMATION.
 
 GPU_LINK requires SHM and excludes REMOTE_REPLAY. It also requires
 VISIBILITY and GPU_REPAIR for a PLUGIN or SHM_REPLAY for a VIEWER.
@@ -1076,11 +1155,21 @@ commit, including a raster replay still being written. Geometry
 and title can precede the first commit. A surface with no commit
 can be attached without consuming credit.
 
-A commit becomes eligible for acknowledgment once queued.
-FRAME_ACK.sequence acknowledges all outstanding commits through
-the named sent sequence. A repeated sequence acknowledges a
-pending same-sequence repair once its commit is queued. Otherwise
-repeating the last acknowledged sequence changes only the window.
+The server matches FRAME_ACK.sequence to the first outstanding
+commit with that sequence and releases credit through that commit.
+If none matches, repeating the last acknowledged sequence changes
+only the window.
+
+A window update sent before a repair arrives can reach the server
+after it queues the same sequence again. FRAME_ACK has no field
+to distinguish that update from an ACK of the repair. A match
+alone cannot confirm receipt of the repair.
+
+To avoid releasing credit early, set the window in the video ACK.
+If that window is zero, repeat the sequence once to resume with
+positive credit. Once the video ACK or resume grants credit, the
+viewer MUST wait for the next commit on that stream before sending
+another ACK. Apply any same-sequence repair before acknowledging it.
 
 Each ACK replaces the absolute window with max_in_flight. The
 server tracks at most 64 outstanding commits per attachment.
@@ -1364,10 +1453,19 @@ for transport setup and outer framing.
 == Unix Socket and Shared Memory
 
 The reference server, SDK, GUI, bridge and CLI use
-n2t_default_socket_path(). Lua mirrors its selection. Append
-n2t.sock to nonempty XDG_RUNTIME_DIR or, if absent or empty on
-macOS, to nonempty TMPDIR. Otherwise use `/tmp/n2t-<uid>.sock`.
+n2t_default_socket_path(). Use nonempty
+XDG_RUNTIME_DIR first. If absent or empty, macOS uses nonempty
+TMPDIR. Android and Termux try an absolute TMPDIR, then an
+existing absolute PREFIX/tmp directory. Append n2t.sock to the
+selected directory. Otherwise use `/tmp/n2t-<uid>.sock`.
 Reject paths that cannot fit sun_path including the trailing NUL.
+
+LuaSocket cannot verify peer credentials. The Lua binding uses the
+same directory selection but skips the shared `/tmp/n2t-<uid>.sock`
+fallback. Automatic discovery requires an absolute directory owned
+by the caller with mode `0700`, trusted ancestors and a socket owned
+by the caller. Set `XDG_RUNTIME_DIR` for both endpoints or pass a
+trusted path explicitly to `connect_unix(path)` to bypass discovery.
 
 The server binds the filesystem socket with a restrictive
 umask. Under S1, the server admits a Unix peer only if its UID
@@ -1704,6 +1802,11 @@ Read-only access cannot authorize a writer, pin, detach, stop,
 launch, rename or access to a writer history slot. Revoke by
 disabling delivery, dropping queued data and closing the channel.
 A new grant requires a new handshake.
+
+Terminal capture (@capture) can disclose commands and output
+outside the visible viewport. Grant TERM_AUTOMATION only to
+callers trusted to read that history. A read-only ADMIN grant
+can authorize capture without a writer lease.
 
 Spectators and read-only viewer attachments cannot inject
 owner input, focus or resize, or access the session clipboard.
