@@ -542,14 +542,16 @@ static void tile(app a, unsigned seq, unsigned x)
     step(a.c);
 }
 
-static int advance;
+static struct timespec preview_clock;
+static bool preview_clock_frozen;
 int __real_clock_gettime(clockid_t, struct timespec *);
 int __wrap_clock_gettime(clockid_t id, struct timespec *t)
 {
-    int rc = __real_clock_gettime(id, t);
-    if (!rc && id == CLOCK_MONOTONIC)
-        t->tv_sec += advance;
-    return rc;
+    if (preview_clock_frozen && id == CLOCK_MONOTONIC) {
+        *t = preview_clock;
+        return 0;
+    }
+    return __real_clock_gettime(id, t);
 }
 
 static int catalog(void *ctx, bool refresh, n2t_string priority, uint64_t *generation,
@@ -638,12 +640,31 @@ static void legacy_preview(desktop *d, app card)
     DECODE(error);
     assert(m.failed_opcode == N2T_OP_POINTER_EVENT);
     assert(!read_frame(picker, &h, &p, &len));
-    size_t filled = block_output(picker);
-    OK(n2t_client_session_attach(picker, d->temporary, true));
-    step(picker);
-    n2t_server_revoke(server, 61);
-    unblock_output(picker, filled);
-    assert(!read_frame(picker, &h, &p, &len));
+    for (int revoke = 0; revoke < 2; ++revoke) {
+        size_t filled = revoke ? block_output(picker) : 0;
+        OK(n2t_client_session_list(picker));
+        if (revoke)
+            OK(n2t_client_session_attach(picker, d->temporary, true));
+        step(picker);
+        if (revoke) {
+            n2t_server_revoke(server, 61);
+            unblock_output(picker, filled);
+        }
+        assert(read_frame(picker, &h, &p, &len) && h.opcode == N2T_OP_SESSION_LIST_REPLY);
+        n2t_session_list_reply list;
+        assert(n2t_decode_session_list_reply(&list, p, len) == (int)len);
+        bool raw = false, managed = false;
+        while (list.sessions.len) {
+            n2t_session_info row;
+            int n = n2t_decode_session_info(&row, list.sessions.data, list.sessions.len);
+            assert(n > 0);
+            raw |= row.session_id == card.session;
+            managed |= row.session_id == d->temporary;
+            list.sessions.data += n;
+            list.sessions.len -= n;
+        }
+        assert(raw && managed == !revoke && !read_frame(picker, &h, &p, &len));
+    }
 }
 
 static void launch_target(desktop *d)
@@ -670,12 +691,14 @@ static void preview_expiry(desktop *d, app card)
     n2t_desktop_placement preview = place(d, (app){.root = d->preview_root,
                                                   .session = d->temporary}, PREVIEW, 0, 100);
     layout(d, &preview, 1, 0, true, 0);
+    OK(__real_clock_gettime(CLOCK_MONOTONIC, &preview_clock));
+    preview_clock_frozen = true;
     n2t_server_revoke(server, 60);
     snapshot(d);
     output(d);
     assert(d->temporary && d->expiring && d->expires_in == 30 && d->layers == 1 && !d->focus);
     legacy_preview(d, card);
-    advance = 29;
+    preview_clock.tv_sec += 29;
     snapshot(d);
     output(d);
     assert(d->temporary && d->expiring && d->expires_in == 1 && d->layers == 1);
@@ -685,15 +708,27 @@ static void preview_expiry(desktop *d, app card)
             OK(n2t_client_desktop_output_size(d->out, &(n2t_desktop_output_size){900 + j, 600, 1}));
         output(d);
     }
-    advance = 30;
-    for (int i = 0; i < 5; i++)
-        OK(n2t_server_step(server, 20));
-    for (int i = 0; i < 100 && d->placements; i++)
-        manager(d);
-    assert(!d->placements);
-    snapshot(d);
+    preview_clock.tv_sec++;
     output(d);
-    assert(!d->temporary && !d->generation[d->preview_root] && !d->layers);
+    assert(!d->layers); /* The preview expires at 30 seconds even if reaping takes longer. */
+    for (int i = 0; i < 100; i++) {
+        if (d->placements)
+            manager(d);
+        else
+            snapshot(d);
+        output(d);
+        if (!d->placements && !d->temporary)
+            break;
+        /* Give the child CPU time and advance the next nonblocking reap deadline. */
+        usleep(20000);
+        preview_clock.tv_nsec += 20000000;
+        if (preview_clock.tv_nsec >= 1000000000) {
+            preview_clock.tv_nsec -= 1000000000;
+            preview_clock.tv_sec++;
+        }
+    }
+    assert(!d->placements && !d->temporary && !d->generation[d->preview_root] && !d->layers);
+    preview_clock_frozen = false;
 }
 
 static void start_server(void)
@@ -984,6 +1019,7 @@ static void stop_confirmation(const char *dir, bool picker)
             execl("./n2t-commands", "n2t-commands", "--context", "picker", "--fd", producer,
                   "--manager-fd", manager, "--target", id, "--launch-id", uuid, (char *)NULL);
         }
+        perror(picker ? "./n2t-picker" : "./n2t-commands");
         _exit(127);
     }
     n2t_transport_destroy(ui);

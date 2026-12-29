@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
 #include "n2t_frame.h"
+#include "n2t_keymap.h"
 #include "n2t_server.h"
 #include <assert.h>
 #include <errno.h>
@@ -378,14 +379,18 @@ static void integration(const char *dir, uint32_t *previous, uint8_t stale[16])
     assert(receive(c, N2T_OP_CATALOG_REPLY).catalog_reply.generation == 1);
     SEND(c, session_watch, 2, 1);
     assert(!receive(c, N2T_OP_SESSION_SNAPSHOT).session_snapshot.sessions.len);
-    for (int i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
         SEND(c, session_launch, 3 + i * 10, 1, STR("demo"), {i ? "y" : "x", 1}, {0}, STR("/"), 0, 0,
              0, 1, 30);
         SEND(c, session_list_managed, 10 + i * 10);
         assert(!receive(c, N2T_OP_SESSION_SNAPSHOT).session_snapshot.sessions.len);
         n2t_mgmt_error error = receive(c, N2T_OP_MGMT_ERROR).mgmt_error;
+        assert(error.request_id == 3 + i * 10 && error.failed_opcode == N2T_OP_SESSION_LAUNCH);
         assert(error.code == N2T_MGMT_CODE_EARLY_EXIT);
-        assert(error.message.len == 10 && !memcmp(error.message.data, "first line", 10));
+        /* Exact match excludes both "first line" and any appended child stderr. */
+        static const char message[] = "Provider exited during startup";
+        assert(error.message.len == sizeof message - 1 &&
+               !memcmp(error.message.data, message, sizeof message - 1));
     }
     SEND(c, session_launch, 21, 1, STR("demo"), STR("live"), {0}, STR("/"), 0, 0, 0, 1, 30);
     n2t_session_view_reply view = receive(c, N2T_OP_SESSION_VIEW_REPLY).session_view_reply;
@@ -567,31 +572,75 @@ static void failed_admissions(const char *dir)
     n2t_server_destroy(s);
 }
 
-static void continuation_modes(void)
+static n2t_client *handshake_reply(n2t_transport **peer, uint16_t role, uint16_t minor,
+                                   uint64_t caps, uint32_t limit, int expected)
 {
-    n2t_transport *a, *b;
-    OK(n2t_transport_socketpair(&a, &b));
+    n2t_transport *b;
+    OK(n2t_transport_socketpair(peer, &b));
     n2t_client *c = n2t_client_from_transport(b);
-    uint64_t caps = N2T_CAP_SESSION_HISTORY | N2T_CAP_SESSION_VIEW;
-    uint8_t bytes[256], row[128], uuid[16] = {[6] = 0x40, [8] = 0x80}, token[24] = {1};
+    uint8_t bytes[256];
     n2t_frame_writer w;
     OK(n2t_frame_writer_init(&w, 256));
-    n2t_hello_ack ack = {N2T_MAGIC_U32, 1, 1, caps, N2T_CLIENT_ROLE_ADMIN, 1};
+    n2t_hello_ack ack = {N2T_MAGIC_U32, N2T_VERSION_MAJOR, minor, caps, role, 1};
     int n = n2t_encode_hello_ack(bytes, sizeof bytes, &ack);
     assert(n > 0);
     OK(n2t_frame_writer_append(&w, N2T_OP_HELLO_ACK, 0, 0, bytes, n));
-    n = n2t_encode_capabilities(bytes, sizeof bytes, &(n2t_capabilities){caps, 256});
+    n = n2t_encode_capabilities(bytes, sizeof bytes, &(n2t_capabilities){caps, limit});
     assert(n > 0);
     OK(n2t_frame_writer_append(&w, N2T_OP_CAPABILITIES, 0, 0, bytes, n));
-    assert(n2t_transport_write(a, w.buf.data, w.buf.len) == (ssize_t)w.buf.len);
+    assert(n2t_transport_write(*peer, w.buf.data, w.buf.len) == (ssize_t)w.buf.len);
     n2t_frame_writer_free(&w);
-    OK(n2t_client_handshake(c, ack.role, caps, "continue"));
+    assert(n2t_client_handshake(c, role, caps, "test") == expected);
+    return c;
+}
+
+static void handshake_limits(void)
+{
+    const uint64_t watch = N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH | N2T_CAP_TERM_AUTOMATION;
+    static const unsigned keymap = N2T_LAYOUT_BYTES + 4;
+    const struct {
+        uint16_t role, minor;
+        uint64_t caps;
+        uint32_t limit;
+        int expected;
+    } cases[] = {
+        {N2T_CLIENT_ROLE_ADMIN, 2, watch, 256, 0},
+        {N2T_CLIENT_ROLE_ADMIN, 1, watch, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, watch, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_SPECTATOR, 2, watch, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_ADMIN, 2, N2T_CAP_KEYMAP, keymap, -EPROTO},
+        {N2T_CLIENT_ROLE_ADMIN, 2, N2T_CAP_SCROLL_GESTURES, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_ADMIN, 2, N2T_CAP_REMOTE_REPLAY, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_PLUGIN, 2, N2T_CAP_REMOTE_REPLAY, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, N2T_CAP_DRAW_ZSTD | N2T_CAP_DRAW_LIST, 256, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, N2T_CAP_DRAW_ZSTD | N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD, 256, 0},
+        {N2T_CLIENT_ROLE_SPECTATOR, 2, N2T_CAP_KEYMAP, keymap, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, N2T_CAP_KEYMAP, keymap - 1, -EPROTO},
+        {N2T_CLIENT_ROLE_VIEWER, 2, N2T_CAP_KEYMAP, keymap, 0},
+        {N2T_CLIENT_ROLE_PLUGIN, 2, N2T_CAP_KEYMAP, keymap, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        n2t_transport *peer;
+        n2t_client *c = handshake_reply(&peer, cases[i].role, cases[i].minor, cases[i].caps,
+                                        cases[i].limit, cases[i].expected);
+        n2t_client_destroy(c);
+        n2t_transport_destroy(peer);
+    }
+}
+
+static void continuation_modes(void)
+{
+    n2t_transport *a;
+    n2t_client *c = handshake_reply(&a, N2T_CLIENT_ROLE_ADMIN, 1,
+                                    N2T_CAP_SESSION_HISTORY | N2T_CAP_SESSION_VIEW, 256, 0);
+    uint8_t bytes[256], row[128], uuid[16] = {[6] = 0x40, [8] = 0x80}, token[24] = {1};
     int size = n2t_encode_managed_info(row, sizeof row, &(n2t_managed_info){
         .session_id = 1, .launch_id = {uuid, 16}, .name = STR("test"), .plugin_id = STR("demo")});
     assert(size > 0);
     for (unsigned mode = 0; mode <= N2T_VIEW_MODE_PREVIEW; mode++) {
         SEND(c, session_continue, mode + 1, 1, {uuid, 16}, 0);
-        n = n2t_encode_session_view_reply(bytes + 12, sizeof bytes - 12, &(n2t_session_view_reply){
+        int n = n2t_encode_session_view_reply(bytes + 12, sizeof bytes - 12, &(n2t_session_view_reply){
             mode + 1, {row, size}, mode, {token, mode ? 24 : 0}, 0, {0}});
         assert(n > 0);
         n2t_header h = {n, N2T_OP_SESSION_VIEW_REPLY, 0, 0};
@@ -613,6 +662,7 @@ int main(int argc, char **argv)
     assert(argc == 2);
     alarm(30);
     failed_admissions(argv[1]);
+    handshake_limits();
     continuation_modes();
     n2t_server_config cfg;
     OK(n2t_server_config_defaults(&cfg));

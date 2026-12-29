@@ -117,6 +117,7 @@ static int relay(n2t_transport *socket)
         if (stopping) return 0;
     }
     if (rc < 0) return rc;
+    if (!n2t_transport_same_user(socket)) return -EACCES;
     int in_flags = fcntl(STDIN_FILENO, F_GETFL);
     if (in_flags < 0) return -errno;
     int out_flags = fcntl(STDOUT_FILENO, F_GETFL);
@@ -148,7 +149,7 @@ int n2t_bridge_run(const char *path)
     n2t_transport *socket = n2t_transport_unix_connect(path);
     int rc = socket ? relay(socket) : -errno;
     if (rc < 0) fprintf(stderr, "n2t bridge: %s: %s\n", path, strerror(-rc));
-    if (socket) n2t_transport_destroy(socket);
+    n2t_transport_destroy(socket);
     return stopping ? 128 + stopping : rc < 0;
 }
 

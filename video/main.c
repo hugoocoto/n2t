@@ -121,10 +121,9 @@ static int init(struct session *s, struct video_job j)
             c->bit_rate = c->rc_max_rate = 12000000;
             c->rc_buffer_size = 3000000;
             int nv = s->backend == NVIDIA;
-            if (nv && s->packed) {
+            if (s->packed) {
                 c->pix_fmt = packed_format(j.format);
-                if (c->pix_fmt == AV_PIX_FMT_NONE || av_opt_set(c->priv_data, "rgb_mode", "yuv420", 0) < 0)
-                    return 0;
+                if (av_opt_set(c->priv_data, "rgb_mode", "yuv420", 0) < 0) return 0;
                 /* avcodec_open2 checks the encoder's supported pixel formats. */
             }
             const char *params = "scenecut=0:repeat-headers=1";
@@ -253,9 +252,9 @@ static unsigned process(struct session *s, struct video_job j, uint8_t *map, AVF
         unsigned format = cpu->format == AV_PIX_FMT_NV12 ? N2T_VIDEO_NV12 :
                           cpu->format == AV_PIX_FMT_YUV420P || cpu->format == AV_PIX_FMT_YUVJ420P ? N2T_VIDEO_IYUV : 0;
         unsigned request = map[VIDEO_BACKEND_OFFSET] ^ VIDEO_REQUEST;
-        int cs = yuv_colorspace(out);
-        if (j.format == N2T_PIXEL_FORMAT_RGBA8 && !(request & ~VIDEO_FORMATS) &&
-            (request & format) && cs >= 0) {
+        if (j.format == N2T_PIXEL_FORMAT_RGBA8 && !(request & ~VIDEO_FORMATS) && (request & format)) {
+            int cs = yuv_colorspace(out);
+            if (cs < 0) return 0;
             int bytes = w * h * 3 / 2;
             if (av_image_copy_to_buffer(map, bytes, (const uint8_t *const *)cpu->data, cpu->linesize,
                                         cpu->format, w, h, 1) != bytes) return 0;

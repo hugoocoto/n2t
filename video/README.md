@@ -71,8 +71,7 @@ Only the executable is needed on a matching host with unzip, the usual launcher
 tools and system display libraries. Use it at both ends for video negotiation.
 The server and SDL viewer start their sibling helper automatically. Each helper
 loads its own libraries from `runtime/video`. GPU drivers and libc come from
-the host. Software encoding works without a GPU. The helper is internal and
-has no standalone CLI.
+the host. Software encoding works without a GPU.
 
 For development, `make n2t-video` installs regular helper files beside
 `build/n2t`, `build/n2t-server`, `build/n2t-gui` and the staged viewer

@@ -116,10 +116,13 @@ local function prepare(s)
         local entries, prefix = draw and s.draw_commands or messages, draw and "DRAW" or "OP"
         local seen = {}
         for _,e in ipairs(entries) do
-            local code = tonumber(e.opcode)
-            assert(e.name:match(upper) and tostring(e.opcode):match("^0[xX]%x+$") or
-                   (e.name:match(upper) and tostring(e.opcode):match("^%d+$")))
+            local literal = tostring(e.opcode)
+            local decimal = literal:match("^%d+$")
+            assert(e.name:match(upper) and (decimal or literal:match("^0[xX]%x+$")))
+            assert(decimal or #literal:match("^0[xX]0*(%x*)$")<=4,"oversized opcode "..e.name)
+            local code = tonumber(literal)
             assert(code>=0 and code<=65535 and not seen[code],"duplicate or invalid opcode "..e.name)
+            if decimal then e.opcode = code end -- Leading zeroes denote octal in C.
             seen[code] = true
             claim("N2T_"..prefix.."_"..e.name)
             if not draw then assert(e.target and not e.target:find("%*/")) end

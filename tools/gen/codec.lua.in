@@ -68,10 +68,10 @@ Client.__index = Client
 function p.client(sock)
     return setmetatable({sock=sock,max_payload_len=p.MAX_PAYLOAD_LEN},Client)
 end
-local function command_line(command)
+local function command_line(command,err)
     local f=assert(io.popen(command))
-    local line=assert(f:read())
-    assert(f:close())
+    local line=f:read()
+    assert(f:close() and line,err or "no command output")
     return line
 end
 local function fallback_dir(system)
@@ -87,6 +87,30 @@ local function fallback_dir(system)
         end
     end
 end
+-- LuaSocket has no peer credentials. A sticky shared directory cannot protect
+-- the socket name between server shutdown and connect.
+local function check_default_socket(dir)
+    local hint="set XDG_RUNTIME_DIR to a private directory you own (mode 0700) for both server and client"..
+        " or pass a trusted socket path to connect_unix(path)"
+    assert(dir and dir:sub(1,1)=="/" and not dir:find("\n"),hint)
+    local uid=assert(command_line("id -u"):match("^%d+$"))
+    local function quote(file) return "'"..file:gsub("'","'\\''").."'" end
+    local function check_file(file,conditions,err)
+        assert(command_line("find "..quote(file).." -prune "..conditions.." -print",err)==file,err)
+    end
+    dir=command_line("cd -P "..quote(dir).." && pwd -P",hint)
+    local parent=""
+    for part in dir:gmatch("/[^/]+") do
+        parent=parent..part
+        if parent==dir then break end
+        check_file(parent,"-type d \\( -user "..uid.." -o -user 0 \\) "..
+            "\\( -perm -1000 -o ! -perm -0020 ! -perm -0002 \\)",hint)
+    end
+    check_file(dir,"-type d -user "..uid.." -perm 0700",hint)
+    local path=dir.."/n2t.sock"
+    check_file(path,"-type s -user "..uid,"missing or untrusted default socket: "..path)
+    return path
+end
 function p.connect_unix(path)
     local system
     if not path then
@@ -95,8 +119,7 @@ function p.connect_unix(path)
             system=command_line("uname -s")
             root=fallback_dir(system)
         end
-        if root and root~="" then path=root:gsub("/?$","/").."n2t.sock"
-        else path="/tmp/n2t-"..command_line("id -u")..".sock" end
+        path=check_default_socket(root)
     end
     if #path>=104 then
         system=system or command_line("uname -s")
@@ -110,26 +133,192 @@ function p.connect_tcp(host,port)
     return p.client(assert(require("socket").connect(host,port)))
 end
 function Client:close() self.sock:close() end
+local cap=p.cap
+local management=cap.CATALOG|cap.SESSION_LIST|cap.SESSION_WATCH|cap.SESSION_VIEW|cap.SESSION_LAUNCH
+    |cap.SESSION_MANAGE|cap.SESSION_HISTORY|cap.TERM_AUTOMATION
+local restricted=management|cap.DESKTOP_LAYOUT|cap.DESKTOP_OUTPUT
+local required_caps={
+    text_editing=cap.INPUT_CONTEXT,
+    keymap=cap.KEYMAP,visibility_event=cap.VISIBILITY,input_source=cap.INPUT_CONTEXT,
+    h264_frame=cap.H264,h264_failed=cap.H264,
+    term_capture_request=cap.TERM_AUTOMATION,term_capture_reply=cap.TERM_AUTOMATION,
+    term_exit=cap.TERM_AUTOMATION,session_capture=cap.TERM_AUTOMATION|cap.SESSION_VIEW,
+    session_capture_reply=cap.TERM_AUTOMATION|cap.SESSION_VIEW,
+    catalog_list=cap.CATALOG,catalog_refresh=cap.CATALOG,catalog_reply=cap.CATALOG,
+    session_list_managed=cap.SESSION_LIST,session_snapshot=cap.SESSION_LIST,
+    session_watch=cap.SESSION_WATCH,session_event=cap.SESSION_WATCH,
+    session_launch=cap.SESSION_LAUNCH,session_attach_managed=cap.SESSION_VIEW,
+    session_renew=cap.SESSION_VIEW,session_view_reply=cap.SESSION_VIEW,
+    session_release=cap.SESSION_VIEW,session_released=cap.SESSION_VIEW,
+    session_rename=cap.SESSION_MANAGE,session_set_persist=cap.SESSION_MANAGE,
+    session_stop=cap.SESSION_MANAGE,session_result=cap.SESSION_MANAGE,
+    session_history_get=cap.SESSION_HISTORY,session_history_reply=cap.SESSION_HISTORY,
+    session_continue=cap.SESSION_HISTORY|cap.SESSION_VIEW,
+    desktop_output_size=cap.DESKTOP_OUTPUT,desktop_scene=cap.DESKTOP_OUTPUT,
+    desktop_input=cap.DESKTOP_OUTPUT,desktop_set_layout=cap.DESKTOP_LAYOUT,
+    desktop_place=cap.DESKTOP_LAYOUT,desktop_set_focus=cap.DESKTOP_LAYOUT,
+    desktop_clear_overlay=cap.DESKTOP_LAYOUT,desktop_result=cap.DESKTOP_LAYOUT,
+    desktop_event=cap.DESKTOP_LAYOUT
+}
+local function frame_flags(self,name,target,sending)
+    assert(name~="shm_attach" and name~="shm_damage" and name~="shm_release"
+        and name~="gpu_link" and name~="gpu_ready" and name~="gpu_retired","unsupported frame")
+    local caps,mask=self.caps or 0,required_caps[name] or 0
+    if sending and (name=="event_subscribe" or name=="event_unsubscribe") then
+        assert(caps&restricted==0,"broker unavailable on this channel")
+    elseif name=="event_publish" then
+        if caps&cap.DESKTOP_LAYOUT~=0 then mask=cap.PUBSUB|cap.SESSION_WATCH
+        elseif self.role==p.client_role.PLUGIN and caps&cap.TERM_AUTOMATION~=0 then mask=cap.PUBSUB end
+    end
+    assert(caps&mask==mask,"unnegotiated frame")
+    if name=="h264_frame" or name=="h264_failed" then
+        assert(target and target~=0 and sending==(name=="h264_failed"),"invalid video frame")
+    elseif name=="desktop_input" or name=="session_launch" or name=="session_release" then
+        assert(sending and (target or 0)==0,"invalid request")
+    elseif name=="keymap" or name=="scroll_event" or name=="visibility_event"
+        or name=="input_source" or name=="text_editing" then
+        assert(target and target~=0,"missing surface")
+    end
+    return name=="frame_commit" and p.flag.END_OF_FRAME or 0
+end
+local function finite(x) return math.abs(x)<math.huge end
+local function check_scroll(caps,m)
+    assert(finite(m.dx) and finite(m.dy),"invalid scroll delta")
+    local s,flags=p.scroll,m.modifiers & ~15
+    if flags==0 then return end
+    assert(caps&cap.SCROLL_GESTURES~=0,"unnegotiated scroll gesture")
+    if flags&s.FINGER~=0 then
+        assert(flags & ~(s.FINGER|s.STOP_X|s.STOP_Y)==0
+            and (m.dx~=0 or m.dy~=0 or flags~=s.FINGER),"invalid finger scroll")
+    else
+        assert(m.dx==0 and m.modifiers&p.modifier.CTRL~=0 and (flags==s.PINCH_UPDATE
+            or m.dy==0 and (flags==s.PINCH_BEGIN or flags==s.PINCH_END)),"invalid pinch")
+    end
+end
+local function check_keymap(levels)
+    assert(#levels==49*16,"invalid keymap length")
+    local base=false
+    for i=1,#levels,4 do
+        local code=string.unpack("<I4",levels,i)
+        if code~=0 then
+            assert(code>=32 and (code<127 or code>=160) and (code<0xd800 or code>0xdfff)
+                and code<=0x10ffff,"invalid keymap symbol")
+            if i%16==1 then base=true end
+        end
+    end
+    assert(base,"missing base symbol")
+end
+local checked_input={scroll_event=true,keymap=true,key_event=true,pointer_event=true}
+local function check_input(caps,kind,m)
+    if kind=="desktop_input" then
+        kind=messages[m.kind]
+        assert(checked_input[kind] or kind=="focus_event" or kind=="text_input"
+            or kind=="text_editing" or kind=="clipboard_set","invalid desktop input")
+        m=p.unpack(kind=="scroll_event" and "desktop_scroll" or kind,m.body)
+        if kind=="scroll_event" then
+            assert(finite(m.x) and finite(m.y),"invalid scroll position")
+        elseif kind=="pointer_event" then
+            local a=p.pointer_action
+            local button=m.action==a.PRESS or m.action==a.RELEASE
+            assert(m.action<=a.LEAVE and finite(m.x) and finite(m.y),"invalid pointer event")
+            assert(button and m.button>=1 and m.button<=32 or not button and m.button==0,"invalid pointer button")
+        end
+    end
+    if kind=="scroll_event" then
+        check_scroll(caps,m)
+    elseif kind=="keymap" then
+        assert(caps&cap.KEYMAP~=0,"unnegotiated keymap")
+        check_keymap(m.levels)
+    elseif m.modifiers then
+        assert(m.modifiers<=15,"invalid modifiers")
+    end
+end
 function Client:send_flags(name,target,flags,...)
     local r=assert(records[name])
-    assert(r[1] and not r[2] and name~="shm_attach" and flags&p.flag.HAS_FD==0,"unsupported frame")
-    if name=="frame_commit" then flags=flags|p.flag.END_OF_FRAME end
+    local required=frame_flags(self,name,target,true)
+    if name=="h264_failed" then assert((...)~=0,"invalid video sequence") end
+    assert(r[1] and not r[2] and (flags==0 or flags==required),"unsupported frame")
     local data=p.pack(name,...)
     assert(#data<=self.max_payload_len,"peer limit")
-    assert(self.sock:send(p.pack("header",#data,r[1],flags,target or 0)..data))
+    -- Check the wire values after integer conversion and f32 rounding.
+    local caps=self.caps or 0
+    if name=="event_publish" and caps&restricted~=0 then
+        assert(self.role==p.client_role.PLUGIN and (tonumber(target) or 0)~=0,"invalid publisher")
+        local m=p.unpack(name,data)
+        if caps&restricted==cap.TERM_AUTOMATION then
+            -- Older terminals also send cwd.changed, which the server discards.
+            assert(m.topic=="cwd.changed" or m.topic=="term.activity" and #m.payload==1
+                and m.payload:byte()<=4,"invalid terminal activity")
+        else
+            assert(caps&(cap.DESKTOP_LAYOUT|cap.DESKTOP_OUTPUT|cap.TERM_AUTOMATION)==cap.DESKTOP_LAYOUT
+                and m.topic=="term.activity.ack" and #m.payload==17,"invalid activity acknowledgment")
+        end
+    elseif name=="session_launch" then
+        local m=p.unpack(name,data)
+        assert(m.mode<=p.view_mode.SPECTATOR and m.persistent<=1 and
+            (m.mode~=p.view_mode.NONE or m.persistent==1 and caps&cap.SESSION_MANAGE~=0),"invalid launch")
+    elseif name=="session_release" then
+        local m=p.unpack(name,data)
+        assert(m.reason<=p.release_reason.LOST and m.save_history<=1 and m.deferred<=1
+            and (m.reason~=p.release_reason.DETACH or caps&cap.SESSION_MANAGE~=0)
+            and (m.save_history==0 or caps&cap.SESSION_HISTORY~=0),"invalid release")
+    elseif name=="desktop_input" or checked_input[name] then
+        check_input(caps,name,p.unpack(name,data))
+    end
+    assert(self.sock:send(p.pack("header",#data,r[1],required,target or 0)..data))
 end
 function Client:send(name,target,...) self:send_flags(name,target,0,...) end
 function Client:recv()
-    local data,err=self.sock:receive(p.HEADER_SIZE)
-    if not data and err=="closed" then return nil end
+    local data,err,partial=self.sock:receive(p.HEADER_SIZE)
+    if not data and err=="closed" then
+        assert(not self.video_target,"missing video commit")
+        assert(not partial or #partial==0,"truncated header")
+        return nil
+    end
     local h=p.unpack("header",assert(data,err))
-    assert(h.flags&p.flag.HAS_FD==0 and h.payload_len<=self.max_payload_len,"unsupported frame")
     local name=assert(messages[h.opcode],"unknown message")
+    assert(h.flags==frame_flags(self,name,h.target_id,false) and h.payload_len<=self.max_payload_len,"unsupported frame")
     local body=h.payload_len==0 and "" or assert(self.sock:receive(h.payload_len))
-    return name,p.unpack(name,body),h
+    local msg=p.unpack(name,body)
+    if self.video_target then
+        assert(name=="frame_commit" and h.target_id==self.video_target
+            and msg.sequence==self.video_sequence,"invalid video commit")
+        self.video_target,self.video_sequence=nil,nil
+    elseif name=="h264_frame" then
+        assert(msg.sequence~=0 and #msg.packet>0,"invalid video frame")
+        self.video_target,self.video_sequence=h.target_id,msg.sequence
+    elseif checked_input[name] then
+        check_input(self.caps or 0,name,msg)
+    elseif name=="raster_tile" and msg.format==p.pixel_format.RGB8 then
+        assert((self.caps or 0)&cap.RGB8_REPLAY~=0,"unnegotiated RGB8 replay")
+    elseif name=="session_event" then
+        local _,pos=p.unpack_from("managed_info",msg.row)
+        if pos<=#msg.row then
+            assert(self.caps&cap.TERM_AUTOMATION~=0 and
+                (msg.change==p.session_change.EXITED or msg.change==p.session_change.EXPIRED),
+                "unexpected exit status")
+            local status=p.unpack("term_exit",msg.row:sub(pos))
+            assert(status.signal==0 or status.exit_code==0,"invalid exit status")
+        end
+    end
+    return name,msg,h
 end
 function Client:handshake(role,caps,name)
-    caps=caps & ~p.cap.SHM
+    local c,r=p.cap,p.client_role
+    assert(role>=r.PLUGIN and role<=r.ADMIN,"invalid role")
+    local plugin=c.INPUT_CONTEXT|c.VISIBILITY|c.DESKTOP_LAYOUT
+    local replay=c.REMOTE_REPLAY|c.RASTER_TILE
+    local render=c.DRAW_LIST|c.RASTER_TILE|c.COMPOSE
+    caps=caps & ~(c.SHM|c.SHM_REPLAY|c.GPU_LINK|c.GPU_REPAIR|c.LZ4|c.ZSTD|c.DRAW_ZSTD|c.ZSTD_PREFIX)
+    if role~=r.PLUGIN then caps=caps & ~plugin end
+    if role~=r.VIEWER and role~=r.SPECTATOR then caps=caps & ~(c.DESKTOP_OUTPUT|c.REMOTE_REPLAY) end
+    if role~=r.VIEWER then caps=caps & ~c.H264 end
+    if caps&replay~=replay then caps=caps & ~(c.H264|c.RGB8_REPLAY) end
+    if role~=r.VIEWER and role~=r.PLUGIN then caps=caps & ~c.KEYMAP end
+    if role==r.ADMIN then caps=caps & ~c.SCROLL_GESTURES end
+    if role~=r.ADMIN and role~=r.PLUGIN then
+        caps=caps & ~(c.CATALOG|c.SESSION_MANAGE|c.SESSION_LAUNCH|c.TERM_AUTOMATION)
+    end
     self:send("hello",0,p.MAGIC_U32,p.VERSION_MAJOR,p.VERSION_MINOR,caps,role,name)
     local function reply(expected)
         local kind,msg,h=self:recv()
@@ -138,12 +327,25 @@ function Client:handshake(role,caps,name)
     end
     local ack=reply("hello_ack")
     assert(ack.client_id~=0 and ack.major==p.VERSION_MAJOR and ack.minor<=p.VERSION_MINOR
-        and ack.caps & ~caps==0 and ack.role>=1 and ack.role<=4,"invalid hello_ack")
-    self.client_id,self.role,self.caps=ack.client_id,ack.role,ack.caps
-    self:send("capabilities",0,self.caps,p.MAX_PAYLOAD_LEN)
+        and ack.caps & ~caps==0 and ack.role==role,"invalid hello_ack")
+    caps=ack.caps
+    local minor2=plugin|c.DESKTOP_OUTPUT|c.H264|c.RGB8_REPLAY|c.TERM_AUTOMATION
+    assert((ack.minor>=1 or caps&management==0) and (ack.minor>=2 or caps&minor2==0)
+        and (caps&c.SESSION_WATCH==0 or caps&c.SESSION_LIST~=0)
+        and (caps&c.SESSION_LAUNCH==0 or caps&c.SESSION_VIEW~=0)
+        and (caps&c.DESKTOP_OUTPUT==0 or caps&render==render)
+        and (caps&(c.H264|c.RGB8_REPLAY)==0 or caps&replay==replay),"invalid hello_ack")
+    self:send("capabilities",0,caps,p.MAX_PAYLOAD_LEN)
     local peer=reply("capabilities")
-    assert(peer.caps==self.caps and peer.max_payload_len>=10,"invalid capabilities")
-    self.max_payload_len=math.min(p.MAX_PAYLOAD_LEN,peer.max_payload_len)
+    local limit=math.min(p.MAX_PAYLOAD_LEN,peer.max_payload_len)
+    assert(peer.caps==caps and limit>=10
+        and (caps&c.INPUT_CONTEXT==0 or limit>=14)
+        and (caps&c.POINTER_SOURCE==0 or limit>=21)
+        and (caps&management==0 or limit>=256)
+        and (caps&c.KEYMAP==0 or limit>=4+49*16)
+        and (caps&(c.DESKTOP_OUTPUT|c.DESKTOP_LAYOUT)==0 or limit>=65536),"invalid capabilities")
+    self.client_id,self.role,self.caps=ack.client_id,role,caps
+    self.max_payload_len=limit
     return ack
 end
 return p

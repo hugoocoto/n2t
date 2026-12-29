@@ -188,7 +188,10 @@ n2t_client *n2t_client_connect_unix(const char *path)
         if (rc < 0) return failure(NULL, rc);
         path = buf;
     }
-    return adopt(n2t_transport_unix_connect(path));
+    n2t_client *c = adopt(n2t_transport_unix_connect(path));
+    if (c && !n2t_transport_same_user(c->transport))
+        return failure(c, -EACCES);
+    return c;
 }
 
 n2t_client *n2t_client_connect_ssh(const char *host, const char *remote_cmd)
@@ -568,7 +571,6 @@ static int read_some(n2t_client *c, size_t need)
 int n2t_client_step(n2t_client *c, int timeout_ms)
 {
     if (!c) return -EINVAL;
-    if (c->write_error) return c->write_error;
     int64_t end = deadline(timeout_ms);
     size_t need;
     int frame = buffered(c, &need);
@@ -1082,6 +1084,10 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
     if (!c || !name || role < N2T_CLIENT_ROLE_PLUGIN || role > N2T_CLIENT_ROLE_ADMIN)
         return -EINVAL;
     if (c->info.client_id) return -EALREADY;
+    if (role == N2T_CLIENT_ROLE_ADMIN)
+        caps &= ~(uint64_t)N2T_CAP_SCROLL_GESTURES;
+    if (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR)
+        caps &= ~(uint64_t)(N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD_PREFIX);
     if (!c->local) caps &= ~(uint64_t)N2T_CAP_SHM;
     if ((caps & N2T_CAP_SHM_REPLAY) &&
         (!(caps & N2T_CAP_SHM) || (caps & N2T_CAP_REMOTE_REPLAY) || c->ws || c->encrypted ||
@@ -1104,8 +1110,11 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
         caps &= ~(uint64_t)N2T_CAP_GPU_LINK;
     if (role != N2T_CLIENT_ROLE_PLUGIN || !(caps & N2T_CAP_GPU_LINK))
         caps &= ~(uint64_t)N2T_CAP_GPU_REPAIR;
-    if (role == N2T_CLIENT_ROLE_SPECTATOR)
-        caps &= ~(uint64_t)(N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_LAUNCH | N2T_CAP_CATALOG);
+    if (role != N2T_CLIENT_ROLE_ADMIN && role != N2T_CLIENT_ROLE_PLUGIN)
+        caps &= ~(uint64_t)(N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_LAUNCH | N2T_CAP_CATALOG |
+                            N2T_CAP_TERM_AUTOMATION);
+    if (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_PLUGIN)
+        caps &= ~(uint64_t)N2T_CAP_KEYMAP;
     int64_t end = deadline(SETUP_MS);
     int rc = hello(c, role, caps, name);
     const uint8_t *data;
@@ -1121,16 +1130,16 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
         ((ack.caps & N2T_CAP_GPU_REPAIR) && !(ack.caps & N2T_CAP_GPU_LINK)) ||
         ((ack.caps & N2T_CAP_GPU_LINK) && (ack.caps & gpu_base) != gpu_base) ||
         ((ack.caps & N2T_CAP_SHM_REPLAY) && !(ack.caps & N2T_CAP_SHM)) ||
-        ((ack.caps & N2T_CAP_ZSTD_PREFIX) &&
-         ((ack.caps & draw_zstd) != draw_zstd ||
-          (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR))) ||
+        ((ack.caps & (N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD_PREFIX)) &&
+         (ack.caps & draw_zstd) != draw_zstd) ||
         ((ack.caps & N2T_CAP_DESKTOP_OUTPUT) &&
          ((role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
           (ack.caps & render) != render)) ||
         ((ack.caps & (N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY | N2T_CAP_DESKTOP_LAYOUT)) &&
          role != N2T_CLIENT_ROLE_PLUGIN) ||
         (ack.minor < 2 && (ack.caps & (N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DESKTOP_LAYOUT |
-                                      N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY | N2T_CAP_GPU_LINK))) ||
+                                      N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY | N2T_CAP_GPU_LINK |
+                                      N2T_CAP_TERM_AUTOMATION))) ||
         (!ack.minor && (ack.caps & N2T_MANAGEMENT_CAPS)) ||
         ((ack.caps & N2T_CAP_SESSION_WATCH) && !(ack.caps & N2T_CAP_SESSION_LIST)) ||
         ((ack.caps & N2T_CAP_SESSION_LAUNCH) && !(ack.caps & N2T_CAP_SESSION_VIEW)) ||
@@ -1149,6 +1158,7 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
         ((ack.caps & (N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DESKTOP_LAYOUT)) &&
          peer.max_payload_len < 65536) ||
         ((ack.caps & N2T_CAP_INPUT_CONTEXT) && peer.max_payload_len < 14) ||
+        ((ack.caps & N2T_CAP_KEYMAP) && peer.max_payload_len < N2T_LAYOUT_BYTES + 4) ||
         ((ack.caps & N2T_CAP_POINTER_SOURCE) && peer.max_payload_len < PRESENCE_MIN_BYTES))
         return -EPROTO;
     c->info.minor = ack.minor;
@@ -1481,7 +1491,9 @@ int n2t_client_set_share_policy(n2t_client *c, uint32_t id, bool read_only,
 
 int n2t_client_send_cursor_presence(n2t_client *c, uint32_t id, const n2t_cursor_presence *presence)
 {
-    SEND(cursor_presence, CURSOR_PRESENCE, id, 0, presence);
+    if (!c || !id || !presence) return -EINVAL;
+    /* The server derives presence from n2t_client_send_pointer(). */
+    return -ENOTSUP;
 }
 
 int n2t_client_event_subscribe(n2t_client *c, uint32_t id, const char *topic)

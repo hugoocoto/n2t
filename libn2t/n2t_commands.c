@@ -114,7 +114,7 @@ typedef struct {
 typedef struct {
     uint64_t serial;
     const command *repeat;
-    bool pass;
+    bool pass, release_only;
 } press;
 struct n2t_commands {
     char *host;
@@ -632,11 +632,17 @@ static size_t conflicts(n2t_commands *r, bool suffix, const char *context, colli
             if (b->denied || b->suffix != suffix || b->cmd == a->cmd || a->chord.key != b->chord.key ||
                 ((a->chord.mods ^ b->chord.mods) & ~mods))
                 continue;
-            a->conflict = b->conflict = true;
-            n2t_chord event = {a->chord.key, a->chord.mods | b->chord.mods};
-            if (seen[event.key][event.mods]) continue;
-            seen[event.key][event.mods] = true;
-            out[count++] = (collision){context, event, suffix};
+            /* An overlap at a binding's required mask covers all its optional modifiers. */
+            unsigned required = a->chord.mods | b->chord.mods;
+            if (required == a->chord.mods) a->conflict = true;
+            if (required == b->chord.mods) b->conflict = true;
+            for (unsigned mask = required; mask <= (required | mods); mask++) {
+                n2t_chord event = {a->chord.key, mask};
+                if (seen[event.key][mask] || !matches(a, event, mods) || !matches(b, event, mods))
+                    continue;
+                seen[event.key][mask] = true;
+                out[count++] = (collision){context, event, suffix};
+            }
         }
     }
     return count;
@@ -843,7 +849,8 @@ static n2t_command_result down(n2t_commands *r, n2t_command_event e, press *p)
                 if (b->usage != e.usage || key.mods != b->chord.mods) continue;
             } else if (!matches(b, key, optional_mods(r, suffix)))
                 continue;
-            if (b->denied || b->conflict) {
+            /* Even a fully covered suffix can make this event ambiguous. */
+            if (b->denied || (!suffix && b->conflict)) {
                 blocked = true;
                 continue;
             }
@@ -857,7 +864,14 @@ static n2t_command_result down(n2t_commands *r, n2t_command_event e, press *p)
         }
         if (match) {
             if (is_stop(match->defaults.id)) {
-                cancel(r);
+                reset_prompt(r);
+                memset(r->released, 0, sizeof r->released);
+                /* The app still needs key-ups, but not stale text or repeats. */
+                for (unsigned i = 0; i < 256; i++) {
+                    press *held = &r->held[i];
+                    bool release = held->pass || held->release_only;
+                    *held = (press){.serial = held->serial, .release_only = release};
+                }
                 r->stop = match;
                 return result(N2T_CMD_PROMPT, match, r);
             }
@@ -927,8 +941,8 @@ n2t_command_result n2t_commands_event(n2t_commands *r, n2t_command_event e)
     }
     if (!p) return consume;
     if (e.type == N2T_CMD_UP) {
-        bool passed = p->pass && !r->stop;
-        if (passed) r->released[r->next_release++ % 256] = e.serial;
+        bool passed = p->pass || p->release_only;
+        if (p->pass) r->released[r->next_release++ % 256] = e.serial;
         *p = (press){0};
         return passed ? pass : consume;
     }

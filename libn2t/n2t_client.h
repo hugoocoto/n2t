@@ -47,9 +47,10 @@ uint64_t n2t_client_received_bytes(const n2t_client *c);
 /* Negative errno on failure. Timeouts in milliseconds, negative = infinite.
  * flush returns 0 when drained, -EAGAIN on timeout. step services both
  * directions until a frame is available (1) or timeout (0). Drain frames
- * with poll_frame after step. If a peer closes during a write, step can
- * deliver a final readable frame before the next step or flush reports
- * the write error. poll_frame returns 1 or 0 without doing I/O. Negotiated
+ * with poll_frame after step. After a write fails with -EPIPE or -ECONNRESET,
+ * successive steps can drain available complete frames before reporting the
+ * saved error. flush reports it immediately. poll_frame returns 1 or 0
+ * without doing I/O. Negotiated
  * Zstd DRAW_LIST frames are returned with original lengths and flags. Payload
  * borrows storage until next step/poll/destroy. Caller owns any returned fd
  * (-1 if absent). For external polling, watch write_fd only while want_write.
@@ -142,6 +143,8 @@ int n2t_client_compose_embed(n2t_client *c, uint32_t parent, const n2t_compose_e
 int n2t_client_compose_remove(n2t_client *c, uint32_t parent, uint32_t child);
 int n2t_client_set_share_policy(n2t_client *c, uint32_t session, bool read_only,
                                 enum n2t_resize_policy policy);
+/* Compatibility only. Valid calls return -ENOTSUP. The server derives
+ * cursor presence from events sent with n2t_client_send_pointer(). */
 int n2t_client_send_cursor_presence(n2t_client *c, uint32_t surface,
                                     const n2t_cursor_presence *presence);
 int n2t_client_event_subscribe(n2t_client *c, uint32_t session, const char *topic);

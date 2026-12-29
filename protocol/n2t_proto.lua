@@ -7,20 +7,20 @@ local p = {
     MAX_PAYLOAD_LEN = 16777216,
     HEADER_SIZE = 12,
     DRAW_HEADER_SIZE = 6,
-    client_role = {
+    ["client_role"] = {
         PLUGIN = 1,
         VIEWER = 2,
         SPECTATOR = 3,
         ADMIN = 4,
     },
-    flag = {
+    ["flag"] = {
         COMPRESSED_LZ4 = 1,
         COMPRESSED_ZSTD = 2,
         HAS_FD = 4,
         END_OF_FRAME = 8,
         ZSTD_PREFIX = 16,
     },
-    cap = {
+    ["cap"] = {
         LZ4 = 1,
         ZSTD = 2,
         SHM = 4,
@@ -53,35 +53,35 @@ local p = {
         KEYMAP = 536870912,
         TERM_AUTOMATION = 1073741824,
     },
-    pixel_format = {
+    ["pixel_format"] = {
         RGBA8 = 1,
         BGRA8 = 2,
         RGB8 = 3,
     },
-    resize_policy = {
+    ["resize_policy"] = {
         ACTIVE_CLIENT = 0,
         MIN = 1,
         FIXED_SCALED = 2,
     },
-    key_action = {
+    ["key_action"] = {
         RELEASE = 0,
         PRESS = 1,
         REPEAT = 2,
     },
-    pointer_action = {
+    ["pointer_action"] = {
         MOVE = 0,
         PRESS = 1,
         RELEASE = 2,
         ENTER = 3,
         LEAVE = 4,
     },
-    modifier = {
+    ["modifier"] = {
         SHIFT = 1,
         CTRL = 2,
         ALT = 4,
         SUPER = 8,
     },
-    scroll = {
+    ["scroll"] = {
         FINGER = 16,
         STOP_X = 32,
         STOP_Y = 64,
@@ -89,13 +89,13 @@ local p = {
         PINCH_UPDATE = 256,
         PINCH_END = 512,
     },
-    cell_style = {
+    ["cell_style"] = {
         BOLD = 1,
         ITALIC = 2,
         UNDERLINE = 4,
         STRIKETHROUGH = 8,
     },
-    mgmt_code = {
+    ["mgmt_code"] = {
         UNSUPPORTED = 1,
         DENIED = 2,
         NOT_FOUND = 3,
@@ -116,7 +116,7 @@ local p = {
         LIMIT = 18,
         INTERNAL = 19,
     },
-    catalog_state = {
+    ["catalog_state"] = {
         SELECTED = 0,
         CONFLICT = 1,
         OVERRIDDEN = 2,
@@ -125,23 +125,23 @@ local p = {
         RESERVED = 5,
         DEFERRED = 6,
     },
-    view_mode = {
+    ["view_mode"] = {
         NONE = 0,
         WRITER = 1,
         SPECTATOR = 2,
         PREVIEW = 3,
     },
-    persist_action = {
+    ["persist_action"] = {
         PIN = 0,
         UNPIN = 1,
         TOGGLE = 2,
     },
-    release_reason = {
+    ["release_reason"] = {
         CLOSE = 0,
         DETACH = 1,
         LOST = 2,
     },
-    session_change = {
+    ["session_change"] = {
         CREATED = 0,
         UPDATED = 1,
         RENAMED = 2,
@@ -149,24 +149,24 @@ local p = {
         EXITED = 4,
         EXPIRED = 5,
     },
-    end_reason = {
+    ["end_reason"] = {
         NONE = 0,
         CLOSED = 1,
         STOPPED = 2,
         APP_EXIT = 3,
         TIMEOUT = 4,
     },
-    history_kind = {
+    ["history_kind"] = {
         EMPTY = 0,
         LIVE = 1,
         RELAUNCH = 2,
     },
-    history_result = {
+    ["history_result"] = {
         UNCHANGED = 0,
         SAVED = 1,
         SUPERSEDED = 2,
     },
-    opcode = {
+    ["opcode"] = {
         HELLO = 0x0001,
         HELLO_ACK = 0x0002,
         PING = 0x0003,
@@ -252,7 +252,7 @@ local p = {
         INPUT_SOURCE = 0x070a,
         TEXT_EDITING = 0x070b,
     },
-    draw_opcode = {
+    ["draw_opcode"] = {
         FILL_RECT = 0x01,
         ROUNDED_RECT = 0x02,
         LINE = 0x03,
@@ -265,111 +265,111 @@ local p = {
     },
 }
 local records = {
-    header = {nil, false, "payload_len:u32 opcode:u16 flags:u16 target_id:u32"},
-    draw_header = {nil, false, "opcode:u16 body_len:u32"},
-    session_info = {nil, false, "session_id:u32 name:string clients:u32"},
-    cell = {nil, false, "col:u16 row:u16 fg:u32 bg:u32 style:u16 grapheme:string"},
-    text_item = {nil, false, "value:string"},
-    catalog_item = {nil, false, "plugin_id:string tier:string origin:string metadata_source:string state:u16 diagnostic:string descriptor:string"},
-    managed_info = {nil, false, "session_id:u32 launch_id:bytes name:string plugin_id:string persistent:u8 viewers:u32 writers:u32 expiring:u8 expires_in:u32 managed:u8"},
-    desktop_placement = {nil, false, "id:u32 session_id:u32 launch_id:bytes surface_id:u32 generation:u64 dst_x:i32 dst_y:i32 dst_w:u32 dst_h:u32 clip_x:i32 clip_y:i32 clip_w:u32 clip_h:u32 mode:u16 fit:u8 overlay:u8 modal:u8"},
-    desktop_source = {nil, false, "session_id:u32 launch_id:bytes surface_id:u32 generation:u64 parent_id:u32"},
-    desktop_layer = {nil, false, "placement_id:u32 root_stream_id:u32 content_x:i32 content_y:i32 content_w:u32 content_h:u32 visible_x:i32 visible_y:i32 visible_w:u32 visible_h:u32"},
-    desktop_node = {nil, false, "stream_id:u32 generation:u64 parent_stream_id:u32 x:i32 y:i32 w:u32 h:u32 width:u32 height:u32 scale:f32"},
-    desktop_scroll = {nil, false, "x:f32 y:f32 dx:f32 dy:f32 modifiers:u16"},
-    hello = {p.opcode.HELLO, false, "magic:u32 major:u16 minor:u16 caps:u64 role:u8 name:string"},
-    hello_ack = {p.opcode.HELLO_ACK, false, "magic:u32 major:u16 minor:u16 caps:u64 role:u8 client_id:u32"},
-    ping = {p.opcode.PING, false, "nonce:u64"},
-    pong = {p.opcode.PONG, false, "nonce:u64"},
-    error = {p.opcode.ERROR, false, "code:i32 failed_opcode:u16 message:string"},
-    capabilities = {p.opcode.CAPABILITIES, false, "caps:u64 max_payload_len:u32"},
-    session_create = {p.opcode.SESSION_CREATE, false, "session_id:u32 name:string"},
-    session_list = {p.opcode.SESSION_LIST, false, ""},
-    session_list_reply = {p.opcode.SESSION_LIST_REPLY, false, "sessions:bytes"},
-    session_attach = {p.opcode.SESSION_ATTACH, false, "read_only:u8"},
-    session_detach = {p.opcode.SESSION_DETACH, false, ""},
-    surface_create = {p.opcode.SURFACE_CREATE, false, "surface_id:u32 width:u32 height:u32 scale:f32"},
-    surface_destroy = {p.opcode.SURFACE_DESTROY, false, ""},
-    surface_configure = {p.opcode.SURFACE_CONFIGURE, false, "width:u32 height:u32 scale:f32"},
-    surface_title = {p.opcode.SURFACE_TITLE, false, "title:string"},
-    surface_attach = {p.opcode.SURFACE_ATTACH, false, ""},
-    surface_detach = {p.opcode.SURFACE_DETACH, false, ""},
-    draw_list = {p.opcode.DRAW_LIST, false, "commands:bytes"},
-    raster_tile = {p.opcode.RASTER_TILE, false, "x:i32 y:i32 w:u32 h:u32 format:u16 stride:u32 pixels:bytes"},
-    shm_attach = {p.opcode.SHM_ATTACH, false, "buffer_id:u32 offset:u64 size:u64 width:u32 height:u32 stride:u32 format:u16"},
-    frame_commit = {p.opcode.FRAME_COMMIT, false, "sequence:u64"},
-    frame_ack = {p.opcode.FRAME_ACK, false, "sequence:u64 max_in_flight:u32"},
-    shm_damage = {p.opcode.SHM_DAMAGE, false, "buffer_id:u32 x:i32 y:i32 w:u32 h:u32 sequence:u64"},
-    shm_release = {p.opcode.SHM_RELEASE, false, "buffer_id:u32"},
-    gpu_link = {p.opcode.GPU_LINK, false, "link_id:u32"},
-    gpu_ready = {p.opcode.GPU_READY, false, "link_id:u32"},
-    gpu_retired = {p.opcode.GPU_RETIRED, false, "link_id:u32"},
-    h264_frame = {p.opcode.H264_FRAME, false, "sequence:u64 base_sequence:u64 width:u32 height:u32 packet:bytes"},
-    h264_failed = {p.opcode.H264_FAILED, false, "sequence:u64 width:u32 height:u32"},
-    keymap = {p.opcode.KEYMAP, false, "levels:bytes"},
-    key_event = {p.opcode.KEY_EVENT, false, "hid_usage:u32 modifiers:u16 action:u8"},
-    text_input = {p.opcode.TEXT_INPUT, false, "text:string"},
-    pointer_event = {p.opcode.POINTER_EVENT, false, "x:f32 y:f32 button:u16 action:u8 modifiers:u16"},
-    scroll_event = {p.opcode.SCROLL_EVENT, false, "dx:f32 dy:f32 modifiers:u16"},
-    resize_event = {p.opcode.RESIZE_EVENT, false, "width:u32 height:u32 scale:f32"},
-    focus_event = {p.opcode.FOCUS_EVENT, false, "focused:u8"},
-    clipboard_set = {p.opcode.CLIPBOARD_SET, false, "mime:string data:bytes"},
-    clipboard_get = {p.opcode.CLIPBOARD_GET, false, "mime:string"},
-    clipboard_data = {p.opcode.CLIPBOARD_DATA, false, "mime:string data:bytes"},
-    visibility_event = {p.opcode.VISIBILITY_EVENT, false, "visible:u8"},
-    compose_embed = {p.opcode.COMPOSE_EMBED, false, "child_id:u32 x:i32 y:i32 w:u32 h:u32 z:i16"},
-    compose_remove = {p.opcode.COMPOSE_REMOVE, false, "child_id:u32"},
-    share_policy = {p.opcode.SHARE_POLICY, false, "read_only:u8 resize_policy:u8"},
-    cursor_presence = {p.opcode.CURSOR_PRESENCE, false, "client_id:u32 x:f32 y:f32 color:u32 visible:u8 name:string"},
-    event_subscribe = {p.opcode.EVENT_SUBSCRIBE, false, "topic:string"},
-    event_unsubscribe = {p.opcode.EVENT_UNSUBSCRIBE, false, "topic:string"},
-    event_publish = {p.opcode.EVENT_PUBLISH, false, "topic:string payload:bytes"},
-    term_capture_request = {p.opcode.TERM_CAPTURE_REQUEST, false, "client_id:u32 request_id:u32 lines:u32 scrollback:u8"},
-    term_capture_reply = {p.opcode.TERM_CAPTURE_REPLY, false, "client_id:u32 request_id:u32 text:string"},
-    term_exit = {p.opcode.TERM_EXIT, false, "exit_code:u8 signal:u8"},
-    session_capture = {p.opcode.SESSION_CAPTURE, false, "request_id:u32 session_id:u32 launch_id:bytes lines:u32 scrollback:u8"},
-    session_capture_reply = {p.opcode.SESSION_CAPTURE_REPLY, false, "request_id:u32 text:string"},
-    mgmt_error = {p.opcode.MGMT_ERROR, false, "request_id:u32 failed_opcode:u16 code:u16 message:string"},
-    catalog_list = {p.opcode.CATALOG_LIST, false, "request_id:u32 generation:u64 offset:u32 priority_id:string"},
-    catalog_refresh = {p.opcode.CATALOG_REFRESH, false, "request_id:u32"},
-    catalog_reply = {p.opcode.CATALOG_REPLY, false, "request_id:u32 generation:u64 next_offset:u32 entries:bytes"},
-    session_launch = {p.opcode.SESSION_LAUNCH, false, "request_id:u32 generation:u64 plugin_id:string name:string argv:bytes cwd:string cols:u16 rows:u16 persistent:u8 mode:u16 grace_seconds:u32"},
-    session_list_managed = {p.opcode.SESSION_LIST_MANAGED, false, "request_id:u32"},
-    session_watch = {p.opcode.SESSION_WATCH, false, "request_id:u32 enable:u8"},
-    session_snapshot = {p.opcode.SESSION_SNAPSHOT, false, "request_id:u32 sessions:bytes"},
-    session_event = {p.opcode.SESSION_EVENT, false, "watch_id:u32 sequence:u64 change:u16 reason:u16 row:bytes"},
-    session_attach_managed = {p.opcode.SESSION_ATTACH_MANAGED, false, "request_id:u32 session_id:u32 launch_id:bytes mode:u16"},
-    session_renew = {p.opcode.SESSION_RENEW, false, "request_id:u32 session_id:u32 launch_id:bytes lease:bytes mode:u16"},
-    session_view_reply = {p.opcode.SESSION_VIEW_REPLY, false, "request_id:u32 row:bytes mode:u16 lease:bytes ttl_seconds:u32 prefix:string"},
-    session_release = {p.opcode.SESSION_RELEASE, false, "request_id:u32 session_id:u32 launch_id:bytes lease:bytes reason:u16 save_history:u8 prefix:string deferred:u8"},
-    session_released = {p.opcode.SESSION_RELEASED, false, "request_id:u32 persistent:u8 ended:u8 history:u16"},
-    session_rename = {p.opcode.SESSION_RENAME, false, "request_id:u32 session_id:u32 launch_id:bytes name:string"},
-    session_set_persist = {p.opcode.SESSION_SET_PERSIST, false, "request_id:u32 session_id:u32 launch_id:bytes action:u16"},
-    session_stop = {p.opcode.SESSION_STOP, false, "request_id:u32 session_id:u32 launch_id:bytes"},
-    session_result = {p.opcode.SESSION_RESULT, false, "request_id:u32 row:bytes"},
-    session_history_get = {p.opcode.SESSION_HISTORY_GET, false, "request_id:u32"},
-    session_history_reply = {p.opcode.SESSION_HISTORY_REPLY, false, "request_id:u32 revision:u64 kind:u16 session_id:u32 launch_id:bytes mode:u16 prefix:string"},
-    session_continue = {p.opcode.SESSION_CONTINUE, false, "request_id:u32 revision:u64 launch_id:bytes allow_relaunch:u8"},
-    desktop_output_size = {p.opcode.DESKTOP_OUTPUT_SIZE, false, "width:u32 height:u32 scale:f32"},
-    desktop_set_layout = {p.opcode.DESKTOP_SET_LAYOUT, false, "request_id:u32 expected_revision:u64 focus_on_press:u8 placement_id:u32 surface_id:u32 generation:u64 stack:bytes"},
-    desktop_place = {p.opcode.DESKTOP_PLACE, false, "request_id:u32 expected_revision:u64 index:u32 id:u32 session_id:u32 launch_id:bytes surface_id:u32 generation:u64 dst_x:i32 dst_y:i32 dst_w:u32 dst_h:u32 clip_x:i32 clip_y:i32 clip_w:u32 clip_h:u32 mode:u16 fit:u8 overlay:u8 modal:u8"},
-    desktop_set_focus = {p.opcode.DESKTOP_SET_FOCUS, false, "request_id:u32 expected_revision:u64 placement_id:u32 surface_id:u32 generation:u64"},
-    desktop_clear_overlay = {p.opcode.DESKTOP_CLEAR_OVERLAY, false, "request_id:u32 expected_revision:u64 id:u32 placement_id:u32 surface_id:u32 generation:u64"},
-    desktop_result = {p.opcode.DESKTOP_RESULT, false, "request_id:u32 revision:u64"},
-    desktop_event = {p.opcode.DESKTOP_EVENT, false, "desktop_id:u64 revision:u64 input_epoch:u64 width:u32 height:u32 scale:f32 focused:u8 read_only:u8 focus_on_press:u8 placement_id:u32 surface_id:u32 generation:u64 stack:bytes sources:bytes"},
-    desktop_scene = {p.opcode.DESKTOP_SCENE, false, "revision:u64 input_epoch:u64 width:u32 height:u32 scale:f32 layers:bytes nodes:bytes"},
-    desktop_input = {p.opcode.DESKTOP_INPUT, false, "revision:u64 input_epoch:u64 kind:u16 body:bytes"},
-    input_source = {p.opcode.INPUT_SOURCE, false, "viewer_id:u32 epoch:u64 kind:u16"},
-    text_editing = {p.opcode.TEXT_EDITING, false, "text:string start:u32 length:u32"},
-    draw_fill_rect = {p.draw_opcode.FILL_RECT, true, "x:i32 y:i32 w:u32 h:u32 color:u32"},
-    draw_rounded_rect = {p.draw_opcode.ROUNDED_RECT, true, "x:i32 y:i32 w:u32 h:u32 radius:f32 color:u32"},
-    draw_line = {p.draw_opcode.LINE, true, "x1:f32 y1:f32 x2:f32 y2:f32 width:f32 color:u32"},
-    draw_cell_grid_delta = {p.draw_opcode.CELL_GRID_DELTA, true, "x:i32 y:i32 cell_w:u16 cell_h:u16 cells:bytes"},
-    draw_text_run = {p.draw_opcode.TEXT_RUN, true, "x:f32 y:f32 font_id:u32 size:f32 color:u32 text:string"},
-    draw_blit_surface = {p.draw_opcode.BLIT_SURFACE, true, "source_id:u32 src_x:i32 src_y:i32 x:i32 y:i32 w:u32 h:u32"},
-    draw_clip_push = {p.draw_opcode.CLIP_PUSH, true, "x:i32 y:i32 w:u32 h:u32"},
-    draw_clip_pop = {p.draw_opcode.CLIP_POP, true, ""},
-    draw_clear = {p.draw_opcode.CLEAR, true, "color:u32"},
+    ["header"] = {nil, false, "payload_len:u32 opcode:u16 flags:u16 target_id:u32"},
+    ["draw_header"] = {nil, false, "opcode:u16 body_len:u32"},
+    ["session_info"] = {nil, false, "session_id:u32 name:string clients:u32"},
+    ["cell"] = {nil, false, "col:u16 row:u16 fg:u32 bg:u32 style:u16 grapheme:string"},
+    ["text_item"] = {nil, false, "value:string"},
+    ["catalog_item"] = {nil, false, "plugin_id:string tier:string origin:string metadata_source:string state:u16 diagnostic:string descriptor:string"},
+    ["managed_info"] = {nil, false, "session_id:u32 launch_id:bytes name:string plugin_id:string persistent:u8 viewers:u32 writers:u32 expiring:u8 expires_in:u32 managed:u8"},
+    ["desktop_placement"] = {nil, false, "id:u32 session_id:u32 launch_id:bytes surface_id:u32 generation:u64 dst_x:i32 dst_y:i32 dst_w:u32 dst_h:u32 clip_x:i32 clip_y:i32 clip_w:u32 clip_h:u32 mode:u16 fit:u8 overlay:u8 modal:u8"},
+    ["desktop_source"] = {nil, false, "session_id:u32 launch_id:bytes surface_id:u32 generation:u64 parent_id:u32"},
+    ["desktop_layer"] = {nil, false, "placement_id:u32 root_stream_id:u32 content_x:i32 content_y:i32 content_w:u32 content_h:u32 visible_x:i32 visible_y:i32 visible_w:u32 visible_h:u32"},
+    ["desktop_node"] = {nil, false, "stream_id:u32 generation:u64 parent_stream_id:u32 x:i32 y:i32 w:u32 h:u32 width:u32 height:u32 scale:f32"},
+    ["desktop_scroll"] = {nil, false, "x:f32 y:f32 dx:f32 dy:f32 modifiers:u16"},
+    ["hello"] = {p.opcode.HELLO, false, "magic:u32 major:u16 minor:u16 caps:u64 role:u8 name:string"},
+    ["hello_ack"] = {p.opcode.HELLO_ACK, false, "magic:u32 major:u16 minor:u16 caps:u64 role:u8 client_id:u32"},
+    ["ping"] = {p.opcode.PING, false, "nonce:u64"},
+    ["pong"] = {p.opcode.PONG, false, "nonce:u64"},
+    ["error"] = {p.opcode.ERROR, false, "code:i32 failed_opcode:u16 message:string"},
+    ["capabilities"] = {p.opcode.CAPABILITIES, false, "caps:u64 max_payload_len:u32"},
+    ["session_create"] = {p.opcode.SESSION_CREATE, false, "session_id:u32 name:string"},
+    ["session_list"] = {p.opcode.SESSION_LIST, false, ""},
+    ["session_list_reply"] = {p.opcode.SESSION_LIST_REPLY, false, "sessions:bytes"},
+    ["session_attach"] = {p.opcode.SESSION_ATTACH, false, "read_only:u8"},
+    ["session_detach"] = {p.opcode.SESSION_DETACH, false, ""},
+    ["surface_create"] = {p.opcode.SURFACE_CREATE, false, "surface_id:u32 width:u32 height:u32 scale:f32"},
+    ["surface_destroy"] = {p.opcode.SURFACE_DESTROY, false, ""},
+    ["surface_configure"] = {p.opcode.SURFACE_CONFIGURE, false, "width:u32 height:u32 scale:f32"},
+    ["surface_title"] = {p.opcode.SURFACE_TITLE, false, "title:string"},
+    ["surface_attach"] = {p.opcode.SURFACE_ATTACH, false, ""},
+    ["surface_detach"] = {p.opcode.SURFACE_DETACH, false, ""},
+    ["draw_list"] = {p.opcode.DRAW_LIST, false, "commands:bytes"},
+    ["raster_tile"] = {p.opcode.RASTER_TILE, false, "x:i32 y:i32 w:u32 h:u32 format:u16 stride:u32 pixels:bytes"},
+    ["shm_attach"] = {p.opcode.SHM_ATTACH, false, "buffer_id:u32 offset:u64 size:u64 width:u32 height:u32 stride:u32 format:u16"},
+    ["frame_commit"] = {p.opcode.FRAME_COMMIT, false, "sequence:u64"},
+    ["frame_ack"] = {p.opcode.FRAME_ACK, false, "sequence:u64 max_in_flight:u32"},
+    ["shm_damage"] = {p.opcode.SHM_DAMAGE, false, "buffer_id:u32 x:i32 y:i32 w:u32 h:u32 sequence:u64"},
+    ["shm_release"] = {p.opcode.SHM_RELEASE, false, "buffer_id:u32"},
+    ["gpu_link"] = {p.opcode.GPU_LINK, false, "link_id:u32"},
+    ["gpu_ready"] = {p.opcode.GPU_READY, false, "link_id:u32"},
+    ["gpu_retired"] = {p.opcode.GPU_RETIRED, false, "link_id:u32"},
+    ["h264_frame"] = {p.opcode.H264_FRAME, false, "sequence:u64 base_sequence:u64 width:u32 height:u32 packet:bytes"},
+    ["h264_failed"] = {p.opcode.H264_FAILED, false, "sequence:u64 width:u32 height:u32"},
+    ["keymap"] = {p.opcode.KEYMAP, false, "levels:bytes"},
+    ["key_event"] = {p.opcode.KEY_EVENT, false, "hid_usage:u32 modifiers:u16 action:u8"},
+    ["text_input"] = {p.opcode.TEXT_INPUT, false, "text:string"},
+    ["pointer_event"] = {p.opcode.POINTER_EVENT, false, "x:f32 y:f32 button:u16 action:u8 modifiers:u16"},
+    ["scroll_event"] = {p.opcode.SCROLL_EVENT, false, "dx:f32 dy:f32 modifiers:u16"},
+    ["resize_event"] = {p.opcode.RESIZE_EVENT, false, "width:u32 height:u32 scale:f32"},
+    ["focus_event"] = {p.opcode.FOCUS_EVENT, false, "focused:u8"},
+    ["clipboard_set"] = {p.opcode.CLIPBOARD_SET, false, "mime:string data:bytes"},
+    ["clipboard_get"] = {p.opcode.CLIPBOARD_GET, false, "mime:string"},
+    ["clipboard_data"] = {p.opcode.CLIPBOARD_DATA, false, "mime:string data:bytes"},
+    ["visibility_event"] = {p.opcode.VISIBILITY_EVENT, false, "visible:u8"},
+    ["compose_embed"] = {p.opcode.COMPOSE_EMBED, false, "child_id:u32 x:i32 y:i32 w:u32 h:u32 z:i16"},
+    ["compose_remove"] = {p.opcode.COMPOSE_REMOVE, false, "child_id:u32"},
+    ["share_policy"] = {p.opcode.SHARE_POLICY, false, "read_only:u8 resize_policy:u8"},
+    ["cursor_presence"] = {p.opcode.CURSOR_PRESENCE, false, "client_id:u32 x:f32 y:f32 color:u32 visible:u8 name:string"},
+    ["event_subscribe"] = {p.opcode.EVENT_SUBSCRIBE, false, "topic:string"},
+    ["event_unsubscribe"] = {p.opcode.EVENT_UNSUBSCRIBE, false, "topic:string"},
+    ["event_publish"] = {p.opcode.EVENT_PUBLISH, false, "topic:string payload:bytes"},
+    ["term_capture_request"] = {p.opcode.TERM_CAPTURE_REQUEST, false, "client_id:u32 request_id:u32 lines:u32 scrollback:u8"},
+    ["term_capture_reply"] = {p.opcode.TERM_CAPTURE_REPLY, false, "client_id:u32 request_id:u32 text:string"},
+    ["term_exit"] = {p.opcode.TERM_EXIT, false, "exit_code:u8 signal:u8"},
+    ["session_capture"] = {p.opcode.SESSION_CAPTURE, false, "request_id:u32 session_id:u32 launch_id:bytes lines:u32 scrollback:u8"},
+    ["session_capture_reply"] = {p.opcode.SESSION_CAPTURE_REPLY, false, "request_id:u32 text:string"},
+    ["mgmt_error"] = {p.opcode.MGMT_ERROR, false, "request_id:u32 failed_opcode:u16 code:u16 message:string"},
+    ["catalog_list"] = {p.opcode.CATALOG_LIST, false, "request_id:u32 generation:u64 offset:u32 priority_id:string"},
+    ["catalog_refresh"] = {p.opcode.CATALOG_REFRESH, false, "request_id:u32"},
+    ["catalog_reply"] = {p.opcode.CATALOG_REPLY, false, "request_id:u32 generation:u64 next_offset:u32 entries:bytes"},
+    ["session_launch"] = {p.opcode.SESSION_LAUNCH, false, "request_id:u32 generation:u64 plugin_id:string name:string argv:bytes cwd:string cols:u16 rows:u16 persistent:u8 mode:u16 grace_seconds:u32"},
+    ["session_list_managed"] = {p.opcode.SESSION_LIST_MANAGED, false, "request_id:u32"},
+    ["session_watch"] = {p.opcode.SESSION_WATCH, false, "request_id:u32 enable:u8"},
+    ["session_snapshot"] = {p.opcode.SESSION_SNAPSHOT, false, "request_id:u32 sessions:bytes"},
+    ["session_event"] = {p.opcode.SESSION_EVENT, false, "watch_id:u32 sequence:u64 change:u16 reason:u16 row:bytes"},
+    ["session_attach_managed"] = {p.opcode.SESSION_ATTACH_MANAGED, false, "request_id:u32 session_id:u32 launch_id:bytes mode:u16"},
+    ["session_renew"] = {p.opcode.SESSION_RENEW, false, "request_id:u32 session_id:u32 launch_id:bytes lease:bytes mode:u16"},
+    ["session_view_reply"] = {p.opcode.SESSION_VIEW_REPLY, false, "request_id:u32 row:bytes mode:u16 lease:bytes ttl_seconds:u32 prefix:string"},
+    ["session_release"] = {p.opcode.SESSION_RELEASE, false, "request_id:u32 session_id:u32 launch_id:bytes lease:bytes reason:u16 save_history:u8 prefix:string deferred:u8"},
+    ["session_released"] = {p.opcode.SESSION_RELEASED, false, "request_id:u32 persistent:u8 ended:u8 history:u16"},
+    ["session_rename"] = {p.opcode.SESSION_RENAME, false, "request_id:u32 session_id:u32 launch_id:bytes name:string"},
+    ["session_set_persist"] = {p.opcode.SESSION_SET_PERSIST, false, "request_id:u32 session_id:u32 launch_id:bytes action:u16"},
+    ["session_stop"] = {p.opcode.SESSION_STOP, false, "request_id:u32 session_id:u32 launch_id:bytes"},
+    ["session_result"] = {p.opcode.SESSION_RESULT, false, "request_id:u32 row:bytes"},
+    ["session_history_get"] = {p.opcode.SESSION_HISTORY_GET, false, "request_id:u32"},
+    ["session_history_reply"] = {p.opcode.SESSION_HISTORY_REPLY, false, "request_id:u32 revision:u64 kind:u16 session_id:u32 launch_id:bytes mode:u16 prefix:string"},
+    ["session_continue"] = {p.opcode.SESSION_CONTINUE, false, "request_id:u32 revision:u64 launch_id:bytes allow_relaunch:u8"},
+    ["desktop_output_size"] = {p.opcode.DESKTOP_OUTPUT_SIZE, false, "width:u32 height:u32 scale:f32"},
+    ["desktop_set_layout"] = {p.opcode.DESKTOP_SET_LAYOUT, false, "request_id:u32 expected_revision:u64 focus_on_press:u8 placement_id:u32 surface_id:u32 generation:u64 stack:bytes"},
+    ["desktop_place"] = {p.opcode.DESKTOP_PLACE, false, "request_id:u32 expected_revision:u64 index:u32 id:u32 session_id:u32 launch_id:bytes surface_id:u32 generation:u64 dst_x:i32 dst_y:i32 dst_w:u32 dst_h:u32 clip_x:i32 clip_y:i32 clip_w:u32 clip_h:u32 mode:u16 fit:u8 overlay:u8 modal:u8"},
+    ["desktop_set_focus"] = {p.opcode.DESKTOP_SET_FOCUS, false, "request_id:u32 expected_revision:u64 placement_id:u32 surface_id:u32 generation:u64"},
+    ["desktop_clear_overlay"] = {p.opcode.DESKTOP_CLEAR_OVERLAY, false, "request_id:u32 expected_revision:u64 id:u32 placement_id:u32 surface_id:u32 generation:u64"},
+    ["desktop_result"] = {p.opcode.DESKTOP_RESULT, false, "request_id:u32 revision:u64"},
+    ["desktop_event"] = {p.opcode.DESKTOP_EVENT, false, "desktop_id:u64 revision:u64 input_epoch:u64 width:u32 height:u32 scale:f32 focused:u8 read_only:u8 focus_on_press:u8 placement_id:u32 surface_id:u32 generation:u64 stack:bytes sources:bytes"},
+    ["desktop_scene"] = {p.opcode.DESKTOP_SCENE, false, "revision:u64 input_epoch:u64 width:u32 height:u32 scale:f32 layers:bytes nodes:bytes"},
+    ["desktop_input"] = {p.opcode.DESKTOP_INPUT, false, "revision:u64 input_epoch:u64 kind:u16 body:bytes"},
+    ["input_source"] = {p.opcode.INPUT_SOURCE, false, "viewer_id:u32 epoch:u64 kind:u16"},
+    ["text_editing"] = {p.opcode.TEXT_EDITING, false, "text:string start:u32 length:u32"},
+    ["draw_fill_rect"] = {p.draw_opcode.FILL_RECT, true, "x:i32 y:i32 w:u32 h:u32 color:u32"},
+    ["draw_rounded_rect"] = {p.draw_opcode.ROUNDED_RECT, true, "x:i32 y:i32 w:u32 h:u32 radius:f32 color:u32"},
+    ["draw_line"] = {p.draw_opcode.LINE, true, "x1:f32 y1:f32 x2:f32 y2:f32 width:f32 color:u32"},
+    ["draw_cell_grid_delta"] = {p.draw_opcode.CELL_GRID_DELTA, true, "x:i32 y:i32 cell_w:u16 cell_h:u16 cells:bytes"},
+    ["draw_text_run"] = {p.draw_opcode.TEXT_RUN, true, "x:f32 y:f32 font_id:u32 size:f32 color:u32 text:string"},
+    ["draw_blit_surface"] = {p.draw_opcode.BLIT_SURFACE, true, "source_id:u32 src_x:i32 src_y:i32 x:i32 y:i32 w:u32 h:u32"},
+    ["draw_clip_push"] = {p.draw_opcode.CLIP_PUSH, true, "x:i32 y:i32 w:u32 h:u32"},
+    ["draw_clip_pop"] = {p.draw_opcode.CLIP_POP, true, ""},
+    ["draw_clear"] = {p.draw_opcode.CLEAR, true, "color:u32"},
 }
 -- Lua 5.3+. Offsets are one-based. Unsigned 64-bit values use integer bit patterns.
 local formats = {u8="I1",u16="I2",u32="I4",u64="I8",i16="i2",i32="i4",f32="f",string="s4",bytes="s4"}
@@ -441,10 +441,10 @@ Client.__index = Client
 function p.client(sock)
     return setmetatable({sock=sock,max_payload_len=p.MAX_PAYLOAD_LEN},Client)
 end
-local function command_line(command)
+local function command_line(command,err)
     local f=assert(io.popen(command))
-    local line=assert(f:read())
-    assert(f:close())
+    local line=f:read()
+    assert(f:close() and line,err or "no command output")
     return line
 end
 local function fallback_dir(system)
@@ -460,6 +460,30 @@ local function fallback_dir(system)
         end
     end
 end
+-- LuaSocket has no peer credentials. A sticky shared directory cannot protect
+-- the socket name between server shutdown and connect.
+local function check_default_socket(dir)
+    local hint="set XDG_RUNTIME_DIR to a private directory you own (mode 0700) for both server and client"..
+        " or pass a trusted socket path to connect_unix(path)"
+    assert(dir and dir:sub(1,1)=="/" and not dir:find("\n"),hint)
+    local uid=assert(command_line("id -u"):match("^%d+$"))
+    local function quote(file) return "'"..file:gsub("'","'\\''").."'" end
+    local function check_file(file,conditions,err)
+        assert(command_line("find "..quote(file).." -prune "..conditions.." -print",err)==file,err)
+    end
+    dir=command_line("cd -P "..quote(dir).." && pwd -P",hint)
+    local parent=""
+    for part in dir:gmatch("/[^/]+") do
+        parent=parent..part
+        if parent==dir then break end
+        check_file(parent,"-type d \\( -user "..uid.." -o -user 0 \\) "..
+            "\\( -perm -1000 -o ! -perm -0020 ! -perm -0002 \\)",hint)
+    end
+    check_file(dir,"-type d -user "..uid.." -perm 0700",hint)
+    local path=dir.."/n2t.sock"
+    check_file(path,"-type s -user "..uid,"missing or untrusted default socket: "..path)
+    return path
+end
 function p.connect_unix(path)
     local system
     if not path then
@@ -468,8 +492,7 @@ function p.connect_unix(path)
             system=command_line("uname -s")
             root=fallback_dir(system)
         end
-        if root and root~="" then path=root:gsub("/?$","/").."n2t.sock"
-        else path="/tmp/n2t-"..command_line("id -u")..".sock" end
+        path=check_default_socket(root)
     end
     if #path>=104 then
         system=system or command_line("uname -s")
@@ -483,26 +506,192 @@ function p.connect_tcp(host,port)
     return p.client(assert(require("socket").connect(host,port)))
 end
 function Client:close() self.sock:close() end
+local cap=p.cap
+local management=cap.CATALOG|cap.SESSION_LIST|cap.SESSION_WATCH|cap.SESSION_VIEW|cap.SESSION_LAUNCH
+    |cap.SESSION_MANAGE|cap.SESSION_HISTORY|cap.TERM_AUTOMATION
+local restricted=management|cap.DESKTOP_LAYOUT|cap.DESKTOP_OUTPUT
+local required_caps={
+    text_editing=cap.INPUT_CONTEXT,
+    keymap=cap.KEYMAP,visibility_event=cap.VISIBILITY,input_source=cap.INPUT_CONTEXT,
+    h264_frame=cap.H264,h264_failed=cap.H264,
+    term_capture_request=cap.TERM_AUTOMATION,term_capture_reply=cap.TERM_AUTOMATION,
+    term_exit=cap.TERM_AUTOMATION,session_capture=cap.TERM_AUTOMATION|cap.SESSION_VIEW,
+    session_capture_reply=cap.TERM_AUTOMATION|cap.SESSION_VIEW,
+    catalog_list=cap.CATALOG,catalog_refresh=cap.CATALOG,catalog_reply=cap.CATALOG,
+    session_list_managed=cap.SESSION_LIST,session_snapshot=cap.SESSION_LIST,
+    session_watch=cap.SESSION_WATCH,session_event=cap.SESSION_WATCH,
+    session_launch=cap.SESSION_LAUNCH,session_attach_managed=cap.SESSION_VIEW,
+    session_renew=cap.SESSION_VIEW,session_view_reply=cap.SESSION_VIEW,
+    session_release=cap.SESSION_VIEW,session_released=cap.SESSION_VIEW,
+    session_rename=cap.SESSION_MANAGE,session_set_persist=cap.SESSION_MANAGE,
+    session_stop=cap.SESSION_MANAGE,session_result=cap.SESSION_MANAGE,
+    session_history_get=cap.SESSION_HISTORY,session_history_reply=cap.SESSION_HISTORY,
+    session_continue=cap.SESSION_HISTORY|cap.SESSION_VIEW,
+    desktop_output_size=cap.DESKTOP_OUTPUT,desktop_scene=cap.DESKTOP_OUTPUT,
+    desktop_input=cap.DESKTOP_OUTPUT,desktop_set_layout=cap.DESKTOP_LAYOUT,
+    desktop_place=cap.DESKTOP_LAYOUT,desktop_set_focus=cap.DESKTOP_LAYOUT,
+    desktop_clear_overlay=cap.DESKTOP_LAYOUT,desktop_result=cap.DESKTOP_LAYOUT,
+    desktop_event=cap.DESKTOP_LAYOUT
+}
+local function frame_flags(self,name,target,sending)
+    assert(name~="shm_attach" and name~="shm_damage" and name~="shm_release"
+        and name~="gpu_link" and name~="gpu_ready" and name~="gpu_retired","unsupported frame")
+    local caps,mask=self.caps or 0,required_caps[name] or 0
+    if sending and (name=="event_subscribe" or name=="event_unsubscribe") then
+        assert(caps&restricted==0,"broker unavailable on this channel")
+    elseif name=="event_publish" then
+        if caps&cap.DESKTOP_LAYOUT~=0 then mask=cap.PUBSUB|cap.SESSION_WATCH
+        elseif self.role==p.client_role.PLUGIN and caps&cap.TERM_AUTOMATION~=0 then mask=cap.PUBSUB end
+    end
+    assert(caps&mask==mask,"unnegotiated frame")
+    if name=="h264_frame" or name=="h264_failed" then
+        assert(target and target~=0 and sending==(name=="h264_failed"),"invalid video frame")
+    elseif name=="desktop_input" or name=="session_launch" or name=="session_release" then
+        assert(sending and (target or 0)==0,"invalid request")
+    elseif name=="keymap" or name=="scroll_event" or name=="visibility_event"
+        or name=="input_source" or name=="text_editing" then
+        assert(target and target~=0,"missing surface")
+    end
+    return name=="frame_commit" and p.flag.END_OF_FRAME or 0
+end
+local function finite(x) return math.abs(x)<math.huge end
+local function check_scroll(caps,m)
+    assert(finite(m.dx) and finite(m.dy),"invalid scroll delta")
+    local s,flags=p.scroll,m.modifiers & ~15
+    if flags==0 then return end
+    assert(caps&cap.SCROLL_GESTURES~=0,"unnegotiated scroll gesture")
+    if flags&s.FINGER~=0 then
+        assert(flags & ~(s.FINGER|s.STOP_X|s.STOP_Y)==0
+            and (m.dx~=0 or m.dy~=0 or flags~=s.FINGER),"invalid finger scroll")
+    else
+        assert(m.dx==0 and m.modifiers&p.modifier.CTRL~=0 and (flags==s.PINCH_UPDATE
+            or m.dy==0 and (flags==s.PINCH_BEGIN or flags==s.PINCH_END)),"invalid pinch")
+    end
+end
+local function check_keymap(levels)
+    assert(#levels==49*16,"invalid keymap length")
+    local base=false
+    for i=1,#levels,4 do
+        local code=string.unpack("<I4",levels,i)
+        if code~=0 then
+            assert(code>=32 and (code<127 or code>=160) and (code<0xd800 or code>0xdfff)
+                and code<=0x10ffff,"invalid keymap symbol")
+            if i%16==1 then base=true end
+        end
+    end
+    assert(base,"missing base symbol")
+end
+local checked_input={scroll_event=true,keymap=true,key_event=true,pointer_event=true}
+local function check_input(caps,kind,m)
+    if kind=="desktop_input" then
+        kind=messages[m.kind]
+        assert(checked_input[kind] or kind=="focus_event" or kind=="text_input"
+            or kind=="text_editing" or kind=="clipboard_set","invalid desktop input")
+        m=p.unpack(kind=="scroll_event" and "desktop_scroll" or kind,m.body)
+        if kind=="scroll_event" then
+            assert(finite(m.x) and finite(m.y),"invalid scroll position")
+        elseif kind=="pointer_event" then
+            local a=p.pointer_action
+            local button=m.action==a.PRESS or m.action==a.RELEASE
+            assert(m.action<=a.LEAVE and finite(m.x) and finite(m.y),"invalid pointer event")
+            assert(button and m.button>=1 and m.button<=32 or not button and m.button==0,"invalid pointer button")
+        end
+    end
+    if kind=="scroll_event" then
+        check_scroll(caps,m)
+    elseif kind=="keymap" then
+        assert(caps&cap.KEYMAP~=0,"unnegotiated keymap")
+        check_keymap(m.levels)
+    elseif m.modifiers then
+        assert(m.modifiers<=15,"invalid modifiers")
+    end
+end
 function Client:send_flags(name,target,flags,...)
     local r=assert(records[name])
-    assert(r[1] and not r[2] and name~="shm_attach" and flags&p.flag.HAS_FD==0,"unsupported frame")
-    if name=="frame_commit" then flags=flags|p.flag.END_OF_FRAME end
+    local required=frame_flags(self,name,target,true)
+    if name=="h264_failed" then assert((...)~=0,"invalid video sequence") end
+    assert(r[1] and not r[2] and (flags==0 or flags==required),"unsupported frame")
     local data=p.pack(name,...)
     assert(#data<=self.max_payload_len,"peer limit")
-    assert(self.sock:send(p.pack("header",#data,r[1],flags,target or 0)..data))
+    -- Check the wire values after integer conversion and f32 rounding.
+    local caps=self.caps or 0
+    if name=="event_publish" and caps&restricted~=0 then
+        assert(self.role==p.client_role.PLUGIN and (tonumber(target) or 0)~=0,"invalid publisher")
+        local m=p.unpack(name,data)
+        if caps&restricted==cap.TERM_AUTOMATION then
+            -- Older terminals also send cwd.changed, which the server discards.
+            assert(m.topic=="cwd.changed" or m.topic=="term.activity" and #m.payload==1
+                and m.payload:byte()<=4,"invalid terminal activity")
+        else
+            assert(caps&(cap.DESKTOP_LAYOUT|cap.DESKTOP_OUTPUT|cap.TERM_AUTOMATION)==cap.DESKTOP_LAYOUT
+                and m.topic=="term.activity.ack" and #m.payload==17,"invalid activity acknowledgment")
+        end
+    elseif name=="session_launch" then
+        local m=p.unpack(name,data)
+        assert(m.mode<=p.view_mode.SPECTATOR and m.persistent<=1 and
+            (m.mode~=p.view_mode.NONE or m.persistent==1 and caps&cap.SESSION_MANAGE~=0),"invalid launch")
+    elseif name=="session_release" then
+        local m=p.unpack(name,data)
+        assert(m.reason<=p.release_reason.LOST and m.save_history<=1 and m.deferred<=1
+            and (m.reason~=p.release_reason.DETACH or caps&cap.SESSION_MANAGE~=0)
+            and (m.save_history==0 or caps&cap.SESSION_HISTORY~=0),"invalid release")
+    elseif name=="desktop_input" or checked_input[name] then
+        check_input(caps,name,p.unpack(name,data))
+    end
+    assert(self.sock:send(p.pack("header",#data,r[1],required,target or 0)..data))
 end
 function Client:send(name,target,...) self:send_flags(name,target,0,...) end
 function Client:recv()
-    local data,err=self.sock:receive(p.HEADER_SIZE)
-    if not data and err=="closed" then return nil end
+    local data,err,partial=self.sock:receive(p.HEADER_SIZE)
+    if not data and err=="closed" then
+        assert(not self.video_target,"missing video commit")
+        assert(not partial or #partial==0,"truncated header")
+        return nil
+    end
     local h=p.unpack("header",assert(data,err))
-    assert(h.flags&p.flag.HAS_FD==0 and h.payload_len<=self.max_payload_len,"unsupported frame")
     local name=assert(messages[h.opcode],"unknown message")
+    assert(h.flags==frame_flags(self,name,h.target_id,false) and h.payload_len<=self.max_payload_len,"unsupported frame")
     local body=h.payload_len==0 and "" or assert(self.sock:receive(h.payload_len))
-    return name,p.unpack(name,body),h
+    local msg=p.unpack(name,body)
+    if self.video_target then
+        assert(name=="frame_commit" and h.target_id==self.video_target
+            and msg.sequence==self.video_sequence,"invalid video commit")
+        self.video_target,self.video_sequence=nil,nil
+    elseif name=="h264_frame" then
+        assert(msg.sequence~=0 and #msg.packet>0,"invalid video frame")
+        self.video_target,self.video_sequence=h.target_id,msg.sequence
+    elseif checked_input[name] then
+        check_input(self.caps or 0,name,msg)
+    elseif name=="raster_tile" and msg.format==p.pixel_format.RGB8 then
+        assert((self.caps or 0)&cap.RGB8_REPLAY~=0,"unnegotiated RGB8 replay")
+    elseif name=="session_event" then
+        local _,pos=p.unpack_from("managed_info",msg.row)
+        if pos<=#msg.row then
+            assert(self.caps&cap.TERM_AUTOMATION~=0 and
+                (msg.change==p.session_change.EXITED or msg.change==p.session_change.EXPIRED),
+                "unexpected exit status")
+            local status=p.unpack("term_exit",msg.row:sub(pos))
+            assert(status.signal==0 or status.exit_code==0,"invalid exit status")
+        end
+    end
+    return name,msg,h
 end
 function Client:handshake(role,caps,name)
-    caps=caps & ~p.cap.SHM
+    local c,r=p.cap,p.client_role
+    assert(role>=r.PLUGIN and role<=r.ADMIN,"invalid role")
+    local plugin=c.INPUT_CONTEXT|c.VISIBILITY|c.DESKTOP_LAYOUT
+    local replay=c.REMOTE_REPLAY|c.RASTER_TILE
+    local render=c.DRAW_LIST|c.RASTER_TILE|c.COMPOSE
+    caps=caps & ~(c.SHM|c.SHM_REPLAY|c.GPU_LINK|c.GPU_REPAIR|c.LZ4|c.ZSTD|c.DRAW_ZSTD|c.ZSTD_PREFIX)
+    if role~=r.PLUGIN then caps=caps & ~plugin end
+    if role~=r.VIEWER and role~=r.SPECTATOR then caps=caps & ~(c.DESKTOP_OUTPUT|c.REMOTE_REPLAY) end
+    if role~=r.VIEWER then caps=caps & ~c.H264 end
+    if caps&replay~=replay then caps=caps & ~(c.H264|c.RGB8_REPLAY) end
+    if role~=r.VIEWER and role~=r.PLUGIN then caps=caps & ~c.KEYMAP end
+    if role==r.ADMIN then caps=caps & ~c.SCROLL_GESTURES end
+    if role~=r.ADMIN and role~=r.PLUGIN then
+        caps=caps & ~(c.CATALOG|c.SESSION_MANAGE|c.SESSION_LAUNCH|c.TERM_AUTOMATION)
+    end
     self:send("hello",0,p.MAGIC_U32,p.VERSION_MAJOR,p.VERSION_MINOR,caps,role,name)
     local function reply(expected)
         local kind,msg,h=self:recv()
@@ -511,12 +700,25 @@ function Client:handshake(role,caps,name)
     end
     local ack=reply("hello_ack")
     assert(ack.client_id~=0 and ack.major==p.VERSION_MAJOR and ack.minor<=p.VERSION_MINOR
-        and ack.caps & ~caps==0 and ack.role>=1 and ack.role<=4,"invalid hello_ack")
-    self.client_id,self.role,self.caps=ack.client_id,ack.role,ack.caps
-    self:send("capabilities",0,self.caps,p.MAX_PAYLOAD_LEN)
+        and ack.caps & ~caps==0 and ack.role==role,"invalid hello_ack")
+    caps=ack.caps
+    local minor2=plugin|c.DESKTOP_OUTPUT|c.H264|c.RGB8_REPLAY|c.TERM_AUTOMATION
+    assert((ack.minor>=1 or caps&management==0) and (ack.minor>=2 or caps&minor2==0)
+        and (caps&c.SESSION_WATCH==0 or caps&c.SESSION_LIST~=0)
+        and (caps&c.SESSION_LAUNCH==0 or caps&c.SESSION_VIEW~=0)
+        and (caps&c.DESKTOP_OUTPUT==0 or caps&render==render)
+        and (caps&(c.H264|c.RGB8_REPLAY)==0 or caps&replay==replay),"invalid hello_ack")
+    self:send("capabilities",0,caps,p.MAX_PAYLOAD_LEN)
     local peer=reply("capabilities")
-    assert(peer.caps==self.caps and peer.max_payload_len>=10,"invalid capabilities")
-    self.max_payload_len=math.min(p.MAX_PAYLOAD_LEN,peer.max_payload_len)
+    local limit=math.min(p.MAX_PAYLOAD_LEN,peer.max_payload_len)
+    assert(peer.caps==caps and limit>=10
+        and (caps&c.INPUT_CONTEXT==0 or limit>=14)
+        and (caps&c.POINTER_SOURCE==0 or limit>=21)
+        and (caps&management==0 or limit>=256)
+        and (caps&c.KEYMAP==0 or limit>=4+49*16)
+        and (caps&(c.DESKTOP_OUTPUT|c.DESKTOP_LAYOUT)==0 or limit>=65536),"invalid capabilities")
+    self.client_id,self.role,self.caps=ack.client_id,role,caps
+    self.max_payload_len=limit
     return ack
 end
 return p

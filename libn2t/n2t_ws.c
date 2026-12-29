@@ -101,8 +101,9 @@ static int built(int n, size_t cap, size_t *written) {
 
 int n2t_ws_build_client_request(const char *host, const char *path, const uint8_t nonce[16],
                                 char key[25], char *out, size_t cap, size_t *written) {
-    if (!visible(host) || !visible(path) || *path != '/' || !nonce || !key || !out ||
-        !written || strlen(host) > N2T_WS_MAX_HTTP || strlen(path) > N2T_WS_MAX_HTTP)
+    if (!visible(host) || !visible(path) || *path != '/' || strchr(path, '#') ||
+        !nonce || !key || !out || !written || strlen(host) > N2T_WS_MAX_HTTP ||
+        strlen(path) > N2T_WS_MAX_HTTP)
         return -1;
     base64(nonce, 16, key);
     return built(
@@ -201,7 +202,7 @@ static int parse(const char *in, size_t len, char *key, const char *expected,
         if (!space || strcmp(space, " HTTP/1.1"))
             return -1;
         *space = 0;
-        if (!visible(buf + 4))
+        if (!visible(buf + 4) || strchr(buf + 4, '#'))
             return -1;
     }
     bool upgrade = false, connection = false, host = false, version = false;
@@ -216,9 +217,11 @@ static int parse(const char *in, size_t len, char *key, const char *expected,
         if (!name_ok(line))
             return -1;
         v = trim(v);
-        if (equal(line, "upgrade"))
-            upgrade |= contains(v, "websocket");
-        else if (equal(line, "connection"))
+        if (equal(line, "upgrade")) {
+            if (expected && (upgrade || !equal(v, "websocket")))
+                return -1;
+            upgrade |= expected || contains(v, "websocket");
+        } else if (equal(line, "connection"))
             connection |= contains(v, "upgrade");
         else if (equal(line, "transfer-encoding") ||
                  (equal(line, "content-length") && strcmp(v, "0")))
@@ -374,10 +377,10 @@ int n2t_ws_decode_frame_limited(bool from_client, uint8_t *in, size_t len, size_
         n = 0;
         for (unsigned i = 0; i < ext; i++)
             n = (n << 8) | in[2 + i];
-        if (n < 126 || (ext == 8 && n <= 65535) || n > N2T_WS_MAX_PAYLOAD)
-            return -1;
+        if (n < 126 || (ext == 8 && n <= 65535) || n > INT64_MAX)
+            return N2T_WS_INVALID;
     }
-    if (!(op & 8) && n > remaining)
+    if (!(op & 8) && (n > N2T_WS_MAX_PAYLOAD || n > remaining))
         return N2T_WS_TOO_LARGE;
     size_t header = 2 + ext + (from_client ? 4 : 0);
     if (len < header + n)

@@ -248,12 +248,17 @@ static int unix_recv(n2t_transport *t, int *out)
 {
     unsigned char marker;
     struct iovec iov = { &marker, 1 };
-#ifdef __APPLE__
-    /* XNU installs all rights before truncating copyout. sockargs bounds
-     * the entire control message by MCLBYTES. */
+#if defined(__APPLE__) || defined(__linux__)
     union {
         struct cmsghdr align;
+#ifdef __APPLE__
+        /* XNU installs all rights before truncating copyout. sockargs bounds
+         * the entire control message by MCLBYTES. */
         unsigned char bytes[MCLBYTES];
+#else
+        /* SO_PASSCRED adds SCM_CREDENTIALS alongside SCM_RIGHTS. */
+        unsigned char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))];
+#endif
     } control;
 #else
     union control_buffer control;

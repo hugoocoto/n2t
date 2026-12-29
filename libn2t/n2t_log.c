@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,16 +55,26 @@ static int open_dir(char *name)
     return above_stdio(fd);
 }
 
+static int private_file(const struct stat *st)
+{
+    return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_uid == geteuid() &&
+           (st->st_mode & 07777) == 0600;
+}
+
 static int open_file(const char *name, int access, struct stat *st)
 {
     int fd = openat(dir_fd, name, access | O_APPEND | O_CREAT | O_CLOEXEC |
                     O_NOFOLLOW | O_NONBLOCK | O_NOCTTY, 0600);
-    if (fd >= 0 && (fstat(fd, st) || !S_ISREG(st->st_mode) || st->st_nlink != 1 ||
-                    st->st_uid != geteuid() || (st->st_mode & 07777) != 0600)) {
-        close(fd);
+    if (fd < 0)
         return -1;
+    if (fstat(fd, st) || !private_file(st)) {
+        close(fd);
+        fd = -1;
     }
-    return above_stdio(fd);
+    fd = above_stdio(fd);
+    if (fd < 0 && (access & O_EXCL))
+        unlinkat(dir_fd, name, 0);
+    return fd;
 }
 
 static void unlock_append(void)
@@ -99,41 +110,58 @@ static int write_all(int fd, const char *buf, size_t len)
 }
 
 /* Keep pre-opened sandbox and signal-handler descriptors on the live inode. */
-static void copy_truncate(int fd, off_t size, const char *name)
+static int copy_truncate(int fd, off_t size, const char *name)
 {
     struct stat st;
-    int backup = open_file(name, O_WRONLY, &st);
-    if (backup < 0)
-        return;
+    if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!private_file(&st))
+            return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    char tmp[64];
+    int backup;
+    for (unsigned attempt = 0;; ++attempt) {
+        snprintf(tmp, sizeof tmp, ".%s.%ld.%u", name, (long)getpid(), attempt);
+        backup = open_file(tmp, O_WRONLY | O_EXCL, &st);
+        if (backup >= 0)
+            break;
+        if (errno != EEXIST || attempt == 15)
+            return -1;
+    }
     char buf[16384];
     off_t pos = 0;
-    if (ftruncate(backup, 0) == 0) {
-        while (pos < size) {
-            ssize_t n = pread(fd, buf, sizeof buf, pos);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0 || write_all(backup, buf, n))
-                break;
-            pos += n;
-        }
+    while (pos < size) {
+        ssize_t n = pread(fd, buf, sizeof buf, pos);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0 || write_all(backup, buf, n))
+            break;
+        pos += n;
     }
-    if (close(backup) || pos != size || fstat(fd, &st) || st.st_size != size)
-        return;
-    /* shortcut: like logrotate copytruncate, startup can lose a lock-free Landlock crash write in the microsecond fstat-to-ftruncate gap. */
-    (void)ftruncate(fd, 0);
+    if (close(backup) || pos != size || fstat(fd, &st) || st.st_size != size ||
+        renameat(dir_fd, tmp, dir_fd, name)) {
+        unlinkat(dir_fd, tmp, 0);
+        return -1;
+    }
+    if (fstat(fd, &st) || st.st_size != size)
+        return -1;
+    return ftruncate(fd, 0);
 }
 
 static void reset_log(void)
 {
-    if (crash_fd >= 0)
-        close(crash_fd);
+    int fd = crash_fd;
+    crash_fd = -1;
+    if (fd >= 0)
+        close(fd);
     if (fallback_fd >= 0)
         close(fallback_fd);
     if (lock_fd >= 0)
         close(lock_fd);
     if (dir_fd >= 0)
         close(dir_fd);
-    crash_fd = fallback_fd = lock_fd = dir_fd = -1;
+    fallback_fd = lock_fd = dir_fd = -1;
 }
 
 static int try_dir(const char *base, const char *suffix)
@@ -155,9 +183,16 @@ static int try_dir(const char *base, const char *suffix)
         fallback_fd = open_file(LOG_FILE, O_WRONLY, &st);
     if (fallback_fd >= 0) {
         int locked = lock_append() == 0;
-        crash_fd = open_file("crash.log", O_RDWR, &st);
-        if (locked && crash_fd >= 0 && st.st_size > LOG_LIMIT)
-            copy_truncate(crash_fd, st.st_size, "crash.log.1");
+        int fd = open_file("crash.log", O_RDWR, &st);
+        if (fd >= 0) {
+            /* Keep the shared lock through fork until the last close so crash() only writes. */
+            if (locked && st.st_size > LOG_LIMIT && flock(fd, LOCK_EX | LOCK_NB) == 0)
+                copy_truncate(fd, st.st_size, "crash.log.1");
+            if (flock(fd, LOCK_SH | LOCK_NB) == 0)
+                crash_fd = fd;
+            else
+                close(fd);
+        }
         if (locked)
             unlock_append();
         if (crash_fd >= 0)
@@ -204,12 +239,15 @@ static void append(const char *line, size_t len)
     if (lock_append() == 0) {
         struct stat st;
         int fd = open_file(LOG_FILE, O_RDWR, &st);
-        if (fd >= 0 && st.st_size > (off_t)(LOG_LIMIT - len))
-            copy_truncate(fd, st.st_size, LOG_FILE ".1");
-        /* Landlock can deny reopening the log after startup. */
-        write_all(fd < 0 ? fallback_fd : fd, line, len);
-        if (fd >= 0)
+        off_t limit = LOG_LIMIT - len;
+        if (fd >= 0) {
+            if (st.st_size <= limit || copy_truncate(fd, st.st_size, LOG_FILE ".1") == 0)
+                write_all(fd, line, len);
             close(fd);
+        } else if (!fstat(fallback_fd, &st) && private_file(&st) && st.st_size <= limit) {
+            /* Landlock can prevent rotation until another process reopens the log. */
+            write_all(fallback_fd, line, len);
+        }
         unlock_append();
     }
     pthread_mutex_unlock(&mutex);
