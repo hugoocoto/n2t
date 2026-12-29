@@ -14,7 +14,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     if (fd >= 0) {
         char packet[4097], title[4096];
         bool updated = false;
-        for (;;) {
+        for (unsigned attempt = 0; attempt < 128; ++attempt) {
             ssize_t n = recv(fd, packet, sizeof packet, 0);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;

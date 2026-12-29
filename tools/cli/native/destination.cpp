@@ -108,8 +108,11 @@ struct Host {
     string picker = dir + "/picker";
     string live_env = dir + "/live.env";
     string config = config_path();
-    struct stat last{};
-    bool exists = false;
+    struct stat last{}, failed{};
+    bool loaded = false, exists = false, failed_exists = false;
+    double retry_config = 0, config_delay = 1;
+    int config_errno = 0;
+    string config_error;
     J cfg = obj(), names = obj(), applied_grid;
 
     ~Host() { unlink(live_env.c_str()); }
@@ -387,6 +390,8 @@ struct Host {
                        const n2t_catalog_item **items, uint32_t *count)
     try {
         auto &h = *static_cast<Host *>(ctx);
+        if (!h.loaded)
+            return N2T_MGMT_CODE_INTERNAL;
         auto stamp = catalog_stamp();
         auto id = unpack(priority);
         if (refresh || now() >= h.expires || stamp != h.stamp ||
@@ -452,6 +457,7 @@ struct Host {
         try {
             entry = {id, 0, listen_on(path, SOCK_STREAM),
                      Fd(check(fcntl(producer, F_DUPFD_CLOEXEC, 3))), now() + 8, gpu};
+            check(n2t_configure_fd(entry.listener, true));
             int pipe[2];
             check(n2t_pipe(pipe, true));
             Fd reader(pipe[0]), writer(pipe[1]);
@@ -573,7 +579,9 @@ struct Host {
             if (part.empty())
                 break;
             reply += part;
-            if (reply.back() == '\n' && reply.find('\n') == reply.size() - 1) {
+            if (reply.size() > 256)
+                break;
+            if (reply.find('\n') == reply.size() - 1) {
                 reply.pop_back();
                 return reply;
             }
@@ -874,19 +882,34 @@ struct Host {
     }
     void reload(n2t_server *s, bool startup = false)
     try {
+        if (config_errno && now() < retry_config)
+            return;
         struct stat st{};
         bool found = !stat(config.c_str(), &st);
-        if (!found && errno != ENOENT)
-            check(-1, config);
-        if (!startup && exists == found && last.st_ino == st.st_ino && last.st_size == st.st_size &&
-            last.st_mtim.tv_sec == st.st_mtim.tv_sec && last.st_mtim.tv_nsec == st.st_mtim.tv_nsec)
-            return;
-        last = st;
-        exists = found;
+        int error = !found && errno != ENOENT ? errno : 0;
+        auto matches = [&](const struct stat &other, bool present) {
+            return present == found && other.st_dev == st.st_dev && other.st_ino == st.st_ino &&
+                   other.st_size == st.st_size && other.st_mtim.tv_sec == st.st_mtim.tv_sec &&
+                   other.st_mtim.tv_nsec == st.st_mtim.tv_nsec;
+        };
+        if (retry_config && error == config_errno && (error || matches(failed, failed_exists))) {
+            if (now() < retry_config)
+                return;
+        } else {
+            retry_config = 0;
+            config_delay = 1;
+            config_error.clear();
+            config_errno = error;
+            if (!error && loaded && matches(last, exists))
+                return;
+        }
         J next, next_grid;
+        string diagnostics;
         std::set<Window *> restart;
         try {
-            next = defaults();
+            if (error)
+                throw std::system_error(error, std::generic_category(), config);
+            next = load_defaults(&diagnostics);
             if (!windows.empty())
                 next_grid = grid(next);
             auto before = color_env(cfg), after = color_env(next);
@@ -919,15 +942,29 @@ struct Host {
                 Fd exe;
                 provider(next, slot, exe);
             }
+            write_live(next);
         } catch (const exception &e) {
-            warn(e.what());
+            failed = st;
+            failed_exists = found;
+            retry_config = now() + config_delay;
+            config_delay = std::min(30.0, config_delay * 2);
+            diagnostics += e.what();
+            if (diagnostics != config_error) {
+                warn(diagnostics);
+                config_error = std::move(diagnostics);
+            }
             if (startup)
                 write_live(cfg);
             return;
         }
-        write_live(next);
+        std::cerr << diagnostics;
+        retry_config = 0;
+        config_error.clear();
         applied_grid.swap(next_grid);
         cfg.swap(next);
+        last = st;
+        exists = found;
+        loaded = true;
         expires = 0;
         for (auto &[key, w] : windows) {
             if (!w.pid)
@@ -1076,7 +1113,6 @@ struct Host {
                 }
                 std::istringstream input(line);
                 string op, extra;
-                w.launch_id.clear();
                 int64_t id;
                 if (!(input >> op >> id) || id <= 0 || id > UINT32_MAX)
                     return false;
@@ -1213,6 +1249,20 @@ struct Host {
     void command(n2t_server *s, n2t_transport *control, J q)
     {
         int fd = n2t_transport_get_fd(control);
+        if (q.isMember("catalog_settings")) {
+            // Return only the launch defaults captured in this exact catalog snapshot.
+            J settings = obj();
+            if (!loaded || q["catalog_settings"] != to_string(generation)) {
+                send_data(fd, "false\n");
+                return;
+            }
+            for (const auto &row : rows)
+                if (row["settings"].isObject())
+                    launch_settings(settings, row["settings"], str(row["id"]));
+            auto data = dump(settings);
+            send_data(fd, data.size() < limit ? data + "\n" : "false\n");
+            return;
+        }
         if (q["start"] == true) {
             // Catalog-only discovery has no service lifetime for external launches.
             unlink(picker.c_str());
@@ -1274,8 +1324,6 @@ struct Host {
                                     throw runtime_error("invalid desktop session");
                             } else if (!has({"all", "running", "folders", "overview", "tree"}, w.picker_mode))
                                 throw runtime_error("invalid desktop picker");
-                        }
-                        if (w.desktop_mode) {
                             // A second _view bridge carries coordinator events independently of SDL.
                             auto event_root = dir + "/" + digest(key).substr(0, 16);
                             check(mkdir(event_root.c_str(), 0700));
@@ -1354,8 +1402,9 @@ int destination(int fd)
                 h.command(s, control.get(), request);
             } catch (const exception &) {
                 // A failed viewer socket must not tear down unrelated applications.
-                send_data(fd, request.isMember("window") || request.isMember("start") ? "false\n"
-                                                                                      : "!");
+                bool json = request.isMember("window") || request.isMember("start") ||
+                            request.isMember("catalog_settings");
+                send_data(fd, json ? "false\n" : "!");
             }
         }
         if (request_ready || now() >= poll_config) {
@@ -1374,12 +1423,9 @@ int destination(int fd)
         }
         for (auto it = h.pending.begin(); it != h.pending.end();) {
             auto &p = it->second;
-            if (readable(p.listener)) {
-                auto t = n2t_transport_unix_accept(p.listener);
-                if (!t) {
-                    ++it;
-                    continue;
-                }
+            Transport t(nullptr, n2t_transport_destroy);
+            if (now() < p.expires && readable(p.listener)) {
+                t.reset(n2t_transport_unix_accept(p.listener));
 #if defined(SO_PEERCRED) && (defined(__linux__) || defined(__OpenBSD__))
 #ifdef __OpenBSD__
                 struct sockpeercred peer{};
@@ -1387,18 +1433,18 @@ int destination(int fd)
                 struct ucred peer{};
 #endif
                 socklen_t len = sizeof peer;
-                if (getsockopt(n2t_transport_get_fd(t), SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
-                    len != sizeof peer || peer.pid != p.pid || peer.uid != getuid()) {
-                    n2t_transport_destroy(t);
+                if (t && (getsockopt(n2t_transport_get_fd(t.get()), SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+                          len != sizeof peer || peer.pid != p.pid || peer.uid != getuid()))
+                    t.reset();
+#endif
+            }
+            if (!readable(p.producer) && now() < p.expires) {
+                if (!t) {
                     ++it;
                     continue;
                 }
-#endif
-                if (n2t_server_bind_producer(s, p.session, p.pid, t, p.gpu))
-                    n2t_transport_destroy(t);
-            } else if (now() < p.expires && !readable(p.producer)) {
-                ++it;
-                continue;
+                if (!n2t_server_bind_producer(s, p.session, p.pid, t.get(), p.gpu))
+                    t.release();
             }
             unlink(it->first.c_str());
             it = h.pending.erase(it);
@@ -1425,6 +1471,6 @@ int destination(int fd)
         unlink(path.c_str());
     while (!h.windows.empty())
         h.close_window(s, h.windows.begin()->first, false);
-    return 0;
+    return rc < 0 ? 1 : 0;
 }
 } // namespace cli

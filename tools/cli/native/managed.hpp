@@ -44,13 +44,79 @@ J decode_row(n2t_bytes &data)
 }
 const J &resolve_session(const J &rows, const string &target)
 {
-    for (const auto &row : rows)
-        if (row["id"].asString() == target)
-            return row;
-    for (const auto &row : rows)
-        if (row["name"] == target)
-            return row;
+    for (auto field : {"id", "name"}) {
+        const J *match = nullptr;
+        for (const auto &row : rows)
+            if (row[field].asString() == target) {
+                if (match)
+                    throw runtime_error("ambiguous session, use a unique session ID");
+                match = &row;
+            }
+        if (match)
+            return *match;
+    }
     throw runtime_error("session not found: " + target);
+}
+J checked_grid(J grid)
+{
+    if (!grid.isNull() && (!grid.isArray() || grid.size() != 2 ||
+                           !std::all_of(grid.begin(), grid.end(), [](const J &v) {
+                               return v.isIntegral() && v.isUInt() && v.asUInt() >= 1 &&
+                                      v.asUInt() <= 65535;
+                           })))
+        throw runtime_error("invalid cell dimensions");
+    return grid;
+}
+std::pair<bool, bool> launch_flags(const J &kw, const string &program, const J &settings,
+                                   const J &default_persistent)
+{
+    auto persistent = kw["persistent"], detached = kw.get("detached", false);
+    if (persistent.isNull())
+        persistent = !kw["name"].isNull() ||
+                     settings.get("persistent." + program, default_persistent).asBool();
+    if (!persistent.isBool() || !detached.isBool())
+        throw runtime_error("invalid persistence or detach flag");
+    return {persistent.asBool(), detached.asBool()};
+}
+void validate_lease_reply(const J &kw, const J &result, bool acquiring, bool offered)
+{
+    const auto &op = kw["op"];
+    bool present = op == "present" && kw["close"] != true;
+    if (acquiring && result["session"]["managed"] == true) {
+        if (result["_managed"] != true || !result["read_only"].isBool())
+            throw runtime_error("invalid managed viewer lease");
+        // The acquiring viewer must own the lease before it can reject display labels.
+        validate_session_identity(result["session"]);
+    }
+    bool managed = result["_managed"] == true || result["_desktop"] == true;
+    bool viewer = result.isMember("_ssh_lease");
+    bool creating = present ? kw["window"].asString().empty()
+                            : managed && ((op == "start" && kw.isMember("_picker")) ||
+                                          (acquiring && kw["_window"] == true));
+    bool required = present ? kw.isMember("window") || managed || !kw["tokens"].empty() ||
+                                  !kw["previews"].empty()
+                            : creating;
+    if (required || result.isMember("_window_lease") || result.isMember("window")) {
+        auto key = str(result["window"]);
+        if (!hex_id(key, 16) || result["_window_lease"] != creating ||
+            (creating ? leases.count(key) != 0 : !present || kw["window"] != key))
+            throw runtime_error("invalid window lease");
+    }
+    if (acquiring) {
+        auto token = str(result["token"]);
+        if (token.empty() || leases.count(token) || result["window"] == token ||
+            ((managed || viewer) && !hex_id(token, 48)))
+            throw runtime_error("invalid viewer lease");
+    } else if (result.isMember("token") && result["token"] != "")
+        throw runtime_error("unexpected viewer lease");
+    if (viewer) {
+        const auto &row = result["session"];
+        if (!acquiring || !offered || result["_ssh_lease"] != 1 || result["_desktop"] == true ||
+            !hex_id(str(row["launch_id"]), 32) ||
+            (managed && (!row["id"].isUInt() || row["id"].type() == Json::realValue ||
+                         !row["id"].asUInt() || !result["read_only"].isBool())))
+            throw runtime_error("invalid SSH viewer lease");
+    }
 }
 struct Failure : runtime_error {
     int code;
@@ -100,10 +166,9 @@ struct Peer {
             rows.append(decode_row(data));
         return rows;
     }
-    J catalog_rows(string priority)
+    J catalog_rows(string priority, int control)
     {
         J rows = arr();
-        auto cfg = defaults();
         n2t_catalog_list q{0, 0, 0, wire_text(priority)};
         do {
             q.request_id = ++seq;
@@ -131,12 +196,17 @@ struct Peer {
                 if (i.descriptor.len) {
                     r["descriptor"] = parse(unpack(i.descriptor));
                     r["revision"] = to_string(q.generation);
-                    if (r["descriptor"]["roles"][0] == "app")
-                        launch_settings(r["settings"], cfg, id);
                 }
                 rows.append(r);
             }
         } while (q.offset);
+        send_data(control, dump(obj({{"catalog_settings", to_string(q.generation)}})) + "\n");
+        auto cfg = read_line(control);
+        if (!cfg.isObject())
+            throw runtime_error("catalog changed");
+        for (auto &row : rows)
+            if (row.isMember("descriptor") && row["descriptor"]["roles"][0] == "app")
+                launch_settings(row["settings"], cfg, str(row["id"]));
         return rows;
     }
     J view(int rc)
@@ -192,22 +262,16 @@ struct Peer {
         auto data = reply(n2t_client_session_set_persist(get(), &q)).session_result.row;
         return obj({{"session", decode_row(data)}});
     }
-    J launch(const J &kw, string name, uint16_t access)
+    J launch(const J &kw, string name, uint16_t access, int control)
     {
         auto program = str(kw["program"]), cwd = str(kw["cwd"]);
-        auto selected = application(catalog_rows(program), program);
+        auto selected = application(catalog_rows(program, control), program);
         if (kw.isMember("revision") && kw["revision"] != selected["revision"])
             throw runtime_error("plugin changed, refresh catalog");
         auto grace = kw.get("timeout", selected["settings"].get("timeout", 30));
         if (!grace.isIntegral() || !grace.isUInt())
             throw runtime_error("invalid grace timeout");
-        auto grid = kw["grid"];
-        if (!grid.isNull() && (!grid.isArray() || grid.size() != 2 ||
-                               !std::all_of(grid.begin(), grid.end(), [](auto &v) {
-                                   return v.isIntegral() && v.isUInt() && v.asUInt() &&
-                                          v.asUInt() <= 65535;
-                               })))
-            throw runtime_error("invalid cell dimensions");
+        auto grid = checked_grid(kw["grid"]);
         if (!kw["args"].isArray())
             throw runtime_error("invalid program arguments");
         vector<uint8_t> argv;
@@ -219,15 +283,9 @@ struct Peer {
             if (n2t_encode_text_item(argv.data() + pos, argv.size() - pos, &item) <= 0)
                 throw runtime_error("invalid argument");
         }
-        auto pin = kw["persistent"];
-        if (pin.isNull())
-            pin = !kw["name"].isNull() ||
-                  selected["settings"]
-                      .get("persistent." + program, selected["descriptor"]["default_persistent"])
-                      .asBool();
-        if (!pin.isBool() || !kw.get("detached", false).isBool())
-            throw runtime_error("invalid persistence or detach flag");
-        if (kw["detached"] == true)
+        auto [pin, detached] = launch_flags(kw, program, selected["settings"],
+                                            selected["descriptor"]["default_persistent"]);
+        if (detached)
             access = N2T_VIEW_MODE_NONE;
         n2t_session_launch q{++seq,
                              std::stoull(str(selected["revision"])),
@@ -237,19 +295,16 @@ struct Peer {
                              wire_text(cwd),
                              uint16_t(grid[0].asUInt()),
                              uint16_t(grid[1].asUInt()),
-                             uint8_t(!access || pin.asBool()),
+                             uint8_t(!access || pin),
                              access,
                              grace.asUInt()};
         try {
             return view(n2t_client_session_launch(get(), &q));
         } catch (const Failure &e) {
-            if (e.code == N2T_MGMT_CODE_EARLY_EXIT) {
-                string detail = e.what();
-                if (detail == "Provider exited during startup" || !printable(detail))
-                    detail.clear();
-                throw runtime_error(program + " exited during startup" +
-                                    (detail.empty() ? "" : ": " + detail));
-            }
+            if (e.code == N2T_MGMT_CODE_SPAWN_FAILED)
+                throw runtime_error(program + " failed to start");
+            if (e.code == N2T_MGMT_CODE_EARLY_EXIT)
+                throw runtime_error(program + " exited during startup");
             throw;
         }
     }
@@ -262,7 +317,7 @@ struct Peer {
         Key id(uuid, 16), lease(token, 24);
         n2t_session_renew q{++seq, session, id.value, lease.value, mode};
         auto v = reply(n2t_client_session_renew(get(), &q)).session_view_reply;
-        if (v.mode != mode || hex(v.lease) != token)
+        if (v.lease.len != lease.value.len || sodium_memcmp(v.lease.data, lease.bytes, v.lease.len))
             throw runtime_error("lease changed");
         deadline = now() + v.ttl_seconds;
         return obj({{"renewed", true}});

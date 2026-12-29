@@ -3,6 +3,7 @@
 
 namespace cli
 {
+string safe(const string &, size_t cap = string::npos);
 bool plugin_id(const string &);
 bool reserved(const string &);
 void validate_descriptor(const J &, const string &);

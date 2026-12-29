@@ -63,7 +63,10 @@ Args launch_args(string key, string path, string extra, string name, string host
     Args args{key};
     if (!name.empty()) {
         args.insert(args.end(), {"--name", name});
-        if (!has(options, "--temporary") && !has(options, "--persistent") && !has(options, "-p"))
+        auto end = std::find(options.begin(), options.end(), "--");
+        if (std::none_of(options.begin(), end, [](const string &arg) {
+                return has({"--temporary", "--persistent", "-p"}, arg);
+            }))
             args.push_back("--persistent");
     }
     if (!path.empty()) {
@@ -74,6 +77,7 @@ Args launch_args(string key, string path, string extra, string name, string host
     return args;
 }
 using Groups = vector<std::pair<string, J>>;
+string session_label(const J &row);
 static Groups grouped(const J &rows, string host, J active)
 {
     if (active.isNull())
@@ -118,7 +122,7 @@ static Groups grouped(const J &rows, string host, J active)
                     identity(r) == item)
                     members.append(r);
         if (members.size() > 1) {
-            groups.emplace_back("Saved  ·  " + str(members[0]["name"]), members);
+            groups.emplace_back("Saved  ·  " + session_label(members[0]), members);
             for (auto &r : members)
                 used.insert(r["id"].asUInt());
         }
@@ -141,7 +145,8 @@ Rows snapshot(const J &sessions, string host, string mode, J active, J apps)
             auto id = row["id"];
             if (!id.isIntegral() || !id.isUInt() || !id.asUInt() ||
                 !ids.insert(id.asUInt()).second || !row["persistent"].isBool() ||
-                !printable(str(row["name"])) || !printable(str(row["program"])))
+                !printable(session_label(row)) ||
+                !printable(str(row["program"])))
                 throw runtime_error("invalid session");
         }
         std::map<string, string> labels;
@@ -153,7 +158,7 @@ Rows snapshot(const J &sessions, string host, string mode, J active, J apps)
         Rows rows;
         for (auto &[label, members] : groups)
             for (auto &row : members) {
-                auto key = row["id"].asString(), name = str(row["name"]), app = str(row["program"]);
+                auto key = row["id"].asString(), name = session_label(row), app = str(row["program"]);
                 auto title = row.get("title", "").asString();
                 if (!title.empty() && name != title)
                     name += "  ·  " + title;
@@ -229,12 +234,14 @@ Args selection(string data, const Rows &rows)
     bool valid;
     if (action == "refresh")
         valid = key.empty() && empty;
-    else if (std::none_of(rows.begin(), rows.end(), [&](auto &r) { return r[0] == key; }))
+    else if (auto row = std::find_if(rows.begin(), rows.end(), [&](auto &r) { return r[0] == key; });
+             row == rows.end())
         throw runtime_error("Unknown picker selection");
     else if (key.rfind("app:", 0) == 0)
-        valid = action == "accept" && std::any_of(rows.begin(), rows.end(), [&](auto &r) {
-                    return r[0] == key && (fields[3].empty() || !r[5].empty());
-                });
+        valid = action == "accept" &&
+                (fields[3].empty() || std::any_of(row, rows.end(), [&](auto &r) {
+                    return r[0] == key && !r[5].empty();
+                }));
     else
         valid = has({"accept", "toggle", "stop"}, action) && empty;
     if (!valid)
@@ -297,8 +304,8 @@ bool execute_selection(const Args &fields, Call call, string host, string mode, 
                         gap = true;
                     continue;
                 }
-                if (host.empty() && has({"file", "dir"}, type) && v[0] == '~')
-                    v = expand_path(v, host);
+                if (has({"file", "dir"}, type))
+                    v = expand_path(std::move(v), host);
                 if (a["option"] == true && a["positional"] != true)
                     values.push_back("--" + name + (type == "boolean" ? "" : "=" + v));
                 else {

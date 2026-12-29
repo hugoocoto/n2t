@@ -128,7 +128,7 @@ void validate_descriptor(const J &d, const string &id)
         require(has({"file", "dir", "url", "integer", "string", "boolean"}, type) &&
                 arg["required"].isBool());
         bool pos = flag(arg, "positional"), opt = flag(arg, "option"),
-             repeat = flag(arg, "repeatable"), required = flag(arg, "required");
+             repeat = flag(arg, "repeatable"), required = arg["required"].asBool();
         require(pos || opt);
         if (pos) {
             require(!repeated && !(opt && repeat) && !(optional_pos && required));

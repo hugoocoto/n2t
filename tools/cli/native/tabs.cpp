@@ -12,6 +12,21 @@ static string wire(const J &row)
 {
     return str(row.get("wire_name", row["name"]));
 }
+static bool needs_id(const J &row, const string &name)
+{
+    return row["program"] == "raw" && row["managed"] != true &&
+           (name.empty() || name.size() > 1800 || !printable(name));
+}
+string session_label(const J &row)
+{
+    auto name = str(row["name"]);
+    return needs_id(row, name) ? "#" + row["id"].asString() : name;
+}
+static string selector(const J &row)
+{
+    auto address = wire(row);
+    return needs_id(row, address) ? row["id"].asString() : address;
+}
 J identity(const J &row)
 {
     // Use the signed representation also produced by jsoncpp for small positive IDs.
@@ -24,19 +39,53 @@ static bool ascii_field(const string &s)
         return c >= 32 && c < 127;
     });
 }
+string validate_session_identity(const J &row)
+{
+    const auto &id = row["id"];
+    if (!id.isUInt() || id.type() == Json::realValue || !id.asUInt() ||
+        !row["persistent"].isBool() || !row.get("managed", false).isBool() ||
+        !ascii_field(str(row["program"])))
+        throw runtime_error("invalid session identity");
+    bool raw = row["program"] == "raw" && row["managed"] != true;
+    // Legacy raw sessions have only a wire name and session ID.
+    if (raw && (row["launch_id"].isNull() || row["launch_id"] == ""))
+        return "";
+    auto launch = str(row["launch_id"]);
+    // Legacy managers generate arbitrary 16-byte IDs. Managed rooms use UUIDv4.
+    if (!hex_id(launch, 32) ||
+        (row["managed"] == true && (launch[12] != '4' || !std::strchr("89ab", launch[16]))))
+        throw runtime_error("invalid launch identity");
+    return launch;
+}
+static string session_launch(const J &row)
+{
+    auto launch = validate_session_identity(row);
+    auto name = str(row["name"]), address = wire(row);
+    bool raw = row["program"] == "raw" && row["managed"] != true;
+    if (!raw && (name.empty() || address.empty() || !printable(name) || !printable(address)))
+        throw runtime_error("invalid session name");
+    return launch;
+}
 void validate(const J &row)
 {
-    if (!row["id"].isIntegral() || !row["id"].isUInt())
-        throw runtime_error("invalid tab fields");
-    auto app = str(row["program"]);
-    if (!ascii_field(app))
-        throw runtime_error("invalid tab fields");
+    session_launch(row);
     size_t n = 0;
-    for (auto &s : {wire(row), str(row["name"]), app}) {
+    for (auto &s : {selector(row), session_label(row), str(row["program"])}) {
         n += s.size();
         if (s.size() > 1800 || n > packet_limit - 288 || !printable(s))
             throw runtime_error("invalid tab fields");
     }
+}
+static bool same_session(const J &row, const J &old)
+{
+    return (row["managed"] == true) == (old["managed"] == true) && identity(row) == identity(old);
+}
+static void validate_tab(const J &tab)
+{
+    validate(tab["session"]);
+    if (tab["session"]["managed"] == true &&
+        (tab["_managed"] != true || !hex_id(str(tab["token"]), 48) || !tab["read_only"].isBool()))
+        throw runtime_error("invalid managed viewer lease");
 }
 static bool contains(const J &list, const J &v)
 {
@@ -165,7 +214,7 @@ static bool lease_lost(const J &tab)
     if (tab.get("_ssh_lease", 0) != 1)
         return false;
     auto lease = leases.find(str(tab["token"]));
-    return lease == leases.end() || readable(lease->second);
+    return lease == leases.end() || lease->second < 0 || readable(lease->second);
 }
 
 // A transferred tab carries its lease descriptor. Keep the sender's copy
@@ -179,7 +228,7 @@ bool transfer(string path, string host, J result)
         auto data = dump(arr({host, result})) + "\n";
         auto token = str(result["token"]);
         auto it = leases.find(token);
-        if (it == leases.end())
+        if (it == leases.end() || it->second < 0)
             send_data(peer, data);
         else {
             alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -213,62 +262,108 @@ string Tabs::accept_tab(int peer)
     size_t pos = 0;
     try {
         timeout(peer, 1);
+        const double deadline = now() + 1;
         string data(65536, 0);
-        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
-        iovec io{data.data(), data.size()};
-        msghdr msg{};
-        msg.msg_iov = &io;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof control;
+        size_t used = 0, descriptors = 0;
+        int flags = MSG_DONTWAIT;
 #ifdef MSG_CMSG_CLOEXEC
-        data.resize(check(recvmsg(peer, &msg, MSG_CMSG_CLOEXEC)));
-#else
-        data.resize(check(recvmsg(peer, &msg, 0)));
+        flags |= MSG_CMSG_CLOEXEC;
 #endif
-        for (auto c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-                for (size_t n = 0; n + sizeof(int) <= c->cmsg_len - CMSG_LEN(0); n += sizeof(int)) {
-                    int fd;
-                    memcpy(&fd, CMSG_DATA(c) + n, sizeof fd);
-                    lease = Fd(fd);
+        do {
+            auto left = deadline - now();
+            if (left <= 0 || used == data.size())
+                return "";
+            if (!readable(peer, int(left * 1000) + 1))
+                continue;
+            // Ancillary data can accompany any fragment of a stream offer.
+#ifdef __APPLE__
+            // XNU installs rights before truncating control data. Allow a full control mbuf.
+            alignas(cmsghdr) char control[65536];
+#else
+            alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+#endif
+            iovec io{data.data() + used, data.size() - used};
+            msghdr msg{};
+            msg.msg_iov = &io;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control;
+            msg.msg_controllen = sizeof control;
+            auto count = recvmsg(peer, &msg, flags);
+            if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
+            if (count < 0)
+                return "";
+            if (msg.msg_controllen > sizeof control) {
+                msg.msg_controllen = sizeof control;
+                msg.msg_flags |= MSG_CTRUNC;
+            }
+            for (auto c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                size_t available = control + msg.msg_controllen - reinterpret_cast<char *>(c);
+                size_t length = std::min<size_t>(c->cmsg_len, available);
+                if (length < CMSG_LEN(0))
+                    return "";
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                    if ((length - CMSG_LEN(0)) % sizeof(int))
+                        msg.msg_flags |= MSG_CTRUNC;
+                    for (size_t n = 0; n + sizeof(int) <= length - CMSG_LEN(0); n += sizeof(int)) {
+                        int fd;
+                        memcpy(&fd, CMSG_DATA(c) + n, sizeof fd);
+                        ++descriptors;
+                        lease = Fd(fd);
+                    }
                 }
-        }
+                if (length != c->cmsg_len)
+                    return "";
+            }
+            if (!count || descriptors > 1 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+                return "";
+            used += count;
+        } while (!used || data[used - 1] != '\n');
 #ifndef MSG_CMSG_CLOEXEC
         if (lease >= 0)
             check(fcntl(lease, F_SETFD, FD_CLOEXEC));
 #endif
-        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+        if (now() >= deadline)
             return "";
-        while (!data.empty() && data.back() != '\n' && data.size() < 65536) {
-            auto part = packet_data(peer, 65536 - data.size());
-            if (part.empty())
-                return "";
-            data += part;
-        }
-        if (data.empty() || data.back() != '\n')
-            return "";
+        data.resize(used);
         auto offer = parse(data);
         if (!offer.isArray() || offer.size() != 2)
             return "";
         tab = offer[1];
-        auto row = tab["session"];
-        validate(row);
+        const auto &row = tab["session"];
+        validate_tab(tab);
         auto keys = tab.get("prefix", prefix);
-        while (pos < tabs.size() && tabs[pos]["session"]["id"].asUInt() != row["id"].asUInt())
+        while (pos < tabs.size()) {
+            const auto &old = tabs[pos]["session"];
+            if (old["id"].asUInt() == row["id"].asUInt() ||
+                (!row["launch_id"].asString().empty() && old["launch_id"] == row["launch_id"]))
+                break;
             ++pos;
+        }
+        auto token = tab["token"].isString() ? str(tab["token"]) : "";
+        bool remote_lease = tab.isMember("_ssh_lease");
+        bool legacy_raw = row["program"] == "raw" && row["launch_id"].asString().empty();
+        sockaddr_storage address{};
+        socklen_t size = sizeof address;
         if (read_only(index) || (pos < tabs.size() && read_only(pos) && tab["read_only"] != true) ||
-            offer[0] != host || !tab["token"].isString() || !keys.isString() ||
-            keys.asString().size() > 7 || !ascii_field(keys.asString()) ||
-            !tab.get("read_only", false).isBool() ||
-            (tab.get("_ssh_lease", 0) == 1 && (lease < 0 || readable(lease))) ||
-            (pos < tabs.size() && identity(tabs[pos]["session"]) != identity(row))) {
+            offer[0] != host || token.empty() || leases.count(token) ||
+            std::any_of(tabs.begin(), tabs.end(), [&](const J &t) { return t["token"] == token; }) ||
+            !keys.isString() || keys.asString().size() > 7 || !ascii_field(keys.asString()) ||
+            !tab.get("read_only", false).isBool() || tab["_desktop"] == true ||
+            (!tab["_managed"].isNull() && !tab["_managed"].isBool()) ||
+            (remote_lease && (host.empty() || tab["_ssh_lease"] != 1)) ||
+            (legacy_raw && (remote_lease || tab["_managed"] == true)) ||
+            ((remote_lease || (host.empty() && !legacy_raw)) && lease < 0) ||
+            (lease >= 0 && (getpeername(lease, reinterpret_cast<sockaddr *>(&address), &size) ||
+                            address.ss_family != AF_UNIX || readable(lease))) ||
+            (pos < tabs.size() && !same_session(row, tabs[pos]["session"]))) {
             send_data(peer, "separate");
             return "";
         }
-        auto token = str(tab["token"]);
+        if (now() >= deadline)
+            return "";
         send_data(peer, "accepted");
-        if (lease >= 0)
+        if (lease >= 0 || !host.empty())
             leases[token] = std::move(lease);
     } catch (const exception &) {
         return "";
@@ -284,11 +379,10 @@ string Tabs::accept_tab(int peer)
         auto other = tabs[index];
         if (!tab.isMember("prefix") && other.isMember("prefix"))
             tab["prefix"] = other["prefix"];
-        if (read_only(index))
-            tab["read_only"] = true;
         tabs[index] = tab;
-        if (other["token"] != tab["token"])
-            release(other, "close");
+        // Withdrawing the old managed lease detaches the viewer even for the same room.
+        change = change || other["_managed"] == true;
+        release(other, "close");
     }
     return packet(change || old_prefix != effective_prefix() || old_read_only != read_only(index));
 }
@@ -336,13 +430,18 @@ void Tabs::restore()
                 auto args = target(row);
                 args["read_only"] = read_only(index);
                 auto tab = call("attach", args);
-                auto &r = tab["session"];
-                if (identity(r) == item && r["persistent"].asBool() && r["name"] == row["name"])
+                try {
+                    validate_tab(tab);
+                    auto &r = tab["session"];
+                    if (!same_session(r, row) || !r["persistent"].asBool() || r["name"] != row["name"])
+                        throw runtime_error("session was replaced");
                     tabs.push_back(tab);
-                else
+                } catch (...) {
                     release(tab, "lost");
+                    throw;
+                }
             } catch (const exception &e) {
-                warn("cannot restore tab " + str(row["name"]) + ": " + e.what());
+                warn("cannot restore tab " + to_string(row["id"].asUInt()) + ": " + e.what());
             }
         }
     auto rank = [&](const J &t) {
@@ -354,29 +453,58 @@ void Tabs::restore()
         if (identity(tabs[i]["session"]) == anchor)
             index = i;
 }
-bool Tabs::refresh(J rows)
+static void validate_sessions(const J &rows, const vector<J> &tabs)
 {
-    if (rows.isNull())
-        rows = call("list", host.empty() ? obj() : obj({{"_resume", true}}))["sessions"];
+    if (!rows.isArray())
+        throw runtime_error("invalid session list");
+    std::set<unsigned> ids;
+    std::map<string, const J *> launches;
+    for (const auto &row : rows) {
+        auto launch = session_launch(row);
+        if (!ids.insert(row["id"].asUInt()).second ||
+            (!launch.empty() && !launches.emplace(launch, &row).second))
+            throw runtime_error("invalid session identity");
+    }
+    for (const auto &tab : tabs) {
+        const auto &old = tab["session"];
+        auto it = launches.find(old["launch_id"].asString());
+        if (it == launches.end())
+            continue;
+        const auto &row = *it->second;
+        if (!same_session(row, old))
+            throw runtime_error("inconsistent launch identity");
+    }
+}
+bool Tabs::refresh()
+{
+    return refresh(call("list", host.empty() ? obj() : obj({{"_resume", true}}))["sessions"]);
+}
+bool Tabs::refresh(const J &rows)
+{
+    validate_sessions(rows, tabs);
     if (tabs.empty())
         return false;
     auto token = tabs.at(index)["token"];
-    for (auto i = tabs.begin(); i != tabs.end();) {
-        auto &old = (*i)["session"];
+    vector<J> kept;
+    vector<std::pair<size_t, bool>> removed;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        const auto &old = tabs[i]["session"];
         auto r = std::find_if(rows.begin(), rows.end(),
                               [&](auto &row) { return identity(row) == identity(old); });
-        bool lost = lease_lost(*i);
+        bool lost = lease_lost(tabs[i]);
         if (r != rows.end() && !lost) {
             validate(*r);
-            old = *r;
-            ++i;
-        } else {
-            if (lost)
-                warn("SSH viewer lease ended for " + str(old["name"]));
-            release(*i, lost ? "lost" : "close");
-            i = tabs.erase(i);
-        }
+            kept.push_back(tabs[i]);
+            kept.back()["session"] = *r;
+        } else
+            removed.emplace_back(i, lost);
     }
+    for (auto [i, lost] : removed) {
+        if (lost)
+            warn("SSH viewer lease ended for " + session_label(tabs[i]["session"]));
+        release(tabs[i], lost ? "lost" : "close");
+    }
+    tabs.swap(kept);
     for (size_t i = 0; i < tabs.size(); ++i)
         if (tabs[i]["token"] == token) {
             index = i;
@@ -447,8 +575,8 @@ string Tabs::packet(bool switching)
         out = picker_mode + "\t";
     else if (switching) {
         auto &row = current();
-        out = "switch\t" + wire(row) + "\t" +
-              str(row["name"]) + "\t" + str(row["program"]) + "\t" +
+        out = "switch\t" + row["id"].asString() + "\t" +
+              session_label(row) + "\t" + str(row["program"]) + "\t" +
               (read_only(index) ? "1\t" : "0\t") + effective_prefix() + "\t";
     }
     Args labels;
@@ -459,7 +587,8 @@ string Tabs::packet(bool switching)
         size_t budget = packet_limit;
         if (labels.size() == active && picker_mode.empty())
             budget -= out.size() + number.size() + pin.size() + 2; // Active label delimiters.
-        labels.push_back(number + short_name(str(t["session"]["name"]), budget) + pin);
+        auto name = session_label(t["session"]);
+        labels.push_back(number + short_name(name, budget) + pin);
     }
     if (!picker_mode.empty()) {
         active = labels.size();
@@ -632,7 +761,7 @@ void Tabs::move_tab(const J &rows, const string &action, const string &key)
             args["read_only"] = read_only(index);
             auto tab = call("attach", args);
             try {
-                validate(tab["session"]);
+                validate_tab(tab);
                 if (identity(tab["session"]) != identity(row) || lease_lost(tab))
                     throw runtime_error("session was replaced");
                 group(host, row, arr({identity(row)}));
@@ -753,7 +882,7 @@ int Tabs::open_selection(J tab, string keys, bool spectator)
 {
     bool first = tabs.empty();
     try {
-        validate(tab["session"]);
+        validate_tab(tab);
         if (lease_lost(tab))
             throw runtime_error("SSH viewer lease ended before opening the tab");
         tab["prefix"] = keys.empty() ? prefix : keys;
@@ -876,16 +1005,19 @@ string Tabs::command(string data)
             return "gone";
         try {
             auto args = obj({{"_resume", true}});
-            bool tracked = tabs[index].get("_ssh_lease", 0) == 1 || tabs[index]["_managed"] == true;
+            bool tracked = tabs[index].get("_ssh_lease", 0) == 1 ||
+                           tabs[index].get("_managed", false) == true;
             if (tracked)
                 args["_resume_lease"] = obj({{"token", tabs[index]["token"]},
                                              {"launch_id", row["launch_id"]},
                                              {"read_only", read_only(index)}});
             auto result = call("list", args);
-            return (!tracked || result["leased"] == true) &&
-                           contains(identities(result["sessions"]), identity(row))
-                       ? "resume"
-                       : "gone";
+            validate_sessions(result["sessions"], tabs);
+            if (!contains(identities(result["sessions"]), identity(row)))
+                return "gone";
+            if (tracked && !result["leased"].isBool())
+                throw runtime_error("invalid session lease status");
+            return !tracked || result["leased"] == true ? "resume" : "gone";
         } catch (const exception &e) {
             warn(e.what());
             return "retry";
@@ -897,7 +1029,7 @@ string Tabs::command(string data)
         try {
             auto kw = host.empty() || !picker_mode.empty() ? obj() : obj({{"_resume", true}});
             auto rows = data == "folders" ? J() : call("list", kw)["sessions"];
-            if (!rows.isNull())
+            if (data != "folders")
                 refresh(rows);
             return show_picker(data, rows);
         } catch (const exception &e) {
@@ -918,7 +1050,7 @@ string Tabs::command(string data)
             warn(e.what());
             return "";
         }
-        if (!tabs.empty() && digit(data) && size_t(data[0] - '1') < tabs.size())
+        if (digit(data) && size_t(data[0] - '1') < tabs.size())
             index = data[0] - '1';
         else if (!tabs.empty() && (data == "next" || data == "prev"))
             index = data == "next" ? 0 : tabs.size() - 1;
@@ -926,9 +1058,18 @@ string Tabs::command(string data)
     }
     if (tabs.empty())
         return "";
+    auto active = [&](const string &key) {
+        if (key == current()["id"].asString())
+            return true;
+        // Older viewers echo the wire name.
+        return key == wire(current()) && std::count_if(tabs.begin(), tabs.end(), [&](const J &tab) {
+            const auto &row = tab["session"];
+            return key == row["id"].asString() || key == wire(row);
+        }) == 1;
+    };
     if (data.rfind("detach\t", 0) == 0) {
         auto row = current();
-        if (read_only(index) || data.substr(7) != wire(row) || row["launch_id"].asString().empty())
+        if (read_only(index) || !active(data.substr(7)) || row["launch_id"].asString().empty())
             return "";
         try {
             detach_tab(index);
@@ -940,7 +1081,7 @@ string Tabs::command(string data)
     }
     if (data.rfind("toggle\t", 0) == 0) {
         const auto &row = current();
-        if (read_only(index) || data.substr(7) != wire(row) || row["launch_id"].asString().empty())
+        if (read_only(index) || !active(data.substr(7)) || row["launch_id"].asString().empty())
             return "";
         try {
             auto updated = call("toggle", target(row))["session"];
@@ -953,7 +1094,7 @@ string Tabs::command(string data)
         }
     }
     if (data.rfind("stop\t", 0) == 0) {
-        if (read_only(index) || data.substr(5) != wire(current()))
+        if (read_only(index) || !active(data.substr(5)))
             return "";
         data = "stop";
     } else if (!has({"next", "prev", "ended"}, data) && !digit(data))
@@ -969,7 +1110,7 @@ string Tabs::command(string data)
         }
     } catch (const exception &e) {
         warn(e.what());
-        // A switch by cached wire name would bypass reconnect's launch check.
+        // A cached selection would bypass reconnect's launch check.
         if (data == "stop" || (!host.empty() && data != "ended"))
             return "";
     }
@@ -1042,7 +1183,7 @@ static void dispatch(Tabs &tabs, int channel, int listener, string path, const s
                 continue;
             tabs.publish_window(path);
             send_reply(tabs, channel, reply);
-            if (reply == "quit" || reply == "close")
+            if (reply == "quit")
                 return;
         }
     }
@@ -1062,6 +1203,20 @@ static Process popout_process(const string &payload, bool spectator)
         launch.args.push_back("--read-only");
     launch.vars["N2T_POPOUT_LAUNCH"] = uuid;
     return launch;
+}
+
+static bool accept_title(const string &payload, string &pending_title, Fd &notify)
+{
+    if (!printable(payload))
+        return false;
+    pending_title = payload + '\n';
+    // The destination publishes a title only after tabs has attached.
+    if (notify >= 0) {
+        if (send(notify, "A", 1, N2T_SEND_FLAGS) != 1)
+            throw runtime_error("pop-out was cancelled");
+        notify = Fd();
+    }
+    return true;
 }
 
 int Tabs::run(string dir, Process &gui)
@@ -1099,11 +1254,11 @@ int Tabs::run(string dir, Process &gui)
         publish_window(path);
         J names = arr();
         for (auto &t : tabs)
-            names.append(t["session"]["name"]);
+            names.append(session_label(t["session"]));
         gui.pass = child;
         gui.vars = {{"N2T_CLI", binary},
                     {"N2T_HOST", host},
-                    {"N2T_TARGET", str(row["name"])},
+                    {"N2T_TARGET", session_label(row)},
                     {"N2T_PROGRAM", str(row["program"])},
                     {"N2T_PREFIX", effective_prefix()},
                     {"N2T_CLOSE_FILE", dir + "/exit"},
@@ -1111,6 +1266,11 @@ int Tabs::run(string dir, Process &gui)
                     {"N2T_TAB_SOCKET", path},
                     {"N2T_TABS", dump(names)}};
     }
+    // Keep --session NAME for providers that only understand names.
+    if (!desktop && !tabs.empty())
+        gui.vars["N2T_VIEW_SESSION_ID"] = current()["id"].asString();
+    else
+        gui.unset.push_back("N2T_VIEW_SESSION_ID");
     if (host.empty()) {
         gui.vars["N2T_LIVE_CONFIG"] = directory("manager") + "/live.env";
         // Let the SDL viewer remeasure on live font changes.
@@ -1120,7 +1280,7 @@ int Tabs::run(string dir, Process &gui)
         gui.unset.push_back("N2T_LIVE_CONFIG");
     if (!window.empty()) {
         if (!host.empty()) {
-            if (window.size() != 16 || window.find_first_not_of("0123456789abcdef") != string::npos)
+            if (!hex_id(window, 16))
                 throw runtime_error("invalid remote window");
             gui.args[2] += "/" + remote_binary(host) + " _view " + window;
         } else {
@@ -1172,7 +1332,7 @@ int Tabs::run(string dir, Process &gui)
             char event[5], last_ack = 'A';
             string payload, pending_title;
             size_t offset = 0;
-            bool acknowledging = false;
+            bool acknowledging = false, retrying_window = false;
             // The display must own the first SSH session before we try a second one.
             bool ready = host.empty();
             double retry = 0, backoff = 1;
@@ -1180,8 +1340,19 @@ int Tabs::run(string dir, Process &gui)
                 retry = now() + backoff;
                 backoff = std::min(30.0, backoff * 2);
             };
-            while (!exited(viewer_pid)) {
-                if (ready && !events && !event_target.empty() && now() >= retry) {
+            auto read_viewer_signal = [&] {
+                auto message = packet_data(parent, 1, MSG_DONTWAIT);
+                if (message == "C")
+                    finish("close");
+                return message;
+            };
+            for (;;) {
+                if (exited(viewer_pid)) {
+                    // Bound the drain past SSH readiness bytes in case a descendant kept the socket.
+                    for (size_t i = 0; i < packet_limit && read_viewer_signal() == "R"; ++i) {}
+                    break;
+                }
+                if (ready && !events && now() >= retry) {
                     connect_events();
                     if (!events) {
                         if (!retry)
@@ -1200,10 +1371,7 @@ int Tabs::run(string dir, Process &gui)
                     continue;
                 check(rc);
                 if (fds[0].revents) {
-                    auto message = packet_data(parent, 1);
-                    if (message == "C")
-                        finish("close");
-                    if (message != "R")
+                    if (read_viewer_signal() != "R")
                         break;
                     ready = true;
                     if (picker_notify >= 0) {
@@ -1258,15 +1426,9 @@ int Tabs::run(string dir, Process &gui)
                             } else
                                 payload.resize(len);
                         } else {
-                            if (printable(payload))
-                                pending_title = payload + '\n';
+                            if (accept_title(payload, pending_title, notify) && !retrying_window)
+                                backoff = 1;
                             payload.clear();
-                            // The destination publishes a title only after tabs has attached.
-                            if (notify >= 0) {
-                                if (send(notify, "A", 1, N2T_SEND_FLAGS) != 1)
-                                    throw runtime_error("pop-out was cancelled");
-                                notify = Fd();
-                            }
                         }
                         continue;
                     }
@@ -1283,18 +1445,17 @@ int Tabs::run(string dir, Process &gui)
                         }
                         continue;
                     }
-                    backoff = 1;
                     bool spectator = event[0] == 'R';
-                    event[0] = last_ack;
                     uint32_t seq;
                     memcpy(&seq, event + 1, sizeof seq);
                     seq = le32toh(seq);
                     if (seq <= last_window_seq) {
+                        if (!retrying_window)
+                            backoff = 1;
+                        event[0] = last_ack;
                         payload.clear();
                         continue;
                     }
-                    last_window_seq = seq;
-                    event[0] = last_ack = popout ? 'F' : 'A';
                     try {
                         auto launch = popout ? popout_process(payload, spectator) : Process({binary, "term"});
                         if (!effective_prefix().empty())
@@ -1305,12 +1466,27 @@ int Tabs::run(string dir, Process &gui)
                         launch.daemon = true;
                         if (popout)
                             pending.start(launch);
-                        else
+                        else {
+                            // Allocate before spawn so bookkeeping cannot trigger a duplicate launch.
+                            launched.reserve(launched.size() + 1);
                             launched.push_back(launch.spawn());
+                        }
                     } catch (const exception &e) {
                         pending.cancel();
                         warn(e.what());
+                        if (!popout) {
+                            // Either acknowledgment retires W. Reconnect to retry this sequence.
+                            retrying_window = true;
+                            events.reset();
+                            acknowledging = false;
+                            retry_events();
+                            continue;
+                        }
                     }
+                    retrying_window = false;
+                    backoff = 1;
+                    last_window_seq = seq;
+                    event[0] = last_ack = popout ? 'F' : 'A';
                     payload.clear();
                 }
                 launched.erase(std::remove_if(launched.begin(), launched.end(), [](pid_t pid) {
@@ -1396,11 +1572,14 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
             throw runtime_error("viewer changed, refresh catalog");
         if (!tabs.desktop && !tabs.tabs.empty() && tabs.tabs[tabs.index]["_managed"] == true)
             tabs.present();
+        auto option = [&](const string &flag) {
+            return std::any_of(args.begin(), args.end(), [&](const string &arg) {
+                return arg == flag || arg.rfind(flag + "=", 0) == 0;
+            });
+        };
+        bool direct = option("--connect") || option("--surface") || option("--session");
         if (tabs.tabs.empty()) {
             auto request = bundled(viewer) ? obj({{"_picker", tabs.picker_mode}}) : obj();
-            bool direct = std::any_of(args.begin(), args.end(), [](const string &arg) {
-                return has({"--connect", "--surface", "--session"}, arg.substr(0, arg.find('=')));
-            });
             if (desktop_viewer(viewer) && !direct) {
                 request["desktop"] = true;
                 request["_prefix"] = tabs.prefix;
@@ -1421,22 +1600,24 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
         }
         Process gui({str(selected["path"]), "--connect", uri(tabs.host)});
         gui.executable = executable;
-        if (!tabs.desktop && !tabs.tabs.empty())
-            gui.args.insert(gui.args.end(), {"--session", wire(tabs.current())});
+        if (!tabs.desktop && !tabs.tabs.empty()) {
+            auto &row = tabs.current();
+            auto target = viewer["id"] == "alt-viewer" ? row["id"].asString() : selector(row);
+            gui.args.insert(gui.args.end(), {"--session", target});
+        }
         if (tabs.read_only(tabs.index))
             gui.args.push_back("--read-only");
         if (bundled(viewer)) {
             for (string field : {"width", "height"}) {
                 auto flag = "--" + field;
                 auto value = tabs.cfg.get("window." + field, J());
-                if (!value.isNull() && std::none_of(args.begin(), args.end(), [&](const string &arg) {
-                        return arg == flag || arg.rfind(flag + "=", 0) == 0;
-                    }))
+                if (!value.isNull() && !option(flag))
                     gui.args.insert(gui.args.end(), {flag, str(value)});
             }
         }
         gui.args.insert(gui.args.end(), args.begin(), args.end());
-        if (tabs.desktop || !bundled(viewer) || has(args, "--session")) {
+        // Only SDL resolves Config.gui.surface_id, so a legacy config may pin the viewer.
+        if (tabs.desktop || !bundled(viewer) || direct || option("--config")) {
             gui.unset = {"N2T_TAB_FD", "N2T_TAB_SOCKET", "N2T_TABS", "N2T_CLOSE_FILE"};
             auto status = tabs.run("", gui);
             tabs.finish(!tabs.desktop && status == 0 ? "close" : "lost");
@@ -1472,7 +1653,7 @@ int view(Call call, J result, string host, string prefix, bool readonly, const J
         tabs.desktop = result["_desktop"] == true;
         if (!tabs.desktop && !tabs.window.empty())
             tabs.displayed.insert(str(result["token"]));
-        validate(tabs.current());
+        validate_tab(result);
         if (!picker_launch.empty()) {
             if (tabs.current()["launch_id"] != picker_launch)
                 throw runtime_error("picker session was replaced");

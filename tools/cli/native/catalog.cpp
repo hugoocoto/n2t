@@ -8,27 +8,37 @@ extern "C" {
 }
 #include "../../../gui/n2t_gui_defaults.h"
 #include <dirent.h>
-#include <fstream>
 #include <sstream>
 #include <utf8proc/utf8proc.h>
 
 namespace cli
 {
-namespace
+string safe(const string &s, size_t cap)
 {
-constexpr size_t metadata_limit = 65536;
-string safe(string s)
-{
-    if (printable(s))
-        return s;
     string out;
-    for (unsigned char c : s) {
-        char hex[5];
-        snprintf(hex, sizeof hex, "\\x%02x", c);
-        out += c >= 32 && c < 127 ? string(1, c) : hex;
+    auto bytes = reinterpret_cast<const utf8proc_uint8_t *>(s.data());
+    for (size_t i = 0; i < s.size() && out.size() < cap;) {
+        utf8proc_int32_t cp;
+        auto n = utf8proc_iterate(bytes + i, s.size() - i, &cp);
+        if (n > 0 && cp >= 32 && !(cp >= 127 && cp <= 159) &&
+            !(cp >= 0x2028 && cp <= 0x202e) && !(cp >= 0x2066 && cp <= 0x2069)) {
+            if (size_t(n) > cap - out.size())
+                break;
+            out.append(s, i, n);
+            i += n;
+        } else {
+            if (cap - out.size() < 4)
+                break;
+            char hex[5];
+            snprintf(hex, sizeof hex, "\\x%02x", bytes[i++]);
+            out += hex;
+        }
     }
     return out;
 }
+namespace
+{
+constexpr size_t metadata_limit = 65536;
 struct Root {
     string path, tier;
     uid_t owner;
@@ -157,7 +167,8 @@ string probe(int fd, const string &path, double deadline)
     writers[0] = Fd();
     writers[1] = Fd();
     pollfd pipes[] = {{readers[0], POLLIN, 0}, {readers[1], POLLIN, 0}};
-    string data[2];
+    string data;
+    size_t stderr_bytes = 0;
     try {
         while (pipes[0].fd >= 0 || pipes[1].fd >= 0 || !exited(pid)) {
             if (now() >= deadline)
@@ -173,9 +184,15 @@ string probe(int fd, const string &path, double deadline)
                     int n = check(read(pipes[i].fd, buf, sizeof buf));
                     if (!n)
                         pipes[i].fd = -1;
-                    data[i].append(buf, n);
-                    if (data[i].size() > (i ? 4096 : metadata_limit))
-                        throw runtime_error(i ? "probe stderr overflow" : "probe stdout overflow");
+                    else if (i) {
+                        stderr_bytes += n;
+                        if (stderr_bytes > 4096)
+                            throw runtime_error("probe stderr overflow");
+                    } else {
+                        data.append(buf, n);
+                        if (data.size() > metadata_limit)
+                            throw runtime_error("probe stdout overflow");
+                    }
                 }
         }
     } catch (...) {
@@ -186,7 +203,7 @@ string probe(int fd, const string &path, double deadline)
     }
     if (wait_child(pid))
         throw runtime_error("describe failed");
-    return data[0];
+    return data;
 }
 J descriptor(const string &data, string id)
 {
@@ -210,9 +227,11 @@ J descriptor(const string &data, string id)
 using Claims = std::map<string, std::map<string, vector<Root *>>>;
 void enumerate(Root &r, Claims &claims, J &rows, double deadline)
 {
-    auto stream = fdopendir(check(dup(r.fd)));
+    Fd copy(check(fcntl(r.fd, F_DUPFD_CLOEXEC, 3)));
+    auto stream = fdopendir(copy);
     if (!stream)
         check(-1);
+    copy.fd = -1;
     std::unique_ptr<DIR, int (*)(DIR *)> dir(stream, closedir);
     std::set<string> files;
     for (;;) {
@@ -259,6 +278,11 @@ void enumerate(Root &r, Claims &claims, J &rows, double deadline)
                          {"reason", reason}}));
     }
 }
+fs::path data_home()
+{
+    fs::path data = env("XDG_DATA_HOME");
+    return data.is_absolute() ? data : fs::path(env("HOME")) / ".local/share";
+}
 vector<Root> roots(J &rows)
 {
     vector<Root> result;
@@ -268,10 +292,13 @@ vector<Root> roots(J &rows)
             open_root(r);
             result.push_back(std::move(r));
         } catch (const std::system_error &e) {
-            if (configured || e.code().value() != ENOENT)
+            auto error = e.code().value();
+            if (error != ENOENT && error != ENOTDIR && error != ELOOP)
+                throw;
+            if (configured || error != ENOENT)
                 rows.append(
                     obj({{"path", safe(path)}, {"tier", tier}, {"reason", safe(e.what())}}));
-        } catch (const exception &e) {
+        } catch (const runtime_error &e) {
             rows.append(obj({{"path", safe(path)}, {"tier", tier}, {"reason", safe(e.what())}}));
         }
     };
@@ -279,19 +306,15 @@ vector<Root> roots(J &rows)
         std::istringstream input(string(paths) + ":");
         int count = 0;
         for (string path; std::getline(input, path, ':');) {
-            if (++count > 16) {
-                rows.append(obj({{"reason", "too many development roots"}}));
-                break;
-            }
+            if (++count > 16)
+                throw runtime_error("too many development roots");
             add(path, "standard", true);
         }
     } else if (binary.parent_path() == N2T_BUILD_DIR || cached_release())
         add(binary.parent_path() / "plugins", "standard", false);
     else
         add("/usr/lib/n2t/plugins", "standard", false, true);
-    fs::path data = env("XDG_DATA_HOME");
-    if (!data.is_absolute())
-        data = fs::path(env("HOME")) / ".local/share";
+    auto data = data_home();
     if (data.is_absolute())
         add(data / "n2t/plugins", "user", false);
     std::sort(result.begin(), result.end(), [](auto &a, auto &b) { return a.path < b.path; });
@@ -311,41 +334,61 @@ vector<Root> roots(J &rows)
     }
     return result;
 }
+void require_environment(const J &descriptor)
+{
+    for (auto &v : descriptor["required_env"])
+        if (env(str(v)).empty())
+            throw runtime_error("missing environment variable " + str(v));
+}
+void sort_catalog(J &rows)
+{
+    vector<J> sorted(rows.begin(), rows.end());
+    std::sort(sorted.begin(), sorted.end(), [](const J &a, const J &b) {
+        for (auto k : {"id", "tier", "path"})
+            if (a[k] != b[k])
+                return a[k] < b[k];
+        return false;
+    });
+    rows = arr();
+    for (auto &r : sorted)
+        rows.append(std::move(r));
+}
 J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &cfg = defaults(),
-           bool manifests_only = false)
+           bool manifests_only = false, std::set<string> *pending_persistence = nullptr,
+           std::set<string> *claimed = nullptr)
 {
     double deadline = now() + 5;
     J rows = arr();
     auto dirs = roots(rows);
     Claims claims;
     for (auto &r : dirs)
-        if (r.fd >= 0) {
-            try {
-                enumerate(r, claims, rows, deadline);
-            } catch (const exception &e) {
-                if (manifests_only)
-                    throw;
-                rows.append(
-                    obj({{"tier", r.tier}, {"path", safe(r.path)}, {"reason", safe(e.what())}}));
-            }
-        }
+        if (r.fd >= 0)
+            enumerate(r, claims, rows, deadline);
     if (now() >= deadline)
         throw runtime_error("incomplete plugin scan");
     for (auto &k : cfg.getMemberNames()) {
-        if (k == "viewer" || k.rfind("desktop.", 0) == 0) {
-            auto id = str(cfg[k]);
-            if (!claims.count(id))
-                rows.append(obj({{"id", id}, {"reason", "stale setting " + k}}));
-        } else if (k.rfind("plugin_overrides.", 0) == 0 || k.rfind("persistent.", 0) == 0) {
-            auto id = k.substr(k.find('.') + 1);
-            if (!claims.count(id) && !(k.rfind("persistent.", 0) == 0 && cfg["apps"].isMember(id)))
-                rows.append(obj({{"id", id}, {"reason", "stale setting " + k}}));
-        }
+        bool persistent = k.rfind("persistent.", 0) == 0;
+        string id;
+        if (k == "viewer" || k.rfind("desktop.", 0) == 0)
+            id = str(cfg[k]);
+        else if (persistent || k.rfind("plugin_overrides.", 0) == 0)
+            id = k.substr(k.find('.') + 1);
+        else
+            continue;
+        if (claims.count(id) || (persistent && cfg["apps"].isMember(id)))
+            continue;
+        if (persistent && pending_persistence)
+            pending_persistence->insert(id);
+        else
+            rows.append(obj({{"id", id}, {"reason", "stale setting " + k}}));
     }
     Args ids;
-    for (auto &[id, tiers] : claims)
+    for (auto &[id, tiers] : claims) {
+        if (claimed)
+            claimed->insert(id);
         if (wanted.empty() || id == wanted)
             ids.push_back(id);
+    }
     auto dir = manifests_only ? "" : directory("catalog");
     auto cursor = dir + "/cursor";
     if (!manifests_only && wanted.empty()) {
@@ -356,6 +399,12 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
             if (e.code().value() != ENOENT)
                 throw;
         }
+    }
+    if (!priority.empty() && !claims.count(priority)) {
+        if (cfg["apps"].isMember(priority))
+            priority = cfg["apps"][priority].get("backend", "wl").asString();
+        else if (cfg["discover_desktop_apps"] == true)
+            priority = "wl";
     }
     auto first = std::find(ids.begin(), ids.end(), priority);
     if (first != ids.end())
@@ -453,9 +502,7 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                     row["descriptor"] = d;
                     row["revision"] = digest(key + manifest_hash + dump(d));
                     if (launch) {
-                        for (auto &v : d["required_env"])
-                            if (env(str(v)).empty())
-                                throw runtime_error("missing environment variable " + str(v));
+                        require_environment(d);
                         row["path"] = path;
                         *launch = std::move(executable);
                     }
@@ -489,16 +536,8 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
             }
         }
     }
-    vector<J> sorted(rows.begin(), rows.end());
-    std::sort(sorted.begin(), sorted.end(), [](const J &a, const J &b) {
-        for (auto k : {"id", "tier", "path"})
-            if (a[k] != b[k])
-                return a[k] < b[k];
-        return false;
-    });
-    rows = arr();
-    for (auto &r : sorted)
-        rows.append(r);
+    if (!claimed)
+        sort_catalog(rows);
     return rows;
 }
 string problem(const J &rows, string id)
@@ -589,9 +628,7 @@ J local_viewer(string id)
     };
     auto first = std::find_if(rows.begin(), rows.end(), candidate);
     if (first != rows.end() && std::none_of(std::next(first), rows.end(), candidate)) {
-        for (auto &v : (*first)["descriptor"]["required_env"])
-            if (env(str(v)).empty())
-                throw runtime_error("missing environment variable " + str(v));
+        require_environment((*first)["descriptor"]);
         return *first;
     }
     string error = first == rows.end() ? "No local viewer" : "Multiple local viewers";
@@ -649,10 +686,22 @@ static string prime_run_path()
 
 static J desktop_app(const fs::path &path, const string &prime_run)
 {
-    std::ifstream file(path);
-    string name, exec, type;
+    std::istringstream input;
+    try {
+        Fd file(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+        struct stat st{};
+        if (file < 0 || fstat(file, &st) || !S_ISREG(st.st_mode) || size_t(st.st_size) > metadata_limit)
+            return {};
+        auto data = manifest(file);
+        if (data.size() != size_t(st.st_size))
+            return {};
+        input.str(data);
+    } catch (const runtime_error &) {
+        return {};
+    }
+    string name, exec, type, icon;
     bool entry = false, prefers_gpu = false;
-    for (string line; std::getline(file, line);) {
+    for (string line; std::getline(input, line);) {
         line = trim(line);
         if (line.empty() || line[0] == '#')
             continue;
@@ -668,6 +717,7 @@ static J desktop_app(const fs::path &path, const string &prime_run)
         auto key = line.substr(0, eq), value = line.substr(eq + 1);
         if (key == "Name") name = value;
         if (key == "Exec") exec = value;
+        if (key == "Icon") icon = value;
         if (key == "Type") type = value;
         if (key == "PrefersNonDefaultGPU") prefers_gpu = value == "true";
         if (value == "true" && has({"NoDisplay", "Hidden", "Terminal"}, key))
@@ -677,24 +727,59 @@ static J desktop_app(const fs::path &path, const string &prime_run)
         exec.find('\0') != string::npos)
         return {};
     J cmd = arr();
+    size_t remaining = metadata_limit;
+    auto append = [&](const string &arg) {
+        if (arg.size() >= remaining)
+            throw runtime_error("oversized desktop command");
+        remaining -= arg.size() + 1;
+        cmd.append(arg);
+    };
     try {
-        for (auto arg : split_options(exec)) {
-            for (size_t i = 0; (i = arg.find('%', i)) != string::npos && i + 1 < arg.size();) {
-                if (arg[i + 1] == '%')
-                    arg.erase(i++, 1);
-                else
-                    arg.erase(i, 2);
-            }
-            if (arg.empty())
+        for (auto &token : split_options(exec)) {
+            if (!cmd.empty() && (token == "%F" || token == "%U"))
                 continue;
+            if (!cmd.empty() && token == "%i") {
+                if (!icon.empty()) {
+                    if (!printable(icon))
+                        return {};
+                    append("--icon");
+                    append(icon);
+                }
+                continue;
+            }
+            string arg;
+            for (size_t i = 0; i < token.size(); ++i) {
+                if (token[i] != '%')
+                    arg += token[i];
+                else if (++i == token.size())
+                    return {};
+                else if (token[i] == '%')
+                    arg += '%';
+                else if (cmd.empty())
+                    return {};
+                else if (token[i] == 'c')
+                    arg += name;
+                else if (token[i] == 'k')
+                    arg += path.string();
+                else if (token[i] != 'f' && token[i] != 'u')
+                    return {};
+                if (arg.size() >= remaining)
+                    return {};
+            }
+            if (arg.empty() && !token.empty())
+                continue;
+            if (cmd.empty() && arg.empty())
+                return {};
             if (cmd.empty() && prefers_gpu && !prime_run.empty() && fs::path(arg).filename() != "prime-run")
-                cmd.append(prime_run);
-            cmd.append(arg);
+                append(prime_run);
+            append(arg);
         }
     } catch (const runtime_error &) {
         return {};
     }
-    return cmd.empty() ? J() : obj({{"name", name}, {"cmd", cmd}});
+    if (cmd.empty())
+        return {};
+    return obj({{"name", name}, {"cmd", cmd}});
 }
 
 void launch_settings(J &settings, const J &cfg, const string &id)
@@ -721,22 +806,19 @@ void app_env(Env &vars, const J &cfg, const string &program)
 
 J discover_apps(string priority, const J &cfg)
 {
-    auto rows = discover("", nullptr, priority, cfg);
-    if (cfg["apps"].empty() && cfg["discover_desktop_apps"] != true)
-        return rows;
+    bool desktop = cfg["discover_desktop_apps"] == true;
+    std::set<string> pending, used;
+    auto rows = discover("", nullptr, priority, cfg, false, desktop ? &pending : nullptr, &used);
     J wl, x11;
-    std::set<string> used;
     for (const auto &row : rows) {
-        used.insert(row["id"].asString());
-        if (row.isMember("reason") || row["descriptor"]["roles"][0] != "app")
+        if (row["reason"] != "deferred" &&
+            (row.isMember("reason") || row["descriptor"]["roles"][0] != "app"))
             continue;
         if (row["id"] == "wl")
             wl = row;
         if (row["id"] == "x11")
             x11 = row;
     }
-    if (wl.isNull() && x11.isNull())
-        return rows;
     auto add = [&](string id, const J &app, string tier) {
         if (app.isNull() || reserved(id) || !plugin_id(id) || !used.insert(id).second)
             return;
@@ -744,6 +826,12 @@ J discover_apps(string priority, const J &cfg)
         auto row = backend == "x11" ? x11 : wl;
         if (row.isNull())
             return;
+        if (row.isMember("reason")) {
+            // A targeted lookup refreshes the managed cache by recipe ID.
+            rows.append(obj({{"id", id}, {"tier", tier}, {"reason", "deferred"}}));
+            pending.erase(id);
+            return;
+        }
         row["backend"] = backend;
         row.removeMember("settings");
         launch_settings(row["settings"], cfg, id);
@@ -753,22 +841,22 @@ J discover_apps(string priority, const J &cfg)
         auto &d = row["descriptor"];
         row["id"] = d["id"] = id;
         d["name"] = app["name"];
-        string preview = backend == "x11" ? "X11:" : "Wayland:";
-        for (auto &arg : app["cmd"])
-            preview += " " + str(arg);
-        d["description"] = safe(preview);
+        // Both catalog routes publish the descriptor. Keep command arguments in the recipe.
+        d["description"] = (backend == "x11" ? "X11: " : "Wayland: ") + id;
         d["arguments"] = arr();
         d["default_persistent"] = app.get("persistent", false);
+        if (tier == "desktop" && dump(d).size() > metadata_limit)
+            return;
         rows.append(row);
+        pending.erase(id);
     };
     for (auto &id : cfg["apps"].getMemberNames())
         add(id, cfg["apps"][id], "apps");
-    if (!wl.isNull() && cfg["discover_desktop_apps"] == true) {
-        fs::path home = env("XDG_DATA_HOME");
-        if (!home.is_absolute())
-            home = fs::path(env("HOME")) / ".local/share";
+    if (desktop && !wl.isNull()) {
         std::map<string, fs::path> files;
-        for (auto dir : {home / "applications", fs::path("/usr/share/applications")}) {
+        for (auto dir : {data_home() / "applications", fs::path("/usr/share/applications")}) {
+            if (!dir.is_absolute())
+                continue;
             std::error_code ec;
             for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
                 if (it->path().extension() == ".desktop" && it->is_regular_file(ec))
@@ -784,6 +872,9 @@ J discover_apps(string priority, const J &cfg)
             add(id, desktop_app(path, prime_run), "desktop");
         }
     }
+    for (auto &id : pending)
+        rows.append(obj({{"id", id}, {"reason", "stale setting persistent." + id}}));
+    sort_catalog(rows);
     return rows;
 }
 

@@ -126,10 +126,10 @@ return {
         -- cell_w = 15, -- omit both dimensions to measure the font
         -- cell_h = 37,
         -- shell = "/usr/bin/fish", -- defaults to $SHELL or /bin/sh
-        padding = 0,
-        cursor_style = "block", -- block, beam (alias bar) or underline
-        cursor_blink = false,
-        copy_on_select = true,
+        padding = )LUA" << str(cfg["term.padding"]) << R"LUA(,
+        cursor_style = )LUA" << dump(cfg["term.cursor_style"]) << R"LUA(, -- block, beam (alias bar) or underline
+        cursor_blink = )LUA" << dump(cfg["term.cursor_blink"]) << R"LUA(,
+        copy_on_select = )LUA" << dump(cfg["term.copy_on_select"]) << R"LUA(,
         scrollback = 10000,
         -- selection = "d4be98/3c3836", -- foreground/background, omit for translucent selection
         hide_mouse = true,
@@ -212,7 +212,7 @@ return {
     return out.str();
 }
 
-J defaults()
+J load_defaults(string *diagnostics)
 {
     auto path = config_path();
     if (!fs::exists(path))
@@ -220,7 +220,8 @@ J defaults()
     J cfg = obj({{"prefix", "C-Space"}, {"apps", obj()}, {"discover_desktop_apps", false}});
     auto dir = binary.parent_path();
     auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
-    std::istringstream input(Process({lua, dir / "n2t_config.lua", path}).capture());
+    std::istringstream input(
+        Process({lua, dir / "n2t_config.lua", path}).capture("", diagnostics ? 3 : 0, diagnostics));
     for (string line; std::getline(input, line);) {
         auto eq = line.find('=');
         if (eq == string::npos)
@@ -401,7 +402,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             lookup = [host](string op, J kw) { return request(host, op, kw); };
         rows = catalog(lookup, id);
     };
-    bool literal = false;
+    bool literal = false, plugin = false;
     for (size_t i = 0; i < args.size(); i++) {
         auto a = args[i];
         if (op == "run" && a == "--") {
@@ -426,8 +427,6 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
                 flags["help"] = true;
                 return;
             }
-            if (a == "-p")
-                a = "--persistent";
             if (a == "-c")
                 a = "--continue";
             if (a.rfind("--", 0) != 0)
@@ -472,6 +471,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
                       "version", "capabilities"}, op)) {
                 if (!plugin_id(op) || reserved(op))
                     throw runtime_error("unknown command: " + op);
+                plugin = true;
                 if (literal)
                     tokens.push_back("--");
                 tokens.insert(tokens.end(), args.begin() + i + 1, args.end());
@@ -480,7 +480,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
         } else
             paths.push_back(a);
     }
-    if (!op.empty() && !reserved(op)) {
+    if (plugin) {
         bool bridge = has({"wl", "x11"}, op);
         load(bridge ? "" : op);
         app = application(rows, op);
@@ -526,6 +526,8 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
         op = "picker";
     if (op == "connect" && (flags.isMember("host") || !paths.empty()))
         throw runtime_error("connect takes no destination or --host");
+    if (flags.isMember("viewer") && !plugin && !has({"gui", "picker", "attach", "continue"}, op))
+        throw runtime_error(op + " does not accept --viewer");
     if (op == "config" && flags.isMember("host"))
         throw runtime_error("config is local and does not accept --host");
     if (flags.isMember("overview") && flags.isMember("running"))
@@ -535,7 +537,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
     if (flags.isMember("temporary") && flags.isMember("persistent"))
         throw runtime_error("--temporary cannot be combined with --persistent");
     if (has(automated, op)) {
-        if (flags.isMember("host") || flags.isMember("prefix") || flags.isMember("viewer"))
+        if (flags.isMember("host") || flags.isMember("prefix"))
             throw runtime_error(op + " requires a local management connection");
         if (op == "run" && (!flags.isMember("wait") || tokens.empty() || tokens.front().empty()))
             throw runtime_error("expected run --wait [--json] -- COMMAND [ARGS...]");
@@ -715,6 +717,13 @@ string Options::prefix(string inherited, const J &cfg) const
         throw runtime_error("invalid prefix (try C-Space, C-b or M-a)");
     return key;
 }
+static unsigned session_number(const J &row, const string &key)
+{
+    const auto &v = row[key];
+    if (!v.isUInt() || v.type() == Json::realValue || (key == "id" && !v.asUInt()))
+        throw runtime_error("invalid session " + key);
+    return v.asUInt();
+}
 int Options::execute(Call call, string host, string inherited, const J &cfg, Viewer view) const
 {
     if (flags.isMember("help")) {
@@ -737,7 +746,6 @@ int Options::execute(Call call, string host, string inherited, const J &cfg, Vie
             prefix = str(result["prefix"]);
         ro = result["read_only"].asBool();
         result.removeMember("prefix");
-        result.removeMember("read_only");
     } else if (op == "attach")
         result = call(op, obj({{"target", paths.front()},{"read_only",ro}}));
     else {
@@ -778,7 +786,7 @@ int Options::execute(Call call, string host, string inherited, const J &cfg, Vie
         result = call("launch", kw);
         if (detach) {
             auto row = result["session"];
-            std::cout << row["id"].asString() << " " << str(row["name"]) << "\n";
+            std::cout << session_number(row, "id") << " " << safe(str(row["name"])) << "\n";
             return 0;
         }
     }
@@ -868,31 +876,53 @@ struct StagedConfig {
         check(close(std::exchange(fd.fd, -1)), tmp);
     }
 
-    void replace(const string &path)
+    string exchange(const string &path)
     {
-        check(rename(tmp.c_str(), path.c_str()), "cannot write " + path);
-        tmp.clear();
+        // Never unlink the displaced file on an error after the exchange.
+#if defined(__APPLE__) && defined(RENAME_SWAP)
+        if (renamex_np(tmp.c_str(), path.c_str(), RENAME_SWAP))
+            check(-1, "cannot exchange " + path);
+#elif defined(RENAME_EXCHANGE)
+        if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_EXCHANGE))
+            check(-1, "cannot exchange " + path);
+#else
+        throw runtime_error("atomic config exchange unavailable for " + path);
+#endif
+        return std::exchange(tmp, {});
     }
 };
+
+static Fd lock_config_directory(const string &path)
+{
+    // The parent stays locked across replacements of cli.lua, including init --force.
+    auto parent = fs::path(path).parent_path();
+    Fd fd(check(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), parent.string()));
+    check(flock(fd, LOCK_EX | LOCK_NB), "cannot lock " + path);
+    return fd;
+}
 
 static void init_config(const string &path, bool force)
 {
     fs::create_directories(fs::path(path).parent_path());
+    auto parent = lock_config_directory(path);
     StagedConfig file(path);
     mode_t mask = umask(077);
     umask(mask);
     file.store(default_cli_config(), (force ? 0600 : 0644) & ~mask);
-    if (force)
-        file.replace(path);
-    else if (link(file.tmp.c_str(), path.c_str()) < 0) {
+    if (force) {
+        check(rename(file.tmp.c_str(), path.c_str()), "cannot write " + path);
+        file.tmp.clear();
+    } else if (link(file.tmp.c_str(), path.c_str()) < 0) {
         if (errno == EEXIST)
             throw runtime_error("config already exists: " + path + " (use --force to overwrite)");
         check(-1, "cannot write " + path);
     }
+    check(fsync(parent), "cannot sync " + path);
 }
 
-static void update_config(const string &path)
+void update_config(const string &path, void (*before_exchange)(const string &) = nullptr)
 {
+    auto parent = lock_config_directory(path);
     Fd fd(check(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK), path));
     struct stat before{};
     check(fstat(fd, &before), path);
@@ -912,14 +942,16 @@ static void update_config(const string &path)
         }
     };
     // Editors can ignore the lock or save by replacing the file.
-    auto verify = [&] {
+    auto verify = [&](const string &location) {
         struct stat st{};
-        check(lstat(path.c_str(), &st), path);
+        check(lstat(location.c_str(), &st), location);
         if (st.st_dev != before.st_dev || st.st_ino != before.st_ino || st.st_mode != before.st_mode ||
+            st.st_uid != before.st_uid || st.st_gid != before.st_gid ||
             st.st_size != before.st_size || st.st_mtim.tv_sec != before.st_mtim.tv_sec ||
-            st.st_mtim.tv_nsec != before.st_mtim.tv_nsec || st.st_ctim.tv_sec != before.st_ctim.tv_sec ||
-            st.st_ctim.tv_nsec != before.st_ctim.tv_nsec)
-            throw runtime_error("config changed during update: " + path);
+            st.st_mtim.tv_nsec != before.st_mtim.tv_nsec ||
+            (location == path && (st.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+                                  st.st_ctim.tv_nsec != before.st_ctim.tv_nsec)))
+            throw runtime_error("config changed during update: " + location);
     };
     auto source = read_source();
     auto data = default_cli_config();
@@ -927,7 +959,7 @@ static void update_config(const string &path)
     auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
     auto candidate = Process({lua, dir / "n2t_config.lua", path, "update"})
                          .capture(to_string(data.size()) + "\n" + data + source);
-    verify();
+    verify(path);
     if (candidate == source)
         return;
     if (candidate.empty())
@@ -938,18 +970,27 @@ static void update_config(const string &path)
     backup.store(source, 0600);
     if (read_source() != source)
         throw runtime_error("config changed during update: " + path);
-    verify();
-    auto parent = fs::path(path).parent_path();
-    Fd parent_fd(check(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), parent.string()));
+    verify(path);
     string name = path + ".bak";
     for (size_t i = 1; link(backup.tmp.c_str(), name.c_str()) < 0; ++i) {
         if (errno != EEXIST)
             check(-1, "cannot back up " + path);
         name = path + ".bak." + to_string(i);
     }
-    check(fsync(parent_fd), parent.string());
-    verify();
-    file.replace(path);
+    check(fsync(parent), "cannot sync backup " + name);
+    verify(path);
+    if (before_exchange)
+        before_exchange(path);
+    auto displaced = file.exchange(path);
+    try {
+        check(fsync(parent), "cannot sync " + path);
+        verify(displaced);
+        if (read_source() != source)
+            throw runtime_error("config changed during update");
+    } catch (const exception &e) {
+        throw runtime_error(string(e.what()) + ". Displaced config retained at " + displaced);
+    }
+    check(unlink(displaced.c_str()), displaced);
 }
 
 int command(Args argv)
@@ -1095,13 +1136,15 @@ try {
             std::cout << dump(data) << "\n";
         else {
             std::cout << "ID\tNAME\tPROGRAM\tLIFETIME\tVIEWERS\n";
-            for (auto &r : data["sessions"]) {
+            for (const auto &r : data["sessions"]) {
+                auto id = session_number(r, "id"), viewers = session_number(r, "viewers");
+                if (!r["persistent"].isBool())
+                    throw runtime_error("invalid session persistence");
                 string lifetime = r["persistent"].asBool() ? "persistent" : "temporary";
                 if (r.isMember("expires_in"))
-                    lifetime += " (" + r["expires_in"].asString() + "s left)";
-                std::cout << r["id"].asString() << "\t" << str(r["name"]) << "\t"
-                          << str(r["program"]) << "\t" << lifetime << "\t"
-                          << r["viewers"].asString() << "\n";
+                    lifetime += " (" + to_string(session_number(r, "expires_in")) + "s left)";
+                std::cout << id << "\t" << safe(str(r["name"])) << "\t"
+                          << safe(str(r["program"])) << "\t" << lifetime << "\t" << viewers << "\n";
             }
         }
         return 0;
@@ -1145,13 +1188,11 @@ try {
         acquire = [call, desktop, live_prefix, &opts, &prefix, &cfg, &picker_launch](string op, J kw) {
             if (op == "attach" && !picker_launch.empty())
                 kw["launch_id"] = picker_launch;
-            if (has({"launch", "attach", "continue"}, op)) {
-                kw["_window"] = true;
-                if (desktop) {
-                    kw["desktop"] = true;
-                    if (!live_prefix && (op != "continue" || opts.flags.isMember("prefix")))
-                        kw["_prefix"] = opts.prefix(prefix, cfg);
-                }
+            kw["_window"] = true;
+            if (desktop) {
+                kw["desktop"] = true;
+                if (!live_prefix && (op != "continue" || opts.flags.isMember("prefix")))
+                    kw["_prefix"] = opts.prefix(prefix, cfg);
             }
             return call(op, kw);
         };

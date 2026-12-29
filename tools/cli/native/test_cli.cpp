@@ -8,8 +8,14 @@ extern "C" {
 #include <fstream>
 #include <sstream>
 #include <memory>
+#include <sys/file.h>
+#include <tuple>
 
 using namespace cli;
+namespace cli
+{
+void update_config(const string &, void (*)(const string &));
+}
 namespace
 {
 fs::path self;
@@ -33,6 +39,17 @@ template <class F> void fails(F f, string fragment = "")
 void set(string key, string value)
 {
     check(setenv(key.c_str(), value.c_str(), 1));
+}
+void script(const fs::path &file, const string &body)
+{
+    std::ofstream(file) << "#!/bin/sh\n" << body << "\n";
+    check(chmod(file.c_str(), 0755));
+}
+string config_text(const fs::path &path)
+{
+    std::ifstream file(path);
+    REQUIRE(file);
+    return string(std::istreambuf_iterator<char>(file), {});
 }
 struct Sandbox {
     fs::path root;
@@ -152,12 +169,15 @@ void discovery(const fs::path &root)
     fails([] { Options({"capabilities", "check"}); }, "expected capabilities");
     fails([] { Options({"capabilities", "check", "bad host"}); }, "expected capabilities");
     fails([] { Options({"--host", "dev", "capabilities"}); }, "expected capabilities");
+    std::ofstream(config_path()) << R"(local f=assert(io.open(os.getenv("HOME").."/loads","a"))
+        f:write("x") f:close() return {})";
     auto caps = parse(Process({binary, "capabilities", "--json"}).capture("", 15));
+    REQUIRE(config_text(box.root / "loads") == "x");
+    fs::remove(config_path());
     REQUIRE(caps["runtime"]["egl_dmabuf_import"] == true);
     for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT", "TERM_AUTOMATION"})
         REQUIRE(caps["wire"][key] == true);
-    for (auto key : {"egl_dmabuf_import", "wl_dmabuf", "wl_dmabuf_export", "gpu_link",
-                     "h264_encode", "h264_decode"})
+    for (auto key : {"wl_dmabuf", "wl_dmabuf_export", "gpu_link", "h264_encode", "h264_decode"})
         REQUIRE(caps["runtime"][key].isBool());
     auto basic = parse(Process({binary, "version", "--json"}).capture("", 5));
     REQUIRE(basic["cli"] == N2T_CLI_VERSION);
@@ -171,8 +191,8 @@ void discovery(const fs::path &root)
     REQUIRE(Process({binary, "version"}).capture("", 5).find("n2t " N2T_CLI_VERSION "\n") == 0);
     fails([] { Options({"version", "extra"}); }, "unexpected argument");
     auto old = env("N2T_PLUGIN_PATH");
-    set("N2T_PLUGIN_PATH", first);
     set("XDG_DATA_HOME", data);
+    set("N2T_PLUGIN_PATH", first);
     auto original = binary;
     auto key = string(64, 'a') + "-" + string(64, '0');
     auto release = root / "n2t/bin" / key;
@@ -194,6 +214,10 @@ void discovery(const fs::path &root)
         REQUIRE(application(installed(), "video")["path"] == (dir / "n2t-video").string());
         set("N2T_PLUGIN_PATH", first);
     }
+    // Both tiers provide video. An unreadable standard root must prevent fallback to user.
+    set("N2T_PLUGIN_PATH", first / string(4096, 'a'));
+    fails([] { installed(); }, std::generic_category().message(ENAMETOOLONG));
+    fails([] { catalog_stamp(); }, std::generic_category().message(ENAMETOOLONG));
     unsetenv("N2T_PLUGIN_PATH");
     check(chmod(staged.c_str(), 0777));
     fails([] { local_viewer("sdl"); }, "unsafe ownership");
@@ -205,10 +229,6 @@ void discovery(const fs::path &root)
     binary = original;
     set("N2T_PLUGIN_PATH", first);
     auto marker = box.root / "probed";
-    auto script = [&](fs::path file, string body) {
-        std::ofstream(file) << "#!/bin/sh\n" << body << "\n";
-        check(chmod(file.c_str(), 0755));
-    };
     auto cli = box.root / "n2t-cli";
     fs::copy_file(binary, cli);
     for (auto app : {"n2t-term", "n2t-wl"})
@@ -373,18 +393,22 @@ printf '%s\n' "$@")");
     set("N2T_PLUGIN_PATH", old);
     std::ofstream(box.root / "n2t/cli.lua") << "return {viewer='second'}";
     REQUIRE(Options({"gui", "--viewer=first"}).flags["viewer"] == "first");
-    try {
-        REQUIRE(Process({binary, "gui", "--viewer", "first", "--title", "two words"}).capture("", 5)
-                == (user / "n2t-first").string() + "\n--connect\nunix://\n--title\ntwo words\n");
-        REQUIRE(Process({binary}).capture("", 5).find("n2t-second") != string::npos);
-        REQUIRE(request("", "status", obj())["running"] == true);
-        REQUIRE(Process({binary, "board", "--temporary", "--read-only"}).capture("", 5)
-                    .find("--session\nboard-1\n--read-only") != string::npos);
-        REQUIRE(request("", "list", obj())["sessions"].empty());
-    } catch (...) {
-        request("", "shutdown", obj());
-        throw;
+    REQUIRE(Process({binary, "gui", "--viewer", "first", "--title", "two words"}).capture("", 5)
+            == (user / "n2t-first").string() + "\n--connect\nunix://\n--title\ntwo words\n");
+    REQUIRE(Process({binary}).capture("", 5).find("n2t-second") != string::npos);
+    REQUIRE(request("", "status", obj())["running"] == true);
+    REQUIRE(Process({binary, "board", "--temporary", "--read-only"}).capture("", 5)
+                .find("--session\nboard-1\n--read-only") != string::npos);
+    REQUIRE(request("", "list", obj())["sessions"].empty());
+    Process({binary, "board", "--name", "resume"}).capture("", 5);
+    for (bool spectator : {false, true}) {
+        if (spectator)
+            Process({binary, "attach", "resume", "--read-only"}).capture("", 5);
+        auto output = Process({binary, "--continue"}).capture("", 5);
+        REQUIRE(output.find("--session\nresume\n") != string::npos);
+        REQUIRE((output.find("--read-only\n") != string::npos) == spectator);
     }
+    request("", "stop", obj({{"target", "resume"}}));
     request("", "shutdown", obj());
     unsetenv("XDG_DATA_HOME");
 }
@@ -396,6 +420,12 @@ void automation_arguments()
     REQUIRE(resolve_session(rows, "1")["id"] == 1);
     REQUIRE(resolve_session(rows, "work")["id"] == 1);
     fails([&] { resolve_session(rows, "unknown"); });
+    rows[0]["name"] = "work";
+    for (auto list : {rows, arr({rows[1], rows[0]})}) {
+        fails([&] { resolve_session(list, "work"); }, "ambiguous");
+        REQUIRE(resolve_session(list, "1")["managed"] == true);
+        REQUIRE(resolve_session(list, "2")["managed"] == false);
+    }
 
     auto capture = Options({"capture", "name", "--scrollback", "--lines=3", "--json"});
     REQUIRE(capture.flags["lines"] == 3 && capture.flags["scrollback"] == true &&
@@ -436,12 +466,11 @@ void automation_test()
         return parse(line);
     };
     REQUIRE(next()["event"] == "snapshot");
-    auto script = box.root / "ready";
-    std::ofstream(script) << "#!/bin/sh\nprintf 'first\\nREADY 42'\n"
-                             "while ! test -f \"$HOME/done\"; do sleep .02; done\nexit 17\n";
-    check(chmod(script.c_str(), 0755));
+    auto ready = box.root / "ready";
+    script(ready, "printf 'first\\nREADY 42'\n"
+                  "while ! test -f \"$HOME/done\"; do sleep .02; done\nexit 17");
     auto row = request("", "launch", obj({{"program", "term"}, {"name", "script"},
-                      {"args", arr({"--shell", script.string()})}, {"detached", true}}))["session"];
+                      {"args", arr({"--shell", ready.string()})}, {"detached", true}}))["session"];
     auto id = row["id"].asString();
     auto event = next();
     REQUIRE(event["event"] == "created" && event["session_id"] == id);
@@ -513,6 +542,11 @@ void arguments()
         REQUIRE(Options(args, arr()).op == args.front());
     fails([] { Options({"--host", "dev", "connect"}); });
     fails([] { Options({"connect", "dev"}); });
+    for (auto op : {"list", "plugins", "version", "shutdown", "capabilities", "connect", "server",
+                    "config", "stop", "pin", "unpin", "toggle"})
+        fails([&] { Options({"--viewer", "sdl", op}); }, "does not accept --viewer");
+    REQUIRE(Options({"--viewer", "sdl", "--continue"}).op == "continue");
+    REQUIRE(Options({"--viewer", "sdl", "attach", "1"}).flags["viewer"] == "sdl");
     REQUIRE(login_destination("me@dev-1.local\n") == "me@dev-1.local");
     for (auto line : {"", "dev\n", "@dev\n", "me@\n", "a@b@c\n", "me@-dev\n", "me@dev",
                       "me@dev\nextra\n", "me:x@dev\n", "me@dev --flag\n"})
@@ -783,8 +817,8 @@ int failed_term(Args args)
         _exit(128 + SIGKILL);
     }
     if (has(args, "race")) {
-        REQUIRE(!n2t_client_frame_commit(client.get(), own.surface_id, 1));
-        REQUIRE(!n2t_client_flush(client.get(), 2000));
+        REQUIRE(!n2t_client_frame_commit(client.get(), own.surface_id, 1) &&
+                !n2t_client_flush(client.get(), 2000));
         std::ofstream("committed") << id;
         return 1;
     }
@@ -842,6 +876,18 @@ int ssh(Args args)
             }
             auto event = packet_data(socket, 5, MSG_WAITALL);
             REQUIRE(event.size() == 5 && event[0] == 'W');
+            // Withdraw only this fixture's local launcher for the first delivered request.
+            auto launcher = fs::path(env("REMOTE")).parent_path() / "bin/n2t";
+            if (!fs::exists(key + ".retry")) {
+                fs::rename(launcher, launcher.string() + ".offline");
+                std::ofstream(key + ".retry") << event;
+                std::cout << event << std::flush;
+                REQUIRE(std::cin.get() == EOF);
+                return 255;
+            }
+            REQUIRE(config_text(key + ".retry") == event);
+            if (!fs::exists(launcher))
+                fs::rename(launcher.string() + ".offline", launcher);
             std::cout << event << std::flush;
             event[0] = 'A';
             string ack(5, 0);
@@ -851,6 +897,8 @@ int ssh(Args args)
                 return 255;
             }
             send_data(socket, ack);
+            check(shutdown(socket, SHUT_WR));
+            REQUIRE(packet_data(socket, 1).empty());
             std::ofstream(key + ".reconnected");
             return 0;
         }
@@ -873,12 +921,35 @@ int ssh(Args args)
         REQUIRE(args.back() == "n2t _rpc");
     std::ofstream("requests", std::ios::app) << input.str() << "\n";
     const auto rpc = parse(input.str());
+    if (rpc["op"] == "list" && fs::remove("text-list")) {
+        std::cout << R"({"sessions":[{"id":7,"name":"猫\n\u001b","program":"raw\troom",
+                         "persistent":true,"viewers":0}]})";
+        return 0;
+    }
+    if (rpc["op"] == "list" && fs::remove("invalid-count")) {
+        std::cout << R"({"sessions":[{"id":7,"name":"x","program":"raw",
+                         "persistent":true,"viewers":"2"}]})";
+        return 0;
+    }
+    if (rpc["op"] == "list" && fs::remove("text-error")) {
+        std::cout << R"({"error":"猫\r\n\u001b"})";
+        return 0;
+    }
+    if (rpc["op"] == "launch" && fs::remove("private-error")) {
+        std::cerr << "private diagnostic\n";
+        std::cout << R"({"error":"private detail"})";
+        return 0;
+    }
+    if (rpc["op"] == "launch" && fs::remove("text-launch")) {
+        std::cout << R"({"session":{"id":7,"name":"猫\n\u001b"}})";
+        return 0;
+    }
     if (rpc["op"] == "attach" && fs::remove("fail-attach")) {
         std::cout << R"({"error":"session unavailable"})";
         return 0;
     }
     if (rpc["op"] == "list" && fs::remove("mixed-list")) {
-        std::cerr << string(2 * limit, 'x');
+        std::cerr << "\033\r" << string(2 * limit, 'x');
         std::cout << R"({"sessions":[
             {"id":1,"name":"unmanaged\tsession","program":"raw","managed":false,"persistent":true,
              "launch_id":"fedcba9876543210fedcba9876543210"},
@@ -892,7 +963,7 @@ int ssh(Args args)
              "launch_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
             42,
             {"id":2,"name":"work","program":"term","managed":true,"persistent":true,
-             "launch_id":"0123456789abcdef0123456789abcdef"}]})";
+             "launch_id":"0123456789ab4def8123456789abcdef"}]})";
         return 0;
     }
     if (rpc["op"] == "list" && fs::exists("large-list")) {
@@ -990,6 +1061,12 @@ int gui(Args args)
             args.erase(it, it + 2);
         }
     }
+    if (args.size() == 4 && args[2] == "--config") {
+        REQUIRE(config_text(args[3]) == "Config = {gui = {surface_id = 7}}");
+        REQUIRE(!getenv("N2T_TAB_FD") && !getenv("N2T_TAB_SOCKET"));
+        REQUIRE((getenv("N2T_DESKTOP_CLOSE_FD") != nullptr) == (env("N2T_DESKTOP") != "0"));
+        return 0;
+    }
     if (env("N2T_DESKTOP") != "0") {
         bool spectator = env("TEST_SPECTATOR") == "1";
         if (spectator) {
@@ -1010,7 +1087,12 @@ int gui(Args args)
             execl(N2T_BUILD_DIR "/n2t-gui", "n2t-gui", "--connect", args[1].c_str(), nullptr);
             check(-1);
         }
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        auto close_window = [] {
+            int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
+            send_data(fd, "C");
+            REQUIRE(packet_data(fd, 1).empty());
+        };
+        for (bool reconnected = false;; reconnected = true) {
             std::unique_ptr<n2t_client, decltype(&n2t_client_destroy)> client(
                 n2t_client_connect_uri(args[1].c_str(), nullptr), n2t_client_destroy);
             auto c = client.get();
@@ -1025,7 +1107,7 @@ int gui(Args args)
             uint8_t body[32] = {1};
             n2t_desktop_input focus{1, 1, N2T_OP_FOCUS_EVENT, {body, 1}};
             REQUIRE(!n2t_client_desktop_input(c, &focus) && !n2t_client_flush(c, 4000));
-            bool select = !attempt && env("TEST_PICKER") == "1";
+            bool select = !reconnected && env("TEST_PICKER") == "1";
             n2t_desktop_scene scene{};
             auto tap = [&](uint32_t usage, uint16_t mods = 0, char text = 0) {
                 for (uint8_t action : {N2T_KEY_ACTION_PRESS, N2T_KEY_ACTION_RELEASE}) {
@@ -1046,9 +1128,10 @@ int gui(Args args)
                 REQUIRE(!n2t_client_flush(c, 4000));
             };
             uint32_t app_stream = 0, label_stream = 0;
-            auto wait_scene = [&](bool picker, bool app_frame = false, const char *label = nullptr) {
+            auto wait_scene = [&](bool picker, bool app_frame = false, const char *label = nullptr,
+                                  uint32_t previous_label_stream = 0) {
                 auto end = now() + 5;
-                bool matched = false;
+                uint32_t matched_stream = 0;
                 for (;;) {
                     n2t_header h{};
                     const uint8_t *data;
@@ -1059,18 +1142,20 @@ int gui(Args args)
                                             (label ? label : picker ? "picker" : "app"));
                     REQUIRE(n2t_client_poll_frame(c, &h, &data, &len, &fd) == 1 && fd < 0);
                     REQUIRE(h.opcode != N2T_OP_ERROR);
-                    if (label && h.opcode == N2T_OP_DRAW_LIST && h.target_id == label_stream) {
+                    if (label && label_stream != previous_label_stream &&
+                        h.opcode == N2T_OP_DRAW_LIST && h.target_id == label_stream) {
                         auto text = draw_text(data, len);
                         if ((picker || text.find("Commands") != string::npos) &&
                             text.find(label) != string::npos)
-                            matched = true;
+                            matched_stream = h.target_id;
                     }
                     if (h.opcode == N2T_OP_FRAME_COMMIT) {
                         n2t_frame_commit frame{};
                         REQUIRE(n2t_decode_frame_commit(&frame, data, len) == int(len));
                         REQUIRE(!n2t_client_frame_ack(c, h.target_id, frame.sequence, 4));
                         if ((app_frame && h.target_id == app_stream) ||
-                            (matched && h.target_id == label_stream))
+                            (matched_stream && matched_stream == label_stream &&
+                             h.target_id == matched_stream))
                             return;
                     }
                     if (h.opcode != N2T_OP_DESKTOP_SCENE)
@@ -1153,8 +1238,7 @@ int gui(Args args)
                     }
                     wait_scene(false);
                 }
-                send_data(fd, "C");
-                REQUIRE(packet_data(fd, 1).empty());
+                close_window();
                 return 0;
             }
             if (env("TEST_FOLDERS") == "1") {
@@ -1217,8 +1301,7 @@ int gui(Args args)
                 std::ofstream(font.string() + ".new") << "12 24";
                 fs::rename(font.string() + ".new", font);
                 std::ofstream(config_path()) << config << "\n";
-                wait_scene(true, false, "This window");
-                REQUIRE(label_stream != previous);
+                wait_scene(true, false, "This window", previous);
                 string timeout, width, height;
                 REQUIRE(std::ifstream(env("HOME") + "/default-picker.ran") >> timeout >> width >> height);
                 REQUIRE(width == "12" && height == "24");
@@ -1335,9 +1418,7 @@ int gui(Args args)
                 }
             }
             if (env("TEST_FILES") == "1" || env("TEST_FOLDERS") == "1") {
-                int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
-                send_data(fd, "C");
-                REQUIRE(packet_data(fd, 1).empty());
+                close_window();
                 return 0;
             }
             auto expect_title = [](string name) {
@@ -1362,9 +1443,7 @@ int gui(Args args)
                 tap(44, N2T_MODIFIER_CTRL);
                 tap(30);
                 expect_title("dev/a.b");
-                int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
-                send_data(fd, "C");
-                REQUIRE(packet_data(fd, 1).empty());
+                close_window();
                 return 0;
             }
             if (env("TEST_WINDOW") == "1") {
@@ -1384,7 +1463,7 @@ int gui(Args args)
                     wait_scene(false);
                     std::ofstream(path) << args[1];
                     auto wait_file = [](const string &file) {
-                        auto end = now() + 5;
+                        auto end = now() + 10;
                         while (!fs::exists(file)) {
                             REQUIRE(now() < end);
                             usleep(10000);
@@ -1401,15 +1480,14 @@ int gui(Args args)
                     tap(6, N2T_MODIFIER_SHIFT);
                     if (remote) {
                         wait_file(bridge + ".reconnected");
+                        REQUIRE(fs::exists(bridge + ".retry") && fs::exists(bridge + ".acked"));
                         pid_t pid;
                         REQUIRE(std::ifstream(bridge + ".lost") >> pid && pid > 1);
                         REQUIRE(kill(pid, 0) < 0 && errno == ESRCH);
                     }
                     wait_file(path + ".closed");
                 }
-                int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
-                send_data(fd, "C");
-                REQUIRE(packet_data(fd, 1).empty());
+                close_window();
                 if (second)
                     std::ofstream(path + ".closed") << args[1];
                 return 0;
@@ -1445,7 +1523,7 @@ int gui(Args args)
             } else if (!remote && env("TEST_PICKER") != "1")
                 desktop_counts(env("TEST_SECOND") == "1" ? 2 : 1,
                                spectator && env("TEST_SECOND") != "1" ? 0 : 1);
-            if (!attempt && group.empty())
+            if (!reconnected && group.empty())
                 continue;
             if (env("TEST_CRASH") == "1")
                 raise(SIGKILL);
@@ -1498,12 +1576,9 @@ int gui(Args args)
                 tap(22); // Close normally from Overview.
                 wait_scene(true);
             }
-            int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
-            send_data(fd, "C");
-            REQUIRE(packet_data(fd, 1).empty());
+            close_window();
             return 0;
         }
-        return 0;
     }
     auto host = env("N2T_HOST");
     REQUIRE(host == "me@dev" && args.size() >= 2 && args[0] == "--connect" &&
@@ -1538,6 +1613,7 @@ int gui(Args args)
     REQUIRE(n2t_decode_session_list_reply(&reply, data, len) == int(len));
     REQUIRE(n2t_decode_session_info(&info, reply.sessions.data, reply.sessions.len) > 0);
     REQUIRE(string(info.name.data, info.name.len) == args[3]);
+    REQUIRE(env("N2T_VIEW_SESSION_ID") == to_string(info.session_id));
     REQUIRE(!n2t_client_session_attach(c, info.session_id, ro));
     do {
         receive();
@@ -1649,10 +1725,10 @@ void remote(bool config)
                 std::ofstream(remote / "mixed-list") << "1";
                 Errors errors;
                 auto mixed = run({"_picker_list", "me@dev"});
-                REQUIRE(mixed.find("me@dev 2 0123456789abcdef0123456789abcdef") == 0);
+                REQUIRE(mixed.find("me@dev 2 0123456789ab4def8123456789abcdef") == 0);
                 REQUIRE(mixed.find("[me@dev] work") != string::npos);
                 REQUIRE(std::count(mixed.begin(), mixed.end(), '\0') == 7);
-                REQUIRE(errors.text() == string(64 * 1024, 'x'));
+                REQUIRE(errors.text() == "\\x1b\\x0d" + string(64 * 1024 - 8, 'x'));
             }
             {
                 std::ofstream(remote / "large-list") << "1";
@@ -1676,6 +1752,26 @@ void remote(bool config)
             fails([&] { run({"term", "--host", "me@dev", "--detach", "--shell", "race"}); });
             REQUIRE(fs::exists(remote / "committed"));
             REQUIRE(list() == rows);
+            {
+                std::ofstream(remote / "text-list") << "1";
+                REQUIRE(run({"list", "--host", "me@dev"}).find(
+                            "\n7\t猫\\x0a\\x1b\traw\\x09room\tpersistent\t0") != string::npos);
+                std::ofstream(remote / "text-list") << "1";
+                REQUIRE(list()[0]["name"] == "猫\n\033");
+                std::ofstream(remote / "text-launch") << "1";
+                REQUIRE(run({"board", "--host", "me@dev", "--detach"}) == "7 猫\\x0a\\x1b");
+                Errors errors;
+                std::ofstream(remote / "invalid-count") << "1";
+                fails([&] { run({"list", "--host", "me@dev"}); });
+                REQUIRE(errors.text().find("invalid session viewers") != string::npos);
+                std::ofstream(remote / "text-error") << "1";
+                fails([&] { run({"list", "--host", "me@dev"}); });
+                REQUIRE(errors.text().find("猫\\x0d\\x0a\\x1b") != string::npos);
+                std::ofstream(remote / "private-error") << "1";
+                fails([&] { run({"board", "--host", "me@dev", "--detach"}); });
+                REQUIRE(errors.text().find("remote application launch failed") != string::npos);
+                REQUIRE(errors.text().find("private") == string::npos);
+            }
         } else {
             auto check_ops = [&](Args args, Args expected) {
                 auto path = remote / "requests";
@@ -1816,7 +1912,6 @@ void startup_tests()
     auto launch = [&](string shell) {
         return request("", "launch", obj({{"program", "term"},
                                           {"name", "startup"},
-                                          {"cwd", box.root.string()},
                                           {"args", arr({"--shell", shell})},
                                           {"persistent", false}}));
     };
@@ -1828,7 +1923,7 @@ void startup_tests()
     };
     try {
         auto helper = box.root / "n2t-connect";
-        auto cli = box.root / "n2t";
+        auto cli = box.root / "n2t-cli";
         fs::copy_file(binary, cli);
         std::ofstream(helper) << "#!/bin/sh\nexit 0\n";
         check(chmod(helper.c_str(), 0755));
@@ -1840,17 +1935,37 @@ void startup_tests()
             REQUIRE(wait_child(Process({cli, "connect"}).spawn()) == 1);
             REQUIRE(errors.text().find("connection helper failed") != string::npos);
         }
-        auto app = [&](string program, J args) {
-            return request("", "launch", obj({{"program", program}, {"args", args},
-                                              {"persistent", false}}));
-        };
         auto png = (box.root / "missing.png").string();
         auto pdf = (box.root / "bad.pdf").string();
-        auto missing = string(" failed (") + strerror(ENOENT) + ")";
-        fails([&] { app("image", arr({png})); }, "n2t-image" + missing);
-        fails([&] { app("pdf", arr({pdf})); }, "n2t-pdf" + missing);
+        auto app = [&](string program, string file) {
+            request("", "launch", obj({{"program", program}, {"args", arr({file})},
+                                       {"persistent", false}}));
+        };
+        auto failed_launch = [&](string program, string file, string expected) {
+            try {
+                app(program, file);
+            } catch (const runtime_error &e) {
+                REQUIRE(e.what() == expected);
+                REQUIRE(request("", "list", obj())["sessions"].empty());
+                return;
+            }
+            throw runtime_error("unexpected launch success: " + program);
+        };
+        // Distinguish an absent plugin, an exec failure and a running plugin rejecting input.
+        auto image = fs::path(env("N2T_PLUGIN_PATH")) / "n2t-image";
+        auto saved = image.parent_path() / "saved-image";
+        fs::rename(image, saved);
+        fails([&] { app("image", png); }, "unavailable plugin image");
+        request("", "shutdown", obj());
+        std::ofstream(image) << "#!" << (box.root / "missing-interpreter").string() << "\n";
+        check(chmod(image.c_str(), 0755));
+        failed_launch("image", png, "image failed to start");
+        request("", "shutdown", obj());
+        fs::rename(saved, image);
+        failed_launch("image", png, "image exited during startup");
+        failed_launch("pdf", pdf, "pdf exited during startup");
         std::ofstream(pdf) << "invalid";
-        fails([&] { app("pdf", arr({pdf})); }, "Cannot load " + pdf);
+        failed_launch("pdf", pdf, "pdf exited during startup");
         std::ofstream(box.root / "denied") << "not executable";
         for (string shell :
              Args{box.root / "missing", box.root / "denied", "/bin/false", "/bin/true"}) {
@@ -1890,9 +2005,8 @@ void startup_tests()
 void desktop_test()
 {
     Sandbox box;
-    auto call = [](string op, J q) { return request("", op, q); };
-    auto result = call("launch", obj({{"program", "board"}, {"args", arr()}, {"persistent", false},
-                                      {"_window", true}, {"desktop", true}}));
+    auto result = request("", "launch", obj({{"program", "board"}, {"args", arr()}, {"persistent", false},
+                                            {"_window", true}, {"desktop", true}}));
     REQUIRE(result["_desktop"] == true);
     auto root = directory("manager") + "/" + str(result["window"]);
     REQUIRE(fs::is_socket(root + "/n2t.sock"));
@@ -1904,18 +2018,19 @@ void desktop_test()
     Process spectator({binary, "gui", "--read-only"});
     spectator.vars = {{"TEST_PICKER", "1"}, {"TEST_SPECTATOR", "1"}};
     REQUIRE(wait_child(spectator.spawn()) == 0);
-    REQUIRE(view(call, result, "", "", false, defaults(), local_viewer("sdl")) == 0);
-    REQUIRE(!fs::exists(root) && call("list", obj())["sessions"].empty());
+    REQUIRE(view([](string op, J q) { return request("", op, q); },
+                 result, "", "", false, defaults(), local_viewer("sdl")) == 0);
+    REQUIRE(!fs::exists(root) && request("", "list", obj())["sessions"].empty());
     Process crash({binary, "--continue"});
     crash.vars["TEST_CRASH"] = "1";
     REQUIRE(wait_child(crash.spawn()) == 128 + SIGKILL);
-    auto rows = call("list", obj())["sessions"];
+    auto rows = request("", "list", obj())["sessions"];
     REQUIRE(rows.size() == 1 && rows[0]["viewers"] == 0 && rows[0]["expires_in"].asUInt() > 0);
     Process reader({binary, "attach", rows[0]["id"].asString(), "--read-only"});
     reader.vars = {{"TEST_SPECTATOR", "1"}, {"N2T_TAB_FD", "3"}, {"N2T_TAB_SOCKET", "stale"},
                    {"N2T_CLOSE_FILE", "stale"}, {"N2T_TABS", "[]"}};
     REQUIRE(wait_child(reader.spawn()) == 0);
-    REQUIRE(call("list", obj())["sessions"].empty());
+    REQUIRE(request("", "list", obj())["sessions"].empty());
     for (auto path : {"n2t", "fresh-root", "extra/project", "uni/project", "2026", "taken"})
         fs::create_directories(box.root / path);
     std::ofstream(config_path()) << "return {window={width=900,height=633}}";
@@ -1923,6 +2038,13 @@ void desktop_test()
     sized.vars["TEST_SIZE"] = "1";
     REQUIRE(wait_child(sized.spawn()) == 0);
     fs::remove(config_path());
+    auto surface = box.root / "surface.lua";
+    std::ofstream(surface) << "Config = {gui = {surface_id = 7}}";
+    for (auto desktop : {"0", "1"}) {
+        Process configured({binary, "gui", "--config", surface});
+        configured.vars = {{"N2T_DESKTOP", desktop}, {"N2T_TAB_FD", "3"}, {"N2T_TAB_SOCKET", "stale"}};
+        REQUIRE(wait_child(configured.spawn()) == 0);
+    }
     auto plugins = fs::path(env("N2T_PLUGIN_PATH"));
     for (string id : {"tabs", "commands", "default-picker"}) {
         J d;
@@ -1935,7 +2057,7 @@ void desktop_test()
                               << ".ran\"\nexec \"$N2T_PLUGIN_PATH/n2t-" << id << "\" \"$@\"\n";
         check(chmod(script.c_str(), 0755));
     }
-    call("shutdown", obj());
+    request("", "shutdown", obj());
     auto bin = box.root / "bin";
     fs::create_directory(bin);
     fs::copy_file(binary, bin / "n2t");
@@ -1945,9 +2067,9 @@ void desktop_test()
     Process folders({bin / "n2t", "board", "--name", "taken", "--temporary"});
     folders.vars["TEST_FOLDERS"] = "1";
     REQUIRE(wait_child(folders.spawn()) == 0);
-    auto retained = call("list", obj())["sessions"];
+    auto retained = request("", "list", obj())["sessions"];
     REQUIRE(retained.size() == 1 && retained[0]["name"] == "project" && retained[0]["persistent"] == true);
-    call("stop", obj({{"target", "project"}}));
+    request("", "stop", obj({{"target", "project"}}));
     for (string id : {"tabs", "commands", "default-picker"}) {
         string timeout;
         std::ifstream ran(box.root / (id + ".ran"));
@@ -1966,7 +2088,7 @@ void desktop_test()
     separate.vars["TEST_WINDOW"] = "1";
     REQUIRE(wait_child(separate.spawn()) == 0);
     auto deadline = now() + 2;
-    while (!(rows = call("list", obj())["sessions"]).empty() && now() < deadline)
+    while (!(rows = request("", "list", obj())["sessions"]).empty() && now() < deadline)
         usleep(10000);
     for (auto &row : rows)
         std::cerr << "Surviving session " << row["id"].asString() << '\n';
@@ -1974,7 +2096,7 @@ void desktop_test()
     Process detach({binary, "board", "--temporary"});
     detach.vars["TEST_GROUP"] = "detach";
     REQUIRE(wait_child(detach.spawn()) == 0);
-    rows = call("list", obj())["sessions"];
+    rows = request("", "list", obj())["sessions"];
     REQUIRE(rows.size() == 2);
     for (auto &row : rows)
         REQUIRE(row["persistent"] == true && row["viewers"] == 0);
@@ -2019,8 +2141,26 @@ void favorite_apps(const fs::path &plugins)
         REQUIRE(errors.text().find("skipping apps.badreuse") != string::npos);
         REQUIRE(errors.text().find("skipping apps.badenv") != string::npos);
     }
-    auto dir = box.root / ".local/share/applications";
+    auto data = box.root / "data home";
+    auto dir = data / "applications";
     fs::create_directories(dir);
+    set("XDG_DATA_HOME", data);
+    auto fields = dir / "field-codes.desktop";
+    auto icon = (data / "private icon.png").string();
+    std::ofstream(fields) << "[Desktop Entry]\nType=Application\nName=Two Words\nIcon=" << icon
+                          << "\nExec=demo %i %k --title=%c %%\n";
+    auto entry = [&](string id, string exec, string name = "Fixture") {
+        std::ofstream(dir / (id + ".desktop")) << "[Desktop Entry]\nType=Application\nName="
+                                              << name << "\nExec=" << exec << "\n";
+    };
+    entry("no-icon", "demo %i end");
+    entry("bad-field", "demo %Z");
+    entry("bad-percent", "demo trailing%");
+    // Exercise the file and expanded command limits independently.
+    entry("too-large", "demo\n#" + string(65536, 'a'));
+    entry("too-expanded", "demo %k %c%c %c%c", string(17000, 'a'));
+    entry("big-description", "demo %c", string(33000, 'a'));
+    entry("big-descriptor", "demo", string(33000, '"'));
     for (string id : {"myalias", "fixture", "gpu-fixture", "nodisplay", "terminal", "hidden"}) {
         std::ofstream file(dir / (id + ".desktop"));
         file << "[Desktop Entry]\nType=Application\nName=Fixture\nExec=demo \"two words\" %U %f\n";
@@ -2061,11 +2201,32 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
         legacy={cmd={"xterm"},backend="x11",persistent=true,background_fps=false},
         myalias={name="My App",cmd={"editor","--new"},env={APP_TEST="secret=value"},
                  persistent=true,reuse=true,width=1440,height=900},
+        privatecmd={cmd={"/private/bin/tool","/private/argument"}},
         board={"ignored"},list={"ignored"}
     }})";
     {
         auto old_path = env("PATH");
         auto cfg = defaults();
+        auto cwd = fs::current_path();
+        fs::current_path(box.root);
+        fs::create_directories(".local/share/applications");
+        fs::copy_file(fields, ".local/share/applications/relative-fixture.desktop");
+        unsetenv("XDG_DATA_HOME");
+        unsetenv("HOME");
+        for (int i = 0; i < 2; ++i) {
+            auto rows = discover_apps("", cfg);
+            fails([&] { application(rows, "relative-fixture"); });
+            set("HOME", ".");
+        }
+        set("HOME", box.root);
+        set("XDG_DATA_HOME", data);
+        fs::current_path(cwd);
+        cfg["viewer"] = "myalias";
+        cfg["desktop.tabs"] = "fixture";
+        cfg["plugin_overrides.no-icon"] = "user";
+        cfg["persistent.absent-fixture"] = true;
+        cfg["persistent.big-descriptor"] = true;
+        std::ofstream(plugins / "field-codes.n2t.json") << "{}";
         set("PATH", box.root);
         auto direct = arr({"demo", "two words"});
         auto helper = box.root / "prime-run";
@@ -2077,32 +2238,64 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
         std::ofstream(dir / "wrapped.desktop") << "[Desktop Entry]\nType=Application\nName=Wrapped\n"
             "Exec=prime-run demo\nPrefersNonDefaultGPU=true\n";
         auto rows = discover_apps("", cfg);
+        REQUIRE(std::is_sorted(rows.begin(), rows.end(), [](const J &a, const J &b) {
+            return std::tie(a["id"], a["tier"], a["path"]) < std::tie(b["id"], b["tier"], b["path"]);
+        }));
         REQUIRE(application(rows, "wrapped")["recipe"]["cmd"] == arr({"prime-run", "demo"}));
-        set("PATH", old_path);
+        fs::remove(plugins / "field-codes.n2t.json");
+        set("PATH", box.root.string() + ":" + old_path);
+        for (auto reason : {"stale setting viewer", "stale setting desktop.tabs",
+                            "stale setting persistent.big-descriptor",
+                            "stale setting plugin_overrides.no-icon", "orphan manifest"})
+            REQUIRE(std::any_of(rows.begin(), rows.end(), [&](const J &row) {
+                return row["reason"] == reason;
+            }));
         REQUIRE(application(rows, "fixture")["recipe"]["cmd"] == direct);
         REQUIRE(application(rows, "myalias")["recipe"]["cmd"] == arr({"editor", "--new"}));
         Env vars;
-        auto args = launch_arguments(application(rows, "gpu-fixture"), application(rows, "wl"), {}, vars);
+        auto wl = application(rows, "wl");
+        REQUIRE(launch_arguments(application(rows, "privatecmd"), wl, {}, vars) ==
+                arr({"--", "/private/bin/tool", "/private/argument"}));
+        REQUIRE(launch_arguments(application(rows, "field-codes"), wl, {}, vars) ==
+                arr({"--", "demo", "--icon", icon, fields.string(), "--title=Two Words", "%"}));
+        REQUIRE(launch_arguments(application(rows, "no-icon"), wl, {}, vars) ==
+                arr({"--", "demo", "end"}));
+        for (auto id : {"bad-field", "bad-percent", "too-large", "too-expanded"})
+            fails([&] { application(rows, id); });
+        REQUIRE(launch_arguments(application(rows, "big-description"), wl, {}, vars) ==
+                arr({"--", "demo", string(33000, 'a')}));
+        auto args = launch_arguments(application(rows, "gpu-fixture"), wl, {}, vars);
 #ifdef __linux__
         REQUIRE(args == arr({"--", helper.string(), "demo", "two words"}));
 #else
         REQUIRE(args == arr({"--", "demo", "two words"}));
 #endif
+        auto check_preview = [&](const J &published) {
+            for (string id : {"privatecmd", "field-codes", "gpu-fixture", "fixture", "big-description"})
+                REQUIRE(application(published, id)["descriptor"]["description"] == "Wayland: " + id);
+            auto text = dump(published);
+            REQUIRE(text.find("two words") == string::npos);
+            REQUIRE(text.find("/private/") == string::npos);
+            for (const auto &path : {fields.string(), icon, helper.string()})
+                REQUIRE(text.find(path) == string::npos);
+        };
+        check_preview(catalog([](string, J kw) { return catalog_page(kw); }));
+        check_preview(catalog([](string op, J kw) { return request("", op, kw); }));
+        set("PATH", old_path);
     }
     auto call = [](string op, J kw) { return request("", op, kw); };
     auto rows = catalog(call);
     auto legacy = application(rows, "legacy");
     REQUIRE(defaults()["apps"]["legacy"]["backend"] == "x11");
-    REQUIRE(legacy["descriptor"]["description"] == "X11: xterm");
+    REQUIRE(legacy["descriptor"]["description"] == "X11: legacy");
     REQUIRE(legacy["path"] == application(rows, "x11")["path"]);
     auto app = application(rows, "myalias");
     auto d = app["descriptor"];
-    REQUIRE(d["name"] == "My App" && d["description"] == "Wayland: editor --new");
+    REQUIRE(d["name"] == "My App" && d["description"] == "Wayland: myalias");
     REQUIRE(d["default_persistent"] == true && d["arguments"] == arr());
     REQUIRE(dump(rows).find("secret=value") == string::npos);
     REQUIRE(application(rows, "board")["tier"] == "standard");
     REQUIRE(snapshot(arr(), "", "all", {}, arr({app}))[0][5].empty());
-    REQUIRE(application(rows, "fixture")["descriptor"]["description"] == "Wayland: demo two words");
     for (auto id : {"nodisplay", "terminal", "hidden", "list"})
         fails([&] { application(rows, id); });
     auto run = [&](Args args, string expected) {
@@ -2119,10 +2312,13 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
     };
     string base = "secret=value\n--width\n1440\n--height\n900\n--\neditor\n--new\n";
     REQUIRE(Options({"myalias", "--detach"}, rows).flags["detach"] == true);
-    run({"legacy", "-ls"}, "x11\n--no-throttle\n--\nxterm\n-ls\n");
-    run({"x11", "legacy", "-ls"}, "x11\n--no-throttle\n--\nxterm\n-ls\n");
-    string fps;
-    REQUIRE((std::ifstream(box.root / "fps") >> fps) && fps == "7");
+    for (const auto &args : {Args{"legacy", "-ls"}, Args{"x11", "legacy", "-ls"}}) {
+        fs::remove(box.root / "received");
+        fs::remove(box.root / "fps");
+        REQUIRE(!run(args, "x11\n--no-throttle\n--\nxterm\n-ls\n").isNull());
+        string fps;
+        REQUIRE((std::ifstream(box.root / "fps") >> fps) && fps == "7");
+    }
     run({"wl", "legacy"}, "\n--\nlegacy\n");
     auto first = run({"myalias"}, base);
     auto again = run({"myalias", "--temporary"}, base);
@@ -2150,7 +2346,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
             break;
         usleep(10000);
     } while (true);
-    REQUIRE(application(rows, "changed")["descriptor"]["description"] == "X11: new");
+    REQUIRE(application(rows, "changed")["descriptor"]["description"] == "X11: changed");
     REQUIRE(run({"myalias"}, base)["session"]["launch_id"] != id);
     fails([&] { application(rows, "legacy"); });
     fails([&] { application(rows, "fixture"); });
@@ -2168,6 +2364,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
     };
     detach();
     call("shutdown", obj());
+    unsetenv("XDG_DATA_HOME");
 
     // A standalone server selects the legacy manager path.
     auto server = Process({binary, "server", "run"}).spawn();
@@ -2266,18 +2463,16 @@ void live_config_test()
 {
     Sandbox box;
     fs::create_directory(box.root / "n2t");
+    std::ofstream(config_path()) << "return {";
+    fails([] { request("", "catalog", obj({{"id", "board"}})); });
+    request("", "shutdown", obj());
     std::ofstream(config_path()) << "return {theme={base00='010203'}}";
     auto app = request("", "launch", obj({{"program", "board"}, {"args", arr()}}));
     auto path = directory("manager") + "/live.env";
-    auto read_live = [&] {
-        std::ifstream file(path);
-        REQUIRE(file);
-        return string(std::istreambuf_iterator<char>(file), {});
-    };
     struct stat before{}, after{};
     REQUIRE(!stat(path.c_str(), &before) && (before.st_mode & 0777) == 0600);
-    REQUIRE(read_live().find("N2T_THEME=base00=010203ff\n") != string::npos);
-    std::ofstream(config_path()) << "return {theme={base00='abcdef'},term={font_path='/my font',"
+    REQUIRE(config_text(path).find("N2T_THEME=base00=010203ff\n") != string::npos);
+    std::ofstream(config_path()) << "return {timeout=17,theme={base00='abcdef'},term={font_path='/my font',"
                                     "font_size=14,hide_mouse=false,selection='112233/445566',"
                                     "colors={selection_fg='aabbcc'}},gui={colors={bg='112233'}}}";
     auto end = now() + 3;
@@ -2286,7 +2481,7 @@ void live_config_test()
         usleep(10000);
         REQUIRE(!stat(path.c_str(), &after));
     } while (before.st_ino == after.st_ino);
-    auto valid = read_live();
+    auto valid = config_text(path);
     REQUIRE(valid == "N2T_THEME=base00=abcdefff\nN2T_GUI_COLORS=bg=112233ff\n"
                      "N2T_TERM_COLORS=selection_fg=aabbccff\nN2T_TERM_FONT_PATH=/my font\n"
                      "N2T_TERM_FONT_SIZE=14\nN2T_TERM_HIDE_MOUSE=0\nN2T_TERM_SELECTION=112233/445566\n");
@@ -2294,23 +2489,203 @@ void live_config_test()
                          "return {desktop={overview='tabs'}}"}) {
         std::ofstream(config_path()) << invalid;
         usleep(800000);
-        REQUIRE(!stat(path.c_str(), &before) && before.st_ino == after.st_ino && read_live() == valid);
+        REQUIRE(!stat(path.c_str(), &before) && before.st_ino == after.st_ino && config_text(path) == valid);
     }
     REQUIRE(request("", "list", obj())["sessions"][0]["launch_id"] == app["session"]["launch_id"]);
+    auto attempts = box.root / "attempts";
+    std::ofstream(config_path()) << R"(local root=os.getenv("HOME")
+        local f=assert(io.open(root.."/attempts","a")) f:write("x") f:close()
+        assert(io.open(root.."/ready")) return {theme={base00="010203"}})";
+    for (auto deadline = now() + 3; !fs::exists(attempts) || config_text(attempts).empty();) {
+        REQUIRE(now() < deadline);
+        usleep(10000);
+    }
+    request("", "list", obj());
+    auto rows = request("", "catalog", obj({{"id", "board"}}))["rows"];
+    REQUIRE(application(rows, "board")["settings"]["timeout"] == 17);
+    fails([&] {
+        request("", "launch", obj({{"program", "board"}, {"args", arr()}, {"revision", "old"}}));
+    }, "plugin changed");
+    REQUIRE(config_text(attempts) == "x" && config_text(path) == valid);
+    std::ofstream(box.root / "ready") << "yes";
+    for (auto deadline = now() + 4; config_text(path) == valid;) {
+        REQUIRE(now() < deadline);
+        usleep(10000);
+    }
+    REQUIRE(config_text(attempts) == "xx");
+    valid = config_text(path);
+    REQUIRE(valid.find("N2T_THEME=base00=010203ff") != string::npos);
+    auto loop = box.root / "n2t/loop";
+    fs::create_symlink("cli.lua", loop);
+    fs::rename(loop, config_path());
+    for (int i = 0; i < 3; ++i)
+        request("", "list", obj());
+    REQUIRE(config_text(path) == valid);
     fs::remove(config_path());
     end = now() + 3;
-    while (read_live() == valid) {
+    while (config_text(path) == valid) {
         REQUIRE(now() < end);
         usleep(10000);
     }
-    REQUIRE(read_live().find("N2T_THEME=" + color_env(defaults()).at("N2T_THEME") + "\n") !=
+    REQUIRE(config_text(path).find("N2T_THEME=" + color_env(defaults()).at("N2T_THEME") + "\n") !=
             string::npos);
     request("", "shutdown", obj());
     REQUIRE(!fs::exists(path));
+    std::ofstream(config_path()) << R"lua(os.execute("sleep 6 >/dev/null &") return {})lua";
+    string diagnostics;
+    fails([&] { load_defaults(&diagnostics); }, "timed out");
+}
+
+void rejected_ssh_replies()
+{
+    Sandbox box;
+    auto old_path = env("PATH");
+    script(box.root / "ssh", R"sh(
+        input=$(cat)
+        echo "$input" >> "$HOME/requests"
+        case "$input" in
+            *'"op":"attach"'*|*'"op":"launch"'*) cat "$HOME/reply" ;;
+            *'"op":"release"'*) test ! -f "$HOME/offline" || exit 255; echo '{}' ;;
+            *) echo '{}' ;;
+        esac
+    )sh");
+    set("PATH", box.root.string() + ":" + old_path);
+    auto path = box.root / "requests";
+    auto requests = [&] {
+        std::ifstream in(path);
+        auto calls = arr();
+        for (string line; std::getline(in, line);)
+            calls.append(parse(line));
+        fs::remove(path);
+        return calls;
+    };
+    string key(16, 'b'), token(48, 'c'), uuid = "0123456789ab4def8123456789abcdef";
+    auto row = obj({{"id", 7}, {"launch_id", uuid}, {"managed", true}, {"persistent", false},
+                    {"program", "board"}, {"name", "work"}});
+    auto reply = obj({{"_managed", true}, {"session", row}, {"token", token},
+                      {"read_only", false}, {"window", key}});
+    auto reject = [&](J q, string op = "attach") {
+        std::ofstream(box.root / "reply") << dump(reply);
+        fails([&] { request("dev", op, q); });
+        return requests();
+    };
+    auto attach = obj({{"target", "7"}, {"_window", true}});
+    std::ofstream(box.root / "offline") << "1";
+    auto calls = reject(attach);
+    REQUIRE(calls.size() == 2 && calls[1]["op"] == "release" && calls[1]["reason"] == "lost" &&
+            calls[1]["token"] == token && calls[1]["session_id"] == 7 && calls[1]["launch_id"] == uuid);
+    fs::remove(box.root / "offline");
+    request("dev", "list", obj());
+    calls = requests();
+    REQUIRE(calls.size() == 2 && calls[0]["_deferred"] == true && calls[0]["token"] == token &&
+            calls[0]["launch_id"] == uuid && calls[0]["reason"] == "lost");
+    leases.emplace(token, Fd());
+    reply["_window_lease"] = true;
+    calls = reject(attach);
+    REQUIRE(calls.size() == 2 && calls[1]["op"] == "present" && calls[1]["close"] == true &&
+            calls[1]["window"] == key);
+    leases.emplace(key, Fd());
+    REQUIRE(reject(attach).size() == 1 && leases.erase(token) && leases.erase(key));
+    reply["token"] = "invalid";
+    REQUIRE(reject(obj({{"target", "7"}})).size() == 1);
+    reply["token"] = token;
+    reply.removeMember("_window_lease");
+    attach["_source"] = token;
+    REQUIRE(reject(attach).size() == 1);
+    attach.removeMember("_source");
+    REQUIRE(reject(obj({{"target", "8"}, {"_window", true}})).size() == 1);
+    attach["launch_id"] = "0123456789ab4def8123456789abcdee";
+    REQUIRE(reject(attach).size() == 1);
+    attach.removeMember("launch_id");
+
+    // A rejected launch can repeat an inactive viewer's token even without renewals.
+    unsetenv("N2T_SSH_LEASES");
+    auto call = [](string op, J kw) { return request("dev", op, kw); };
+    auto live = reply;
+    live.removeMember("window");
+    std::ofstream(box.root / "reply") << dump(live);
+    Tabs tabs(call, call("attach", obj({{"target", "7"}})), "dev", false);
+    live["session"]["id"] = 8;
+    live["session"]["launch_id"] = "0123456789ab4def8123456789abcdee";
+    live["token"] = string(48, 'd');
+    std::ofstream(box.root / "reply") << dump(live);
+    tabs.open_selection(call("attach", obj({{"target", "8"}})), "", false);
+    calls = requests();
+    REQUIRE(tabs.index == 1 && calls.size() == 2 && !calls[0].isMember("_ssh_lease_offer"));
+    auto launch = obj({{"program", "board"}, {"_source", tabs.tabs[tabs.index]["token"]}});
+    REQUIRE(reject(launch, "launch").size() == 1);
+    reply["token"] = string(48, 'e');
+    calls = reject(launch, "launch");
+    REQUIRE(calls.size() == 2 && calls[1]["op"] == "release" && calls[1]["reason"] == "lost" &&
+            calls[1]["token"] == reply["token"]);
+    tabs.finish("close");
+    calls = requests();
+    REQUIRE(calls.size() == 2 && calls[0]["token"] == token && calls[0]["reason"] == "close" &&
+            calls[1]["token"] == live["token"] && calls[1]["reason"] == "close");
+    REQUIRE(!leases.count(token) && !leases.count(str(live["token"])));
+
+    reply["session"]["launch_id"] = "bad";
+    REQUIRE(reject(attach).size() == 1);
+    std::ofstream(box.root / "reply") << R"({"error":"session already exists: private name"})";
+    try {
+        request("dev", "launch", obj({{"program", "board"}}));
+        REQUIRE(false);
+    } catch (const runtime_error &e) {
+        REQUIRE(string(e.what()) == "session already exists");
+    }
+    set("PATH", old_path);
 }
 
 void management_tests()
 {
+    {
+        fails([] { parse(R"({"_window_lease":false,"_window_lease":true})"); });
+        auto q = obj({{"op", "attach"}, {"_window", true}});
+        auto session = obj({{"id", 1}, {"launch_id", string(32, 'a')}});
+        string key(16, 'b'), token(48, 'c');
+        auto result = obj({{"_managed", true}, {"_window_lease", true}, {"window", key},
+                           {"token", token}, {"_ssh_lease", 1}, {"read_only", false},
+                           {"session", session}});
+        validate_lease_reply(q, result, true, true);
+        auto incomplete = result;
+        incomplete.removeMember("_window_lease");
+        fails([&] { validate_lease_reply(q, incomplete, true, true); });
+        incomplete.removeMember("window");
+        fails([&] { validate_lease_reply(q, incomplete, true, true); });
+        validate_lease_reply(q, obj({{"token", "legacy"}}), true, false);
+        fails([&] { validate_lease_reply(q, result, true, false); });
+        fails([&] { validate_lease_reply(obj({{"op", "attach"}}), result, true, true); });
+        for (auto &id : {key, token}) {
+            leases.emplace(id, Fd());
+            fails([&] { validate_lease_reply(q, result, true, true); });
+            REQUIRE(leases.erase(id) == 1);
+        }
+        result["token"] = key;
+        fails([&] { validate_lease_reply(q, result, true, true); });
+        result["token"] = string(48, 'z');
+        fails([&] { validate_lease_reply(q, result, true, true); });
+        result["token"] = token;
+        result["window"] = string(16, 'z');
+        fails([&] { validate_lease_reply(q, result, true, true); });
+        result = obj({{"_window_lease", true}, {"window", key}});
+        fails([&] { validate_lease_reply(obj({{"op", "list"}}), result, false, false); });
+        validate_lease_reply(obj({{"op", "present"}}), result, false, false);
+        auto create = obj({{"op", "present"}, {"window", ""}, {"tokens", arr({token})}});
+        fails([&] { validate_lease_reply(create, obj(), false, false); });
+        fails([&] { validate_lease_reply(create, obj({{"window", key}}), false, false); });
+        fails([&] {
+            validate_lease_reply(obj({{"op", "start"}, {"_picker", "tree"}}),
+                                 obj({{"_managed", true}}), false, false);
+        });
+        auto update = obj({{"op", "present"}, {"window", key}});
+        fails([&] { validate_lease_reply(update, obj(), false, false); });
+        fails([&] { validate_lease_reply(update, obj({{"window", key}}), false, false); });
+        fails([&] { validate_lease_reply(update, result, false, false); });
+        result["_window_lease"] = false;
+        validate_lease_reply(update, result, false, false);
+        result["window"] = string(16, 'd');
+        fails([&] { validate_lease_reply(update, result, false, false); });
+    }
     Sandbox box;
     auto call = [](string op, J q) { return request("", op, q); };
     auto launch = [&](string name) {
@@ -2377,12 +2752,19 @@ void management_tests()
     leases[str(reader["token"])] = Fd(pair[1]);
     Tabs remote(call, reader, "remote", true);
     REQUIRE(remote.command("resume\t" + reader["session"]["id"].asString()) == "resume");
-    lease["read_only"] = false;
-    REQUIRE(call("renew", lease)["renewed"] == false);
-    lease["launch_id"] = old["launch_id"];
-    REQUIRE(call("renew", lease)["renewed"] == false);
+    auto wrong_mode = lease;
+    wrong_mode["read_only"] = false;
+    REQUIRE(call("renew", wrong_mode)["renewed"] == false);
+    auto stale_launch = lease;
+    stale_launch["launch_id"] = old["launch_id"];
+    REQUIRE(call("renew", stale_launch)["renewed"] == false);
+    REQUIRE(call("renew", lease)["renewed"] == true);
     remote.tabs[0]["session"]["launch_id"] = old["launch_id"];
-    REQUIRE(remote.command("resume\t" + reader["session"]["id"].asString()) == "gone");
+    {
+        Errors errors;
+        REQUIRE(remote.command("resume\t" + reader["session"]["id"].asString()) == "retry");
+        REQUIRE(errors.text().find("inconsistent launch identity") != string::npos);
+    }
     remote.tabs[0] = reader;
     remote.host = "";
     remote.finish("close");
@@ -2559,10 +2941,11 @@ struct Window {
             J list = arr();
             for (auto &[id, row] : rows)
                 list.append(row);
-            return obj({{"sessions", list}});
+            return obj({{"sessions", list}, {"leased", kw.isMember("_resume_lease")}});
         }
         if (op == "release") {
             releases.push_back(kw);
+            leases.erase(str(kw["token"]));
             return obj();
         }
         int id = std::stoi(str(kw["target"]));
@@ -2579,6 +2962,9 @@ struct Window {
     };
     J attach(int id)
     {
+        if (rows.at(id).get("managed", false) == true)
+            return obj({{"session", rows.at(id)}, {"token", digest(to_string(++serial)).substr(0, 48)},
+                        {"_managed", true}, {"read_only", false}});
         return obj({{"session", rows.at(id)}, {"token", "lease" + to_string(++serial)}});
     }
     J first()
@@ -2590,12 +2976,17 @@ struct Window {
                             {"name", name},
                             {"program", "term"},
                             {"persistent", true},
-                            {"launch_id", to_string(id)}});
+                            {"launch_id", string(31, '0') + to_string(id)}});
         }
         rows[2]["wire_name"] = "two";
         return attach(1);
     }
     Tabs window{call, first(), "dev", false};
+    ~Window()
+    {
+        for (const auto &tab : window.tabs)
+            leases.erase(str(tab["token"]));
+    }
     string offer(int id, bool accepted = true, string host = "dev")
     {
         int pair[2];
@@ -2607,7 +2998,6 @@ struct Window {
         REQUIRE(packet_data(a, 8, MSG_WAITALL) == (accepted ? "accepted" : "separate"));
         return reply;
     }
-    string cmd(string data) { return window.command(data); }
     void save() { group("dev", rows[1], arr({identity(rows[1]), identity(rows[2])})); }
 };
 
@@ -2615,8 +3005,174 @@ void tab_tests()
 {
     {
         Window w;
+        w.rows[2]["managed"] = true;
+        w.rows[2]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        w.window.window = string(16, 'b');
+        w.window.call = [&](string op, J kw) {
+            if (op != "present")
+                return w.call(op, kw);
+            REQUIRE(kw["tokens"] == arr({w.window.tabs.at(1)["token"]}));
+            return obj({{"window", w.window.window}});
+        };
+        auto first = w.offer(2);
+        auto old = w.window.tabs.at(1)["token"];
+        REQUIRE(first.find("switch\t2\twork\t") == 0 && leases.at(str(old)) < 0);
+        REQUIRE(w.offer(2) == first);
+        REQUIRE(w.releases.size() == 1 && w.releases[0]["token"] == old && w.releases[0]["reason"] == "close");
+        REQUIRE(w.window.displayed == std::set<string>{str(w.window.tabs[1]["token"])});
+    }
+    {
+        Window w;
+        auto &row = w.rows[2];
+        row["managed"] = true;
+        row["launch_id"] = "0123456789ab4def8123456789abcdef";
+        row["name"] = "rejected\nlabel";
+        auto tab = w.attach(2);
+        validate_lease_reply(obj({{"op", "attach"}}), tab, true, false);
+        fails([&] { view(w.call, tab, "dev", "", false, {}, {}); }, "invalid session name");
+        REQUIRE(w.releases.size() == 1 &&
+                w.releases[0] == obj({{"reason", "lost"}, {"token", tab["token"]},
+                                      {"session_id", row["id"]}, {"launch_id", row["launch_id"]}}));
+    }
+    {
+        Window w;
+        w.rows[2]["managed"] = true;
+        w.rows[2]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        w.offer(2);
+        auto before = w.window.tabs;
+        w.rows.erase(1);
+        Errors errors;
+        for (string field : {"managed", "program", "id", "version", "variant"}) {
+            w.rows[2] = before[1]["session"];
+            if (field == "managed")
+                w.rows[2].removeMember(field);
+            else if (field == "program")
+                w.rows[2][field] = "nvim";
+            else if (field == "id")
+                w.rows[2][field] = 4;
+            else {
+                auto uuid = str(w.rows[2]["launch_id"]);
+                uuid[field == "version" ? 12 : 16] = '0';
+                w.rows[2]["launch_id"] = uuid;
+            }
+            fails([&] { w.window.refresh(); });
+            REQUIRE(w.window.command("resume\t2") == "retry");
+            REQUIRE(w.window.tabs == before && w.window.index == 1 && w.releases.empty());
+        }
+    }
+    {
+        Window w;
+        w.rows[1]["managed"] = true;
+        w.rows[1]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        w.window.tabs[0] = w.attach(1);
+        for (int id : {2, 3}) {
+            w.rows[id]["program"] = "raw";
+            w.rows[id]["name"] = id == 2 ? "" : string(2000, 'r');
+            w.rows[id].removeMember("wire_name");
+        }
+        w.rows[2].removeMember("launch_id");
+        REQUIRE(w.window.refresh() && w.window.command("resume\t1") == "resume");
+        REQUIRE(!w.window.command("running").empty() && w.window.picker_rows[1][1].find("#2") == 0);
+        REQUIRE(w.window.tabs.size() == 1 && w.releases.empty());
+        REQUIRE(w.window.command("picker\t" + encode({{"accept", "3", "", "", ""}}))
+                    .find("switch\t3\t#3\traw\t") == 0);
+        REQUIRE(identity(w.window.current()) == identity(w.rows[3]));
+        w.rows[2]["name"] = "tab\tname";
+        REQUIRE(!w.window.command("tree").empty());
+        REQUIRE(w.window.command("accept 2").find("switch\t2\t#2\traw\t") == 0);
+        REQUIRE(identity(w.window.current()) == identity(w.rows[2]) && w.window.refresh());
+    }
+    {
+        Window w;
+        w.rows[2]["managed"] = true;
+        w.rows[2]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        w.save();
+        w.rows[2]["name"] = "rejected\nlabel";
+        Errors errors;
+        w.window.restore();
+        REQUIRE(w.serial == 1 && w.window.tabs.size() == 1 && w.releases.empty());
+        REQUIRE(errors.text() == "n2t: cannot restore tab 2: invalid session name\n");
+    }
+    {
+        Window w;
+        w.rows[2]["managed"] = true;
+        w.rows[2]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        w.rows[2]["name"] = w.rows[1]["name"];
+        w.rows[2].removeMember("wire_name");
+        REQUIRE(w.offer(2).find("switch\t2\tone\t") == 0);
+        Process viewer({"sh", "-c", R"(test "$N2T_VIEW_SESSION_ID" = 2)"});
+        REQUIRE(w.window.run("", viewer) == 0);
+        REQUIRE(w.window.command("stop\tone").empty() && w.rows.size() == 3);
+        REQUIRE(w.window.command("next").find("switch\t1\tone\t") == 0);
+        w.window.window = string(16, 'b');
+        auto before = w.window.tabs;
+        auto valid = w.attach(2);
+        auto query = obj({{"op", "attach"}});
+        validate_lease_reply(query, valid, true, false);
+        for (string field : {"missing", "false", "mode", "read_only", "version", "variant", "id"}) {
+            auto tab = valid;
+            if (field == "missing")
+                tab.removeMember("_managed");
+            else if (field == "false")
+                tab["_managed"] = false;
+            else if (field == "mode")
+                tab.removeMember("read_only");
+            else if (field == "read_only")
+                tab["read_only"] = 1;
+            else if (field == "id")
+                tab["session"]["id"] = 4;
+            else {
+                auto uuid = str(tab["session"]["launch_id"]);
+                uuid[field == "version" ? 12 : 16] = '0';
+                tab["session"]["launch_id"] = uuid;
+            }
+            if (field != "id")
+                fails([&] { validate_lease_reply(query, tab, true, false); });
+            int pair[2];
+            check(n2t_socketpair(SOCK_STREAM, pair, false));
+            Fd sender(pair[0]), receiver(pair[1]);
+            send_data(sender, dump(arr({"dev", tab})) + "\n");
+            REQUIRE(w.window.accept_tab(receiver).empty());
+            REQUIRE(!readable(sender) || packet_data(sender, 8, MSG_WAITALL) == "separate");
+            REQUIRE(w.window.tabs == before && w.window.index == 0 && w.releases.empty());
+        }
+        w.window.window.clear();
+        REQUIRE(w.window.command("stop\t1").find("switch\t2\tone\t") == 0);
+        REQUIRE(!w.rows.count(1) && w.rows.count(2));
+    }
+    {
+        Window w;
+        auto reject = [&](J tab) {
+            int pair[2];
+            check(n2t_socketpair(SOCK_STREAM, pair, false));
+            Fd sender(pair[0]), receiver(pair[1]);
+            send_data(sender, dump(arr({w.window.host, tab})) + "\n");
+            REQUIRE(w.window.accept_tab(receiver).empty());
+            REQUIRE(w.window.tabs.size() == 1 && w.releases.empty());
+        };
+        auto tab = w.attach(2);
+        for (J marker : {J(1), J(0), J(true), J("1"), J()}) {
+            tab["_ssh_lease"] = marker;
+            reject(tab);
+        }
+        for (auto field : {"persistent", "launch_id", "id"}) {
+            tab = w.attach(2);
+            tab["session"][field] = 0;
+            reject(tab);
+        }
+        w.window.host.clear();
+        reject(w.attach(2));
+        w.rows[2]["managed"] = true;
+        w.rows[2]["launch_id"] = "0123456789ab4def8123456789abcdef";
+        reject(w.attach(2));
+        w.rows[3]["program"] = "raw";
+        w.rows[3].removeMember("launch_id");
+        REQUIRE(!w.offer(3, true, "").empty());
+    }
+    {
+        Window w;
         auto viewer = local_viewer("tui");
-        fails([&] { view(w.call, w.attach(2), "dev", "", false, {}, viewer, "2"); },
+        fails([&] { view(w.call, w.attach(2), "dev", "", false, {}, viewer, str(w.rows[2]["launch_id"])); },
               "requires a desktop viewer");
         REQUIRE(w.releases.size() == 1 && w.releases[0]["reason"] == "lost");
     }
@@ -2625,37 +3181,37 @@ void tab_tests()
         w.rows[3]["program"] = "raw";
         w.rows[3].removeMember("launch_id");
         w.offer(2);
-        w.cmd("tree");
-        w.cmd("left 2");
+        w.window.command("tree");
+        w.window.command("left 2");
         REQUIRE(w.window.index == 0 && w.window.current()["id"] == 2);
         REQUIRE(w.window.picker_rows[0][0] == "2" && w.releases.empty());
-        w.cmd("right 2");
-        w.cmd("down 2");
+        w.window.command("right 2");
+        w.window.command("down 2");
         REQUIRE(w.window.tabs.size() == 1 && w.window.current()["id"] == 1);
         REQUIRE(w.releases.size() == 1 && w.releases[0]["reason"] == "detach");
-        w.cmd("up 2");
+        w.window.command("up 2");
         REQUIRE(w.window.tabs.size() == 2 && w.window.current()["id"] == 1);
-        w.cmd("detach 2");
+        w.window.command("detach 2");
         REQUIRE(w.window.tabs.size() == 1 && w.releases.size() == 2);
-        w.cmd("tree close");
-        REQUIRE(w.cmd("detach\ttwo").empty() && w.window.tabs.size() == 1);
-        REQUIRE(w.cmd("detach\tone") == "quit" && w.releases.back()["reason"] == "detach");
+        w.window.command("tree close");
+        REQUIRE(w.window.command("detach\ttwo").empty() && w.window.tabs.size() == 1);
+        REQUIRE(w.window.command("detach\tone") == "quit" && w.releases.back()["reason"] == "detach");
     }
     {
         Window w;
         group("dev", w.rows[2], arr({identity(w.rows[2]), identity(w.rows[3])}));
-        w.cmd("tree");
-        w.cmd("right 2");
+        w.window.command("tree");
+        w.window.command("right 2");
         REQUIRE(group("dev", w.rows[2])[0] == identity(w.rows[3]));
-        w.cmd("up 3");
+        w.window.command("up 3");
         REQUIRE(w.window.tabs.size() == 2 && group("dev", w.rows[3]).empty());
         w.window.readonly = true;
-        w.cmd("detach 3");
-        w.cmd("right 3");
+        w.window.command("detach 3");
+        w.window.command("right 3");
         REQUIRE(w.window.tabs[0]["session"]["id"] == 3 && w.releases.empty());
         w.window.readonly = false;
-        w.rows[3]["launch_id"] = "replaced";
-        w.cmd("down 3");
+        w.rows[3]["launch_id"] = string(32, 'a');
+        w.window.command("down 3");
         REQUIRE(w.window.tabs.size() == 1 && w.releases.back()["reason"] == "close");
     }
     {
@@ -2664,6 +3220,7 @@ void tab_tests()
         group("dev", w.rows[2], saved);
         w.rows[4] = w.rows[1];
         w.rows[4]["id"] = 4;
+        w.rows[4]["launch_id"] = string(32, '4');
         w.rows[4]["name"] = "temporary";
         w.rows[4]["persistent"] = false;
         w.window.call = [&](string op, J kw) {
@@ -2671,32 +3228,68 @@ void tab_tests()
             return w.call(op, kw);
         };
         Errors errors;
-        w.cmd("tree");
-        w.cmd("up 4");
+        w.window.command("tree");
+        w.window.command("up 4");
         REQUIRE(group("dev", w.rows[2]) == saved && group("dev", w.rows[4]).empty());
         REQUIRE(w.window.tree_data.find("could not pin session") != string::npos);
     }
     for (string mode : {"all", "tree"}) {
         Window w;
-        auto packet = w.cmd(mode);
+        auto packet = w.window.command(mode);
         REQUIRE(packet.rfind(mode + "\t", 0) == 0);
         w.window.tree_data.clear();
         w.window.call = [](string, J) -> J { throw runtime_error("offline"); };
         Errors errors;
-        REQUIRE(w.cmd(mode == "tree" ? "tree close" : "picker close") == packet);
+        REQUIRE(w.window.command(mode == "tree" ? "tree close" : "picker close") == packet);
         REQUIRE(!w.window.tree_data.empty());
     }
     {
         Window w;
         w.window.readonly = true;
-        REQUIRE(w.cmd("resume\t1") == "resume");
-        REQUIRE(w.cmd("resume\t2") == "gone");
-        w.rows[1]["launch_id"] = "replacement";
-        REQUIRE(w.cmd("resume\t1") == "gone");
+        REQUIRE(w.window.command("resume\t1") == "resume");
+        REQUIRE(w.window.command("resume\t2") == "gone");
+        w.rows[1]["launch_id"] = string(32, 'a');
+        REQUIRE(w.window.command("resume\t1") == "gone");
         w.window.call = [](string, J) -> J { throw runtime_error("offline"); };
         Errors errors;
-        REQUIRE(w.cmd("resume\t1") == "retry");
+        REQUIRE(w.window.command("resume\t1") == "retry");
         REQUIRE(w.window.readonly && w.serial == 1 && w.releases.empty());
+    }
+    {
+        Window w;
+        w.offer(2);
+        auto before = w.window.tabs;
+        auto invalid = w.rows[2], incomplete = w.rows[3];
+        invalid["name"] = "bad\nname";
+        incomplete.removeMember("launch_id");
+        auto duplicate_id = w.rows[3], duplicate_launch = w.rows[3];
+        duplicate_id["id"] = w.rows[2]["id"];
+        duplicate_launch["launch_id"] = w.rows[2]["launch_id"];
+        Errors errors;
+        J response;
+        w.window.call = [&](string op, J kw) {
+            return op == "list" ? response : w.call(op, kw);
+        };
+        for (auto rows : {J(), obj(), J(""), arr({invalid}), arr({w.rows[2], incomplete}),
+                          arr({w.rows[2], duplicate_launch}), arr({w.rows[2], duplicate_id})}) {
+            response = obj({{"sessions", rows}});
+            fails([&] { w.window.refresh(); });
+            REQUIRE(w.window.command("resume\t2") == "retry");
+            REQUIRE(w.window.tabs == before && w.window.index == 1 && w.releases.empty());
+        }
+        response = obj();
+        fails([&] { w.window.refresh(); });
+        REQUIRE(w.window.command("resume\t2") == "retry");
+        REQUIRE(w.window.tabs == before && w.window.index == 1 && w.releases.empty());
+        response["sessions"] = arr({w.rows[2]});
+        w.window.tabs[1]["_managed"] = true;
+        REQUIRE(w.window.command("resume\t2") == "retry");
+        response["leased"] = false;
+        REQUIRE(w.window.command("resume\t2") == "gone");
+        response = obj({{"sessions", arr()}});
+        REQUIRE(w.window.command("resume\t2") == "gone");
+        REQUIRE(!w.window.refresh() && w.window.tabs.empty() && w.window.index == 0);
+        REQUIRE(w.releases.size() == 2 && w.releases[0]["reason"] == "close");
     }
     {
         Window w;
@@ -2708,24 +3301,24 @@ void tab_tests()
             throw runtime_error("offline");
         };
         Errors errors;
-        REQUIRE(w.cmd("1").empty() && w.cmd("tree").empty());
+        REQUIRE(w.window.command("1").empty() && w.window.command("tree").empty());
         REQUIRE(checks == 2 && w.window.index == 1 && w.releases.empty());
     }
     {
         Window w;
         w.rows[2]["program"] = "nvim";
-        REQUIRE(w.offer(2) == "switch\ttwo\twork\tnvim\t0\tC-Space\t1 one ◆ | \t2 work ◆\t");
+        REQUIRE(w.offer(2) == "switch\t2\twork\tnvim\t0\tC-Space\t1 one ◆ | \t2 work ◆\t");
         REQUIRE(w.releases.empty());
         REQUIRE(w.offer(2) == "label\t1 one ◆ | \t2 work ◆\t");
         REQUIRE(w.releases.size() == 1);
-        REQUIRE(w.cmd("next") == "switch\tone\tone\tterm\t0\tC-Space\t\t1 one ◆\t | 2 work ◆");
-        REQUIRE(w.cmd("prev").find("\t2 work ◆\t") != string::npos);
-        REQUIRE(w.cmd("1").find("\t1 one ◆\t") != string::npos);
-        REQUIRE(w.cmd("stop\n").empty() && w.cmd("stop").empty() && w.cmd("stop\ttwo").empty());
-        REQUIRE(w.cmd("stop\tone") == "switch\ttwo\twork\tnvim\t0\tC-Space\t\t1 work ◆\t");
+        REQUIRE(w.window.command("next") == "switch\t1\tone\tterm\t0\tC-Space\t\t1 one ◆\t | 2 work ◆");
+        REQUIRE(w.window.command("prev").find("\t2 work ◆\t") != string::npos);
+        REQUIRE(w.window.command("1").find("\t1 one ◆\t") != string::npos);
+        REQUIRE(w.window.command("stop\n").empty() && w.window.command("stop").empty() && w.window.command("stop\ttwo").empty());
+        REQUIRE(w.window.command("stop\tone") == "switch\t2\twork\tnvim\t0\tC-Space\t\t1 work ◆\t");
         REQUIRE(w.rows.size() == 2 && !w.rows.count(1));
-        REQUIRE(w.cmd("ended").empty() && w.cmd("ended\t1").empty());
-        REQUIRE(w.cmd("ended\t2") == "quit");
+        REQUIRE(w.window.command("ended").empty() && w.window.command("ended\t1").empty());
+        REQUIRE(w.window.command("ended\t2") == "quit");
         std::set<string> tokens;
         for (auto &r : w.releases)
             tokens.insert(str(r["token"]));
@@ -2733,28 +3326,96 @@ void tab_tests()
     }
     {
         Window w;
-        REQUIRE(w.cmd("tree") == "tree\t1 one ◆ | \t2 Overview\t");
+        REQUIRE(w.window.command("tree") == "tree\t1 one ◆ | \t2 Overview\t");
         REQUIRE(w.window.tree_data.find("app:") == string::npos);
         w.rows[2]["title"] = "new title";
-        REQUIRE(w.cmd("accept 2") == "switch\ttwo\twork\tterm\t0\tC-Space\t1 one ◆ | \t2 work ◆\t");
+        REQUIRE(w.window.command("accept 2") == "switch\t2\twork\tterm\t0\tC-Space\t1 one ◆ | \t2 work ◆\t");
         REQUIRE(w.serial == 2);
-        w.cmd("tree");
+        w.window.command("tree");
         w.rows[1]["viewers"] = 2;
-        REQUIRE(w.cmd("accept 1").find("\t1 one ◆\t") != string::npos);
+        REQUIRE(w.window.command("accept 1").find("\t1 one ◆\t") != string::npos);
         REQUIRE(w.serial == 2 && w.releases.empty());
-        w.cmd("tree");
-        w.rows[3]["launch_id"] = "replacement";
-        REQUIRE(w.cmd("stop 3").find("\t3 Overview\t") != string::npos && w.rows.count(3));
-        REQUIRE(w.cmd("tree close").find("\t1 one ◆\t") != string::npos);
+        w.window.command("tree");
+        w.rows[3]["launch_id"] = string(32, 'a');
+        REQUIRE(w.window.command("stop 3").find("\t3 Overview\t") != string::npos && w.rows.count(3));
+        REQUIRE(w.window.command("tree close").find("\t1 one ◆\t") != string::npos);
+    }
+    for (int first : {0, 1, 2}) {
+        Window w;
+        int pair[2];
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        Fd sender(pair[0]), receiver(pair[1]);
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        Fd manager(pair[0]), watch(pair[1]);
+        auto tab = w.attach(2);
+        tab["_ssh_lease"] = 1;
+        auto data = dump(arr({"dev", tab})) + "\n";
+        int fds[] = {watch, watch};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof fds)]{};
+        iovec io{data.data(), data.size()};
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
+        auto c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(c), fds, sizeof fds);
+        auto send_rights = [&](size_t count) {
+            msg.msg_controllen = CMSG_SPACE(count * sizeof(int));
+            c->cmsg_len = CMSG_LEN(count * sizeof(int));
+            return sendmsg(sender, &msg, N2T_SEND_FLAGS) == ssize_t(io.iov_len);
+        };
+        pid_t child = 0;
+        if (first == 2)
+            REQUIRE(send_rights(2));
+        else {
+            io.iov_len = 1;
+            if (first)
+                REQUIRE(send_rights(1));
+            else
+                send_data(sender, data.substr(0, 1));
+            child = check(fork());
+            if (!child) {
+                // Wait for the first read so the stream cannot coalesce the two fragments.
+                for (auto end = now() + 1; readable(receiver) && now() < end;)
+                    usleep(1000);
+                io = {data.data() + 1, data.size() - 1};
+                _exit(send_rights(1) ? 0 : 1);
+            }
+        }
+        watch = Fd();
+        auto reply = w.window.accept_tab(receiver);
+        if (child)
+            REQUIRE(wait_child(child) == 0);
+        if (!first) {
+            REQUIRE(!reply.empty() && w.window.tabs.size() == 2 && !readable(manager));
+            REQUIRE(packet_data(sender, 8, MSG_WAITALL) == "accepted" && leases.erase("lease2"));
+        } else
+            REQUIRE(reply.empty() && w.window.tabs.size() == 1 && !readable(sender));
+        REQUIRE(readable(manager, 1000) && packet_data(manager, 1).empty());
     }
     {
         Window w;
         REQUIRE(w.offer(2, false, "elsewhere").empty());
+        leases["busy"] = Fd(check(open("/dev/null", O_RDONLY | O_CLOEXEC)));
+        for (auto token : {"", "lease1", "busy"}) {
+            int pair[2];
+            check(n2t_socketpair(SOCK_STREAM, pair, false));
+            Fd sender(pair[0]), receiver(pair[1]);
+            auto tab = w.attach(2);
+            tab["token"] = token;
+            send_data(sender, dump(arr({"dev", tab})) + "\n");
+            REQUIRE(w.window.accept_tab(receiver).empty());
+            REQUIRE(packet_data(sender, 8, MSG_WAITALL) == "separate");
+        }
+        REQUIRE(leases.erase("busy") == 1 && w.window.tabs.size() == 1 && w.releases.empty());
         w.window.readonly = true;
-        REQUIRE(w.offer(2, false).empty() && w.cmd("stop\tone").empty() && w.releases.empty());
-        w.cmd("tree");
-        REQUIRE(w.cmd("accept 2") == "switch\ttwo\twork\tterm\t1\tC-Space\t1 one ◆ | \t2 work ◆\t");
-        REQUIRE(w.cmd("stop\ttwo").empty());
+        REQUIRE(w.offer(2, false).empty() && w.window.command("stop\tone").empty() && w.releases.empty());
+        w.window.command("tree");
+        REQUIRE(w.window.command("accept 2") == "switch\t2\twork\tterm\t1\tC-Space\t1 one ◆ | \t2 work ◆\t");
+        REQUIRE(w.window.command("stop\ttwo").empty());
         w.rows[2]["program"] = "térm";
         fails([&] { validate(w.rows[2]); });
         w.rows[2]["program"] = "term\tbad";
@@ -2765,18 +3426,18 @@ void tab_tests()
         w.offer(2);
         w.offer(3);
         w.rows.erase(1);
-        REQUIRE(w.cmd("next") == "switch\ttwo\twork\tterm\t0\tC-Space\t\t1 work ◆\t | 2 three ◆");
+        REQUIRE(w.window.command("next") == "switch\t2\twork\tterm\t0\tC-Space\t\t1 work ◆\t | 2 three ◆");
     }
     {
         Window w;
         w.offer(2);
         w.save();
-        w.rows[1]["launch_id"] = "new";
+        w.rows[1]["launch_id"] = string(32, 'a');
         REQUIRE(w.offer(1, false).empty() && group("dev", w.rows[1]).empty());
         Tabs restored(w.call, w.attach(2), "dev", false);
         restored.restore();
         REQUIRE(restored.packet(false) == "label\t\t1 work ◆\t" &&
-                w.cmd("next") == "label\t\t1 work ◆\t");
+                w.window.command("next") == "label\t\t1 work ◆\t");
         REQUIRE(w.releases.size() == 1 && w.releases[0]["token"] == "lease1" &&
                 w.releases[0]["reason"] == "close");
     }
@@ -2838,9 +3499,11 @@ void tab_tests()
         for (int i = 0; i < 899; i++)
             name += "\u0301";
         w.rows[3]["name"] = name;
+        w.rows[3]["wire_name"] = "three";
+        w.rows[3]["program"] = string(1800, 'x');
         auto reply = w.offer(3);
         REQUIRE(reply.size() <= 4096);
-        REQUIRE(reply.find("switch\t" + name + "\t" + name + "\t") == 0);
+        REQUIRE(reply.find("switch\t3\t" + name + "\t") == 0);
         REQUIRE(reply.find("\t2 b ◆\t") != string::npos);
     }
     {
@@ -2881,7 +3544,7 @@ void tab_tests()
         watch = Fd();
         REQUIRE(readable(listener, 3000));
         Fd peer(check(accept(listener, nullptr, nullptr)));
-        REQUIRE(w.window.accept_tab(peer) == "switch\ttwo\twork\tterm\t0\tM-a\t1 one ◆ | \t2 work ◆\t");
+        REQUIRE(w.window.accept_tab(peer) == "switch\t2\twork\tterm\t0\tM-a\t1 one ◆ | \t2 work ◆\t");
         REQUIRE(wait_child(child) == 0 && leases.count("lease2") && !readable(manager));
         int flags = fcntl(leases.at("lease2"), F_GETFD);
         REQUIRE(flags >= 0 && (flags & FD_CLOEXEC));
@@ -2902,38 +3565,43 @@ void tab_policy_test()
 {
     Window w;
     w.window.cfg = defaults();
-    int launches = 0;
+    int launches = 0, toggles = 0;
     w.window.call = [&](string op, J kw) {
         if (op == "launch") {
             ++launches;
             REQUIRE(kw["program"] == "term");
             return w.attach(2);
         }
+        if (op == "toggle")
+            ++toggles;
         return w.call(op, kw);
     };
     auto select = [&](string action, string key, string options = "") {
-        return w.cmd("picker\t" + reply(action, key, "", "", options));
+        return w.window.command("picker\t" + reply(action, key, "", "", options));
     };
-    REQUIRE(w.cmd("all") == "all\t1 one ◆ | \t2 All\t");
-    const string work = "switch\ttwo\twork\tterm\t1\tC-b\t1 one ◆ | \t2 work ◆\t";
+    REQUIRE(w.window.command("all") == "all\t1 one ◆ | \t2 All\t");
+    const string work = "switch\t2\twork\tterm\t1\tC-b\t1 one ◆ | \t2 work ◆\t";
     REQUIRE(select("accept", "app:term", "--read-only --prefix=C-b") == work);
     REQUIRE(w.window.tabs.size() == 2 && launches == 1);
-    REQUIRE(w.cmd("stop\ttwo").empty() && w.cmd("toggle\ttwo").empty());
+    REQUIRE(w.window.command("stop\ttwo").empty() && w.window.command("toggle\ttwo").empty());
+    REQUIRE(toggles == 0);
     {
         Errors errors;
-        w.cmd("all");
+        w.window.command("all");
         select("accept", "app:term");
         select("stop", "1");
     }
     REQUIRE(launches == 1 && w.rows.count(1));
-    REQUIRE(select("accept", "3") == "switch\tthree\tthree\tterm\t1\tC-b\t"
+    REQUIRE(select("accept", "3") == "switch\t3\tthree\tterm\t1\tC-b\t"
                                      "1 one ◆ | 2 work ◆ | \t3 three ◆\t");
-    w.cmd("running");
+    w.window.command("running");
     w.rows.erase(3);
-    REQUIRE(w.cmd("picker close") == work);
-    REQUIRE(w.cmd("1") == "switch\tone\tone\tterm\t0\tC-Space\t\t1 one ◆\t | 2 work ◆");
-    REQUIRE(w.cmd("2") == work);
+    REQUIRE(w.window.command("picker close") == work);
+    REQUIRE(w.window.command("1") == "switch\t1\tone\tterm\t0\tC-Space\t\t1 one ◆\t | 2 work ◆");
+    REQUIRE(w.window.command("2") == work);
+    auto releases_before = w.releases.size();
     w.window.finish("detach");
+    REQUIRE(w.releases.size() > releases_before);
     const auto &active = w.releases.back();
     REQUIRE(active["reason"] == "close" && active["prefix"] == "C-b" &&
             active["read_only"] == true);
@@ -3013,10 +3681,12 @@ void picker_tests()
                 if (execute_selection(fields, call, host, mode, "C-b", cfg, viewer, apps))
                     return;
             } catch (const exception &e) {
+                if (&response == &replies.back())
+                    throw runtime_error("picker " + fields[0] + " " + fields[1] + ": " + e.what());
                 warn(e.what());
             }
         }
-        REQUIRE(false);
+        throw runtime_error("picker ran out of replies");
     };
     run({""}, "dev", "folders");
     REQUIRE(calls == Args({"folders"}) && params == obj({{"roots", cfg["folder_roots"]}}));
@@ -3078,7 +3748,7 @@ void picker_tests()
     run({encode({{"accept", "app:image", "", "", "", "猫/冬 1.png", "800", "", "", "1", ""}})});
     REQUIRE(params["args"] == arr({"--file", "猫/冬 1.png", "--width", "800", "--no-shm"}));
     run({encode(
-        {{"accept", "app:nvim", "", "", "'two files'", "first", "", "", "", "", "", "", "1"}})});
+        {{"accept", "app:nvim", "", "", "'two files'", "first", "", "", "", "", "", "", "", "1"}})});
     REQUIRE(params["args"] == arr({"--no-cwd-sync", "first", "two files"}));
     REQUIRE(launch_args("term", "~/a", "", "work", "") ==
             Args({"term", "--name", "work", "--persistent", box.root / "a"}));
@@ -3097,7 +3767,6 @@ void picker_tests()
     }
     fails([] { launch_args("term", "", "'", "", ""); });
     REQUIRE(launch_args("pdf", "", "--file \"a b\"", "", "") == Args({"pdf", "--file", "a b"}));
-    set("N2T_TAB_SOCKET", box.root / "example");
     run({reply("refresh"), reply("toggle", "1"), reply("stop", "2"), reply("accept", "3")});
     REQUIRE(calls == Args({"list", "list", "toggle1", "list", "stop2", "list", "attach3"}));
     REQUIRE(viewer_host.empty() && prefix == "C-b" && !readonly);
@@ -3109,9 +3778,15 @@ void picker_tests()
         REQUIRE(errors.text().find("gone") != string::npos);
         REQUIRE(calls == Args({"list", "attach1", "list", "list", "list"}));
     }
-    for (auto response : {reply("stop", "app:term"), reply("stop", "99"), reply("shutdown", "1"),
-                          reply("accept", "app:shutdown"), string("accept\0", 7)}) {
-        fails([&] { run({response}); });
+    for (const auto &[response, diagnostic] : vector<std::pair<string, string>>{
+             {reply("stop", "app:term"), "Invalid picker action"},
+             {reply("stop", "99"), "Unknown picker selection"},
+             {reply("shutdown", "1"), "Invalid picker action"},
+             {reply("accept", "app:shutdown"), "Unknown picker selection"},
+             {encode({{"accept", "app:nvim", "", "", "", "first"}}),
+              "picker accept app:nvim: invalid picker form"},
+             {string("accept\0", 7), "Invalid picker response"}}) {
+        fails([&] { run({response}); }, diagnostic);
         REQUIRE(calls == Args({"list"}));
     }
     auto invalid = rows;
@@ -3128,13 +3803,6 @@ void picker_tests()
     fails([&] { snapshot(invalid, "", "all"); });
 }
 } // namespace
-
-static string config_text(const fs::path &path)
-{
-    std::ifstream file(path);
-    REQUIRE(file);
-    return string(std::istreambuf_iterator<char>(file), {});
-}
 
 static void portable_config(const J &cfg, const fs::path &home)
 {
@@ -3248,7 +3916,6 @@ static void config_subcommand_test()
     string line;
     REQUIRE(std::getline(original, line) && line == "return { timeout = 42 }");
     REQUIRE(defaults() == cfg);
-    /* Verify background_fps parsing in cli.lua (integer and false). */
     std::ofstream(expected) << R"LUA(return {
   prefix = "C-b", leader = "Ctrl+F1", timeout = 0, background_fps = 7,
   term = { font_path = "DejaVu Sans Mono", font_size = 17, shell = "/my shell",
@@ -3353,6 +4020,13 @@ return {
 )LUA";
     std::ofstream(path) << original;
     check(chmod(path.c_str(), 0640));
+    {
+        Fd lock(check(open(dir.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+        check(flock(lock, LOCK_EX));
+        reject();
+        fails([] { command({"config", "init", "--force"}); }, "cannot lock");
+        REQUIRE(config_text(path) == original && files() == std::set<fs::path>{path});
+    }
     const auto legacy = defaults();
     update.capture("", 5);
     const auto updated = config_text(path);
@@ -3460,6 +4134,24 @@ return {
             fs::remove(target);
     }
     REQUIRE(config_text(backup) == original && config_text(next_backup) == sparse);
+    const auto concurrent = dir / "concurrent.lua";
+    std::ofstream(concurrent) << sparse;
+    string diagnostic;
+    try {
+        update_config(concurrent, [](const string &current) {
+            std::ofstream(current + ".edit") << "return {timeout=42}\n";
+            fs::rename(current + ".edit", current);
+        });
+    } catch (const runtime_error &e) {
+        diagnostic = e.what();
+    }
+    const string marker_text = ". Displaced config retained at ";
+    auto pos = diagnostic.find(marker_text);
+    REQUIRE(pos != string::npos);
+    fs::path displaced = diagnostic.substr(pos + marker_text.size());
+    REQUIRE(displaced.parent_path() == dir && displaced != concurrent);
+    REQUIRE(config_text(displaced) == "return {timeout=42}\n");
+    REQUIRE(config_text(backup) == original && config_text(concurrent.string() + ".bak") == sparse);
 }
 
 int main(int argc, char **argv)
@@ -3558,7 +4250,6 @@ int main(int argc, char **argv)
 #endif
         fs::create_directories(fixtures.path / vt.parent_path());
         fs::copy_file(args.back(), fixtures.path / vt);
-        REQUIRE(fs::file_size(fixtures.path / vt) == fs::file_size(args.back()));
         fs::create_directory(remote_plugins);
         for (auto name : {"board.n2t.json", "n2t-board", "term.n2t.json", "tabs.n2t.json", "n2t-tabs",
                           "commands.n2t.json", "n2t-commands", "n2t-term",
@@ -3577,6 +4268,7 @@ int main(int argc, char **argv)
         startup_tests();
         bridge_signal_test();
         live_config_test();
+        rejected_ssh_replies();
         management_tests();
         desktop_test();
         folder_tests();

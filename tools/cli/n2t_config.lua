@@ -141,6 +141,10 @@ local function plugin_colors(plugin, values)
     emit(key, table.concat(entries, ","), "string")
 end
 
+local function text(s)
+    return type(s) == "string" and s ~= "" and not s:find("%c")
+end
+
 local function app(key, value)
     id(key)
     assert(type(value) == "table", "expected a table")
@@ -150,9 +154,6 @@ local function app(key, value)
         for k in pairs(value) do assert(fields[k], "invalid app field") end
     end
     local cmd = short and value or value.cmd
-    local function text(s)
-        return type(s) == "string" and s ~= "" and not s:find("%c")
-    end
     assert(type(cmd) == "table" and #cmd > 0, "missing command")
     for k in pairs(cmd) do
         assert(type(k) == "number" and k % 1 == 0 and k >= 1 and k <= #cmd, "invalid cmd")
@@ -234,8 +235,7 @@ local function validate(key, value)
         emit(key, "", "string")
         for i = 1, count do
             local root = value[i]
-            assert(type(root) == "string" and root ~= "" and not root:find("%c"),
-                   "invalid folder_roots entry")
+            assert(text(root), "invalid folder_roots entry")
             if updating then
                 assert(root == "~" or root:match("^~/") or root:match("^/"),
                        "expected an absolute or ~/ path in folder_roots")
@@ -367,8 +367,6 @@ if not updating then
     package.path = table.concat(paths, ";")
     local cfg = dofile(arg[1])
     assert(type(cfg) == "table", "expected a returned table")
-    if cfg.apps == nil then cfg.apps = {} end
-    if cfg.discover_desktop_apps == nil then cfg.discover_desktop_apps = false end
     for key, value in pairs(cfg) do validate(key, value) end
     return io.write(table.concat(lines))
 end

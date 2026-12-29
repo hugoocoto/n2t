@@ -81,6 +81,7 @@ J parse(const string &s)
     Json::CharReaderBuilder b;
     b["failIfExtra"] = true;
     b["allowComments"] = false;
+    b["rejectDupKeys"] = true;
     b["stackLimit"] = 100;
     std::istringstream input(s);
     J v;
@@ -478,6 +479,7 @@ string Process::capture(string input, int seconds, string *diagnostics) const
     child = Fd();
     double deadline = now() + seconds;
     string out;
+    int socket_error = 0;
     try {
         size_t sent = 0;
         pollfd streams[] = {{parent, POLLIN, 0}, {errors, POLLIN, 0}};
@@ -497,13 +499,19 @@ string Process::capture(string input, int seconds, string *diagnostics) const
                     continue;
                 // SSH may fill either output before it starts reading the request.
                 if ((stream.events & POLLOUT) && (stream.revents & (POLLOUT | POLLERR | POLLHUP))) {
-                    auto n = send(parent, input.data() + sent, input.size() - sent, N2T_SEND_FLAGS);
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-                        n = 0;
-                    else if (!check(n, "send"))
-                        throw runtime_error("socket closed");
-                    sent += n;
-                    if (sent == input.size()) {
+                    // Drain diagnostics and prefer the child's exit status on peer closure.
+                    if (stream.revents & (POLLHUP | POLLERR))
+                        socket_error = EPIPE;
+                    else {
+                        auto n = send(parent, input.data() + sent, input.size() - sent, N2T_SEND_FLAGS);
+                        if (n > 0)
+                            sent += n;
+                        else if (!n || errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN)
+                            socket_error = n ? errno : EPIPE;
+                        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                            check(-1, "send");
+                    }
+                    if (socket_error || sent == input.size()) {
                         shutdown(parent, SHUT_WR);
                         stream.events &= ~POLLOUT;
                         if (!stream.events)
@@ -514,6 +522,11 @@ string Process::capture(string input, int seconds, string *diagnostics) const
                     continue;
                 char buf[16384];
                 auto count = read(stream.fd, buf, sizeof buf);
+                if (count < 0 && stream.fd == parent && errno == ECONNRESET) {
+                    socket_error = errno;
+                    stream.fd = -1;
+                    continue;
+                }
                 if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
                     continue;
                 size_t n = check(count);
@@ -546,6 +559,8 @@ string Process::capture(string input, int seconds, string *diagnostics) const
     int rc = wait_child(pid);
     if (rc)
         throw ProcessExit(args.front(), rc);
+    if (socket_error)
+        throw std::system_error(socket_error, std::generic_category(), args.front());
     return out;
 }
 } // namespace cli

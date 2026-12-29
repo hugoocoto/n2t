@@ -1,8 +1,8 @@
 CLI_SRC := tools/cli/native
-CLI_OBJ := $(BUILD_DIR)/obj/tools/cli/native
+CLI_OBJ := $(OBJ_DIR)/$(CLI_SRC)
 CLI_COMMON := $(addprefix $(CLI_OBJ)/,support.o catalog.o descriptor.o manager.o connect.o command.o capabilities.o tabs.o picker.o)
 CLI_CFLAGS := $(shell $(PKG_CONFIG) --cflags jsoncpp)
-CLI_CFLAGS += -DN2T_BUILD_DIR=\"$(abspath $(BUILD_DIR))\"
+CLI_CFLAGS += -DN2T_BUILD_DIR='"$(subst ','"'"',$(abspath $(BUILD_DIR)))"'
 CLI_LIBS := $(shell $(PKG_CONFIG) --libs jsoncpp)
 CONFIG_VARS += CXX CXXFLAGS CLI_CFLAGS CLI_LIBS
 
@@ -42,11 +42,8 @@ $(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout: $(filter-o
 .PHONY: test-cli-native
 test-cli-native: $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board term)
 	$(TEST_DIR)/test_popout
-	@set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
-	for v in $$(env | sed -n 's/^\(N2T_[A-Za-z0-9_]*\)=.*/\1/p'); do \
-		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \
-	done; \
-	XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg" $(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)"
+	@$(test_setup); \
+	$(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)"
 
 # Keep native CLI title handling outside the shared SDL and browser callbacks.
 $(OBJ_DIR)/gui/main.o: private DEP_CFLAGS += -DSDL_MAIN_HANDLED -DSDL_AppIterate=n2t_gui_iterate

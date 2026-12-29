@@ -65,6 +65,10 @@ inline bool has(const Args &a, const string &key)
 {
     return std::find(a.begin(), a.end(), key) != a.end();
 }
+inline bool hex_id(const string &value, size_t length)
+{
+    return value.size() == length && value.find_first_not_of("0123456789abcdef") == string::npos;
+}
 inline string env(const string &key, string fallback = "")
 {
     auto p = getenv(key.c_str());
@@ -210,7 +214,8 @@ int show_capabilities(const string &host, bool json);
 int serve(int);
 int destination(int);
 string config_path();
-J defaults();
+J load_defaults(string *diagnostics);
+inline J defaults() { return load_defaults(nullptr); }
 Env color_env(const J &);
 J grid(const J &);
 void viewer_env(const J &);
@@ -238,6 +243,7 @@ bool execute_selection(const Args &, Call, string, string, string, const J &, Vi
 Args launch_args(string, string, string, string, string);
 J identity(const J &);
 J preview_rows(const J &, const J &members = {});
+string validate_session_identity(const J &);
 void validate(const J &);
 J group(string, const J &, J save = {});
 J window_members(const J &, string);
@@ -275,7 +281,8 @@ struct Tabs {
     void publish_window(string);
     void release(J, string, J extra = obj());
     void restore();
-    bool refresh(J rows = {});
+    bool refresh();
+    bool refresh(const J &rows);
     string packet(bool);
     string accept_tab(int);
     string show_picker(string, J rows = {}, string focus = {});

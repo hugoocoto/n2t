@@ -504,13 +504,7 @@ struct Legacy {
     }
     J launch(const Rooms &rooms, J kw, bool allow_reuse = true)
     {
-        J grid = kw["grid"];
-        if (!grid.isNull() && (!grid.isArray() || grid.size() != 2 ||
-                               !std::all_of(grid.begin(), grid.end(), [](auto &v) {
-                                   return v.isIntegral() && v.isUInt() && v.asUInt() >= 1 &&
-                                          v.asUInt() <= 65535;
-                               })))
-            throw runtime_error("invalid cell dimensions");
+        auto grid = checked_grid(kw["grid"]);
         string program = str(kw["program"]);
         Fd executable;
         auto cfg = defaults();
@@ -538,14 +532,8 @@ struct Legacy {
         auto grace = kw.get("timeout", selected["settings"].get("timeout", 30));
         if (!grace.isIntegral() || !grace.isInt64() || grace.asInt64() < 0)
             throw runtime_error("invalid grace timeout");
-        auto persistent = kw["persistent"], detached = kw.get("detached", false);
-        if (persistent.isNull())
-            persistent =
-                !kw["name"].isNull() ||
-                cfg.get("persistent." + program, selected["descriptor"]["default_persistent"])
-                    .asBool();
-        if (!persistent.isBool() || !detached.isBool())
-            throw runtime_error("invalid persistence or detach flag");
+        auto [persistent, detached] = launch_flags(kw, program, cfg,
+                                                   selected["descriptor"]["default_persistent"]);
         bool picking = kw.isMember("folder");
         if (picking && (program != "term" || !kw["folder"].isString() || !kw["name"].isNull()))
             throw runtime_error("expected an unnamed terminal for folder launch");
@@ -557,10 +545,10 @@ struct Legacy {
         for (auto &r : rooms)
             if (r.clients) {
                 auto it = apps.find(r.id);
-                if (it != apps.end() && (!detached.asBool() || it->second.persistent) &&
+                if (it != apps.end() && (!detached || it->second.persistent) &&
                     ((picking && it->second.folder == folder) ||
                      (reuse && it->second.recipe["program"] == program)))
-                    return view(r, detached.asBool());
+                    return view(r, detached);
                 used.insert(r.name);
             }
         for (auto &[id, a] : apps)
@@ -605,7 +593,7 @@ struct Legacy {
             room.id = reply.session_id;
         }
         Args args = {"--connect", "unix://", "--session", to_string(room.id)};
-        for (auto &a : rendered)
+        for (const auto &a : row.isMember("recipe") ? rendered : kw["args"])
             args.push_back(str(a));
         auto recipe = obj({{"program", program},
                            {"args", kw["args"]},
@@ -625,8 +613,8 @@ struct Legacy {
             pid = spawn(str(selected["path"]), args, cwd, grid, writer, executable, vars);
             ready(c.get(), pid, program, report);
             apps.emplace(room.id,
-                         App{pid, name, persistent.asBool() || detached.asBool(), recipe, folder});
-            return view(room, detached.asBool());
+                         App{pid, name, persistent || detached, recipe, folder});
+            return view(room, detached);
         } catch (...) {
             apps.erase(room.id);
             if (pid > 0)
@@ -1050,7 +1038,7 @@ struct Manager : Legacy {
             bool create = key.empty();
             if (create)
                 key = random_id(8);
-            if (key.size() != 16 || key.find_first_not_of("0123456789abcdef") != string::npos)
+            if (!hex_id(key, 16))
                 throw runtime_error("invalid window");
             if (kw["close"] == true) {
                 close_window(key, kw["normal"] == true, kw["prefix"].asString());
@@ -1145,7 +1133,7 @@ struct Manager : Legacy {
         auto p = open(ro && op != "launch", timed, context, ro && op == "launch");
         if (op == "catalog")
             return catalog_page(
-                kw, kw.get("page", 0).asUInt() ? J() : p.catalog_rows(kw["id"].asString()));
+                kw, kw.get("page", 0).asUInt() ? J() : p.catalog_rows(kw["id"].asString(), fd()));
         auto rows = op == "continue" ? J() : list(p);
         if (op == "list") {
             auto result = obj({{"sessions", rows}});
@@ -1205,8 +1193,6 @@ struct Manager : Legacy {
                                 ++ai;
                                 continue;
                             }
-                            if (!after_sep && a == "--command")
-                                continue;
                             if (!after_sep && !a.empty() && a[0] == '-')
                                 continue;
                             auto leaf = fs::path(a).filename().string();
@@ -1226,7 +1212,7 @@ struct Manager : Legacy {
                 }
                 if (!destination_names)
                     check_name(name);
-                result = p.launch(kw, name, access);
+                result = p.launch(kw, name, access, fd());
                 if (!folder.empty())
                     folders_by_launch[p.uuid] = folder;
             }
@@ -1399,6 +1385,18 @@ int serve(int lock)
         idle=now();
         J reply;
         string token;
+        auto release_lost = [&] {
+            if (token.empty())
+                return;
+            try {
+                manager.release(token, "lost");
+            } catch (...) {
+                // Drop only the undelivered view so EOF or lease expiry can reclaim it.
+                manager.watchers.erase(token);
+                manager.views.erase(token);
+            }
+            token.clear();
+        };
         try {
             timeout(conn, 2);
             auto data = read_line(conn);
@@ -1469,10 +1467,7 @@ int serve(int lock)
             }
             reply = obj({{"result", result}});
         } catch (const exception &e) {
-            if (!token.empty()) {
-                manager.release(token, "lost");
-                token.clear();
-            }
+            release_lost();
             reply = obj({{"error", e.what()}});
         }
         if (stopping)
@@ -1480,8 +1475,7 @@ int serve(int lock)
         try {
             send_data(conn, dump(reply) + "\n");
         } catch (const exception &) {
-            if (!token.empty())
-                manager.release(token, "lost");
+            release_lost();
         }
         if (stopping)
             return 0;
@@ -1490,6 +1484,7 @@ int serve(int lock)
     return 0;
 }
 
+// SSH viewers without a renewal worker still own their token, with an empty Fd.
 std::map<string, Fd> leases;
 static std::set<pid_t> lease_workers;
 
@@ -1534,10 +1529,21 @@ static Process ssh_rpc(const string &host)
 static J remote_request(const string &host, const J &args, int seconds)
 {
     auto ssh = ssh_rpc(host);
+    bool launching = args["op"] == "launch" || args["op"] == "continue";
     struct Diagnostics {
         string text;
-        ~Diagnostics() { fwrite(text.data(), 1, text.size(), stderr); }
-    } errors;
+        bool show;
+        ~Diagnostics()
+        {
+            if (!show || text.empty())
+                return;
+            try {
+                auto message = safe(text, 64 * 1024);
+                fwrite(message.data(), 1, message.size(), stderr);
+            } catch (...) {
+            }
+        }
+    } errors{{}, !launching};
     auto input = dump(args);
     string reply;
     size_t initial_errors = 0;
@@ -1563,10 +1569,26 @@ esac)sh";
         remote_paths[host] = path;
         reply = ssh_rpc(host).capture(input, seconds, &errors.text);
     }
-    auto data = parse(reply);
-    if (data.isMember("error"))
-        throw runtime_error(str(data["error"]));
+    J data;
+    try {
+        data = parse(reply);
+    } catch (const exception &) {
+        throw runtime_error("invalid remote reply");
+    }
     errors.text.erase(0, initial_errors);
+    if (data.isMember("error")) {
+        auto message = str(data["error"]);
+        if (launching) {
+            auto program = args["program"].asString();
+            if (message.rfind("session already exists: ", 0) == 0)
+                throw runtime_error("session already exists");
+            if (!has({"session already exists", "plugin changed, refresh catalog",
+                      "no closed app viewer for this host", "last closed app is no longer running",
+                      program + " failed to start", program + " exited during startup"}, message))
+                throw runtime_error("remote application launch failed");
+        }
+        throw runtime_error(safe(message, 64 * 1024));
+    }
     return data;
 }
 
@@ -1580,7 +1602,8 @@ int ssh_lease_worker(const string &host)
     int interval = ssh_renew_seconds;
     while (!readable(STDIN_FILENO, interval * 1000)) {
         try {
-            auto result = parse(ssh.capture(dump(renewal), 3));
+            string diagnostics;
+            auto result = parse(ssh.capture(dump(renewal), 3, &diagnostics));
             if (result["renewed"] == false ||
                 result["error"] == "unknown manager operation: renew" ||
                 result["error"] == "invalid manager request")
@@ -1593,7 +1616,7 @@ int ssh_lease_worker(const string &host)
     return 0;
 }
 
-static void hold_renewal(const string &host, const string &token, J renewal)
+static Fd start_renewal(const string &host, J renewal)
 {
     int pair[2];
     check(n2t_socketpair(SOCK_STREAM, pair, false));
@@ -1607,10 +1630,10 @@ static void hold_renewal(const string &host, const string &token, J renewal)
     if (remote_paths.count(host))
         renewal["binary"] = remote_paths.at(host);
     send_data(owner, dump(renewal) + "\n");
-    leases[token] = std::move(owner);
+    return owner;
 }
 
-static void hold_ssh_lease(const string &host, const J &result)
+static void stage_ssh_lease(const string &host, const J &result, std::map<string, Fd> &acquired)
 {
     const auto token = str(result["token"]);
     auto renewal = obj(
@@ -1622,7 +1645,45 @@ static void hold_ssh_lease(const string &host, const J &result)
     // The acquisition reply can arrive after the manager's provisional deadline.
     if (remote_request(host, renewal, 3)["renewed"] != true)
         throw runtime_error("SSH viewer lease expired before it could be confirmed");
-    hold_renewal(host, token, renewal);
+    acquired.emplace(token, start_renewal(host, std::move(renewal)));
+}
+
+static void discard_acquisition(const string &host, const J &kw, const J &result, bool acquiring)
+{
+    // Validate each grant independently. A failed cleanup RPC queues its own retry.
+    auto fresh = [&](const J &key, size_t length) {
+        return key.isString() && hex_id(key.asString(), length) && !leases.count(key.asString()) &&
+               key != kw["_source"] && key != kw["window"] && result["window"] != result["token"];
+    };
+    bool creating = (kw["op"] == "present" && kw["close"] != true && kw.get("window", "") == "") ||
+                    (result["_managed"] == true && ((acquiring && kw["_window"] == true) ||
+                                                   (kw["op"] == "start" && kw.isMember("_picker"))));
+    if (creating && result["_window_lease"] == true && fresh(result["window"], 16)) {
+        try {
+            request(host, "present", obj({{"window", result["window"]}, {"close", true}}));
+        } catch (const exception &e) {
+            warn(string("window cleanup failed: ") + e.what());
+        }
+    }
+    // A desktop's bootstrap lease belongs to its window.
+    if (!acquiring || result["_desktop"] == true || !fresh(result["token"], 48))
+        return;
+    try {
+        const auto &row = result["session"];
+        auto launch = validate_session_identity(row);
+        if (launch.empty() || (row["managed"] == true && result["_managed"] != true) ||
+            (kw.isMember("launch_id") && kw["launch_id"] != launch))
+            return;
+        if (kw["op"] == "attach") {
+            auto target = str(kw["target"]);
+            if (target != row["id"].asString() && row["name"] != target)
+                return;
+        }
+        request(host, "release", obj({{"token", result["token"]}, {"reason", "lost"},
+                                      {"session_id", row["id"]}, {"launch_id", launch}}));
+    } catch (const exception &e) {
+        warn(string("viewer cleanup failed: ") + e.what());
+    }
 }
 
 J request(string host, string op, J kw, bool rpc)
@@ -1714,28 +1775,36 @@ J request(string host, string op, J kw, bool rpc)
         if (has(acquisitions, op) || (op == "start" && kw.get("desktop", false) == true))
             kw["_context"] = host;
         kw["op"] = op;
-        bool offer_lease = env("N2T_SSH_LEASES") == "1" && has(acquisitions, op) &&
-                           !kw.get("detached", false).asBool();
+        bool acquiring = has(acquisitions, op) && !kw.get("detached", false).asBool();
+        bool offer_lease = acquiring && env("N2T_SSH_LEASES") == "1";
         if (offer_lease)
             kw["_ssh_lease_offer"] = 1;
+        J result;
         try {
-            auto result =
+            result =
                 op == "release"
                     ? send_release(kw, 2)
                     : send(kw, op == "present" ? 3
                                : has({"list", "toggle", "rename", "stop", "folders", "catalog"}, op)
                                    ? 15
                                    : 0);
+            validate_lease_reply(kw, result, acquiring, offer_lease);
+            std::map<string, Fd> acquired;
             if (result.get("_window_lease", false) == true) {
                 auto key = str(result["window"]);
-                hold_renewal(host, key, obj({{"op", "renew"}, {"window", key}}));
+                acquired.emplace(key, start_renewal(host, obj({{"op", "renew"}, {"window", key}})));
             }
             if (offer_lease && result.get("_ssh_lease", 0) == 1)
-                hold_ssh_lease(host, result);
+                stage_ssh_lease(host, result, acquired);
+            else if (acquiring && result.get("_desktop", false) != true)
+                acquired.try_emplace(str(result["token"]));
+            leases.merge(acquired);
             if (op == "release")
                 leases.erase(str(kw["token"]));
             return result;
         } catch (...) {
+            if (result.isObject() && (acquiring || op == "start" || (op == "present" && !closing)))
+                discard_acquisition(host, kw, result, acquiring);
             if (closing)
                 publish(prefix + digest(str(kw["window"])) + ".json",
                         obj({{"window", kw["window"]}}));
@@ -1744,7 +1813,7 @@ J request(string host, string op, J kw, bool rpc)
                 auto pending = kw["reason"] == "lost" && !kw.isMember("launch_id")
                                    ? kw["token"]
                                    : obj({{"token", kw["token"]}, {"reason", kw["reason"]}});
-                if (pending.isObject() && kw.isMember("launch_id")) {
+                if (kw.isMember("launch_id")) {
                     pending["session_id"] = kw["session_id"];
                     pending["launch_id"] = kw["launch_id"];
                 }
@@ -1771,7 +1840,7 @@ J request(string host, string op, J kw, bool rpc)
         lock = lock_file(dir + "/lock");
     // Keep the connection alive as the lease. A local CLI crash signals EOF.
     for (auto i = leases.begin(); i != leases.end();)
-        if (readable(i->second))
+        if (i->second >= 0 && readable(i->second))
             i = leases.erase(i);
         else
             ++i;

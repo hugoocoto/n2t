@@ -7,11 +7,11 @@ extern "C" {
 
 namespace cli
 {
-static string dmabuf(string id, string role)
+static string dmabuf(string id, string role, const J &cfg)
 {
     try {
         Fd fd;
-        auto row = checked_plugin(id, role, fd, obj());
+        auto row = checked_plugin(id, role, fd, cfg);
         Process probe({str(row["path"]), "--probe-dmabuf"});
         probe.executable = fd;
         return trim(probe.capture("", 3));
@@ -40,7 +40,8 @@ static bool video(bool encode)
     if (!v)
         return false;
     unsigned char pixels[128 * 96 * 4];
-    memset(pixels, 255, sizeof pixels);
+    if (encode)
+        memset(pixels, 255, sizeof pixels);
     int rc = encode ? n2t_video_encode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, pixels, sizeof pixels)
                     : n2t_video_decode(v, 128, 96, N2T_PIXEL_FORMAT_RGBA8, idr, sizeof idr);
     if (rc)
@@ -62,8 +63,15 @@ J capabilities()
 #define CAP(name) wire[#name] = true;
     N2T_FOR_EACH_CAP(CAP)
 #undef CAP
-    auto wl = dmabuf("wl", "app");
-    bool viewer = dmabuf("sdl", "viewer") == "import";
+    string wl;
+    bool viewer = false;
+    try {
+        auto cfg = defaults();
+        wl = dmabuf("wl", "app", cfg);
+        viewer = dmabuf("sdl", "viewer", cfg) == "import";
+    } catch (const exception &) {
+        // Video support is independent of plugin configuration.
+    }
     auto runtime = obj({{"egl_dmabuf_import", viewer},
                         {"wl_dmabuf", wl == "import" || wl == "export"},
                         {"wl_dmabuf_export", wl == "export"},
