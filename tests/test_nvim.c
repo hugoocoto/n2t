@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../plugins/nvim/nvim_ui.h"
+#define main nvim_main
+#include "../plugins/nvim/main.c"
+#undef main
 #include "../gui/n2t_theme.h"
 #include <assert.h>
 #include <errno.h>
@@ -129,13 +131,85 @@ static n2t_mp params(mp_buf b, const char *method)
     return next(&m);
 }
 
+static void editor_status(void)
+{
+    assert(signal(SIGCHLD, SIG_IGN) != SIG_ERR);
+    char *args[] = {"/bin/sh", "-c", "exit 37", NULL};
+    pid_t editor;
+    int rd, wr;
+    assert(!start_editor(&editor, args, &rd, &wr));
+    close(rd);
+    close(wr);
+    assert(reap(editor, true) == 1);
+    assert(reap(editor, true) == 1); /* Missing status must also fail. */
+    for (unsigned i = 0; i < 4; i++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            if (i == 2) raise(SIGKILL);
+            _exit(i ? 37 : 0);
+        }
+        assert(reap(pid, i != 3) == (i == 1 || i == 2));
+    }
+}
+
+static void plugin_events(void)
+{
+    app a = {.session = 7, .cw = 8, .ch = 16};
+    uint8_t bytes[64] = {0};
+    n2t_header h = {.opcode = N2T_OP_SURFACE_CREATE, .target_id = 8};
+    int n = n2t_encode_surface_create(bytes, sizeof bytes, &(n2t_surface_create){9, 640, 320, 1});
+    assert(n > 0 && !frame(&a, h, bytes, n) && !a.surface && !a.out.len);
+    h.target_id = a.session;
+    assert(frame(&a, h, bytes, n + 1) == -EPROTO && !a.surface && !a.out.len);
+    assert(!frame(&a, h, bytes, n) && a.surface == 9 && a.width == 640 && a.height == 320);
+    n2t_mp msg = unpack(a.out);
+    assert(next(&msg).u == 0 && next(&msg).u == 1 && mp_is(next(&msg), "nvim_ui_attach"));
+    n2t_mp args = next(&msg);
+    assert(next(&args).u == 80 && next(&args).u == 20);
+    a.out.len = 0;
+    h.opcode = N2T_OP_EVENT_PUBLISH;
+    n = n2t_encode_event_publish(bytes, sizeof bytes, &(n2t_event_publish){
+        .topic = {"cwd.changed", 11}, .payload = {(const uint8_t *)"/tmp", 4}});
+    assert(n > 0 && !frame(&a, h, bytes, n) && !a.out.len);
+    a.sync = true;
+    assert(frame(&a, h, bytes, n + 1) == -EPROTO && !a.out.len);
+    assert(!frame(&a, h, bytes, n) && a.out.len);
+    a.out.len = 0;
+    h.target_id = a.surface;
+    h.opcode = N2T_OP_KEY_EVENT;
+    n = n2t_encode_key_event(bytes, sizeof bytes, &(n2t_key_event){40, 0, N2T_KEY_ACTION_PRESS});
+    assert(n > 0 && frame(&a, h, bytes, n + 1) == -EPROTO && !a.out.len);
+    /* With an empty clipboard Ctrl+V is still a visual block command. */
+    n = n2t_encode_key_event(bytes, sizeof bytes, &(n2t_key_event){25, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS});
+    assert(n > 0 && !frame(&a, h, bytes, n));
+    args = params(a.out, "nvim_input");
+    assert(mp_is(next(&args), "<C-v>"));
+    a.out.len = 0;
+    h.opcode = N2T_OP_SURFACE_CONFIGURE;
+    n = n2t_encode_surface_configure(bytes, sizeof bytes, &(n2t_surface_configure){800, 640, 1});
+    assert(n > 0 && frame(&a, h, bytes, n + 1) == -EPROTO && !a.out.len && a.width == 640);
+    assert(!frame(&a, h, bytes, n));
+    args = params(a.out, "nvim_ui_try_resize");
+    assert(next(&args).u == 100 && next(&args).u == 40);
+
+    pointer(&a, (n2t_pointer_event){.button = 1, .action = N2T_POINTER_ACTION_PRESS});
+    pointer(&a, (n2t_pointer_event){.button = 3, .action = N2T_POINTER_ACTION_PRESS});
+    pointer(&a, (n2t_pointer_event){.button = 3, .action = N2T_POINTER_ACTION_RELEASE});
+    a.out.len = 0;
+    pointer(&a, (n2t_pointer_event){.action = N2T_POINTER_ACTION_MOVE});
+    args = params(a.out, "nvim_input_mouse");
+    assert(mp_is(next(&args), "left") && mp_is(next(&args), "drag"));
+    mp_free(&a.out);
+}
+
 static void input(void)
 {
     struct {
         unsigned key, mods;
         const char *name;
     } cases[] = {{40, 0, "<CR>"},   {41, 0, "<Esc>"},   {42, 0, "<BS>"},         {43, 0, "<Tab>"},
-                 {27, 2, "<C-x>"},  {27, 4, "<M-x>"},   {82, 0, "<Up>"},         {81, 0, "<Down>"},
+                 {25, 2, "<C-v>"}, {27, 2, "<C-x>"},  {27, 4, "<M-x>"},   {82, 0, "<Up>"},         {81, 0, "<Down>"},
                  {80, 0, "<Left>"}, {79, 0, "<Right>"}, {0x7002b, 1, "<S-Tab>"}, {4, 0, ""}};
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         n2t_key_event k = {cases[i].key, (uint16_t)cases[i].mods, N2T_KEY_ACTION_PRESS};
@@ -408,7 +482,8 @@ static void live(void)
     assert(!posix_spawn_file_actions_adddup2(&actions, out[1], 1));
     int fds[] = {in[0], in[1], out[0], out[1]};
     for (int i = 0; i < 4; i++)
-        assert(!posix_spawn_file_actions_addclose(&actions, fds[i]));
+        if (fds[i] != STDIN_FILENO && fds[i] != STDOUT_FILENO)
+            assert(!posix_spawn_file_actions_addclose(&actions, fds[i]));
     char *args[] = {"nvim", "--embed", "--clean", "--headless", "-n", "-i", "NONE", NULL};
     pid_t pid;
     int err = posix_spawnp(&pid, args[0], &actions, NULL, args, environ);
@@ -507,6 +582,8 @@ static void live(void)
 int main(void)
 {
     codec();
+    editor_status();
+    plugin_events();
     input();
     grid();
     puts("codec, input and grid OK");

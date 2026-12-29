@@ -26,11 +26,14 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE)
@@ -87,6 +90,32 @@ int __wrap_n2t_video_is_idr(const n2t_video *v)
 #endif
 static int delays, waits, snapshot_fd, step_error, poll_error;
 static n2t_client *reply_peer;
+static int close_wait_fd = -1, close_waits, close_sends;
+
+static ssize_t viewer_send(int fd, const void *buf, size_t len, int flags)
+{
+    if (fd == close_wait_fd && ++close_sends <= 2) {
+        errno = close_sends == 1 ? EINTR : EAGAIN;
+        return -1;
+    }
+    return send(fd, buf, len, flags);
+}
+
+static int viewer_wait(struct pollfd *fds, nfds_t count, int timeout)
+{
+    if (close_wait_fd < 0 || count != 1 || fds->fd != close_wait_fd)
+        return poll(fds, count, timeout);
+    if (fds->events == POLLOUT) {
+        CHECK(close_sends == 2);
+        return poll(fds, count, timeout);
+    }
+    CHECK(fds->events == POLLIN && timeout > 0 && timeout <= 1000);
+    if (++close_waits == 1) {
+        errno = EINTR;
+        return -1;
+    }
+    return 0;
+}
 
 static void record_delay(Uint32 ms)
 {
@@ -167,6 +196,7 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
 /* The socket pair has no handshake, and the hidden window has no system clipboard. */
 static SDL_Window *keyboard_focus;
 static int clipboard_writes, desktop_copies, desktop_pastes, desktop_commits;
+static int desktop_clears, desktop_shortcuts;
 static bool has_text = true, write_ok = true;
 static uint64_t copy_revision, copy_epoch;
 static uint64_t viewer_caps;
@@ -174,6 +204,15 @@ static n2t_desktop_scroll desktop_scroll;
 static int desktop_scrolls, desktop_leaves;
 static uint32_t payload_limit = N2T_MAX_PAYLOAD_LEN;
 static const char *host_text = "copied";
+static uint64_t *invalidate_read;
+static bool blur_on_read;
+
+static char *read_host_text(void)
+{
+    if (invalidate_read) ++*invalidate_read;
+    if (blur_on_read) keyboard_focus = NULL;
+    return host_text ? SDL_strdup(host_text) : NULL;
+}
 
 static bool set_clipboard(const char *text)
 {
@@ -208,8 +247,14 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
         n2t_key_event key;
         CHECK(n2t_decode_key_event(&key, input->body.data, input->body.len) == (int)input->body.len);
         CHECK(key.hid_usage == SDL_SCANCODE_V && key.action == N2T_KEY_ACTION_PRESS);
+        CHECK(copy_revision == input->revision && copy_epoch == input->input_epoch);
+        if (desktop_clears != desktop_shortcuts) {
+            CHECK(key.modifiers == N2T_MOD_CTRL && desktop_clears == desktop_shortcuts + 1);
+            ++desktop_shortcuts;
+            return 0;
+        }
         CHECK(key.modifiers == (N2T_MOD_CTRL | (desktop_pastes ? N2T_MOD_SHIFT : 0)));
-        CHECK(desktop_copies == 4 + desktop_pastes && copy_revision == input->revision && copy_epoch == input->input_epoch);
+        CHECK(desktop_copies == 4 + desktop_pastes);
         ++desktop_pastes;
         return 0;
     }
@@ -225,6 +270,10 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
     copy_epoch = input->input_epoch;
     n2t_clipboard_set set;
     CHECK(n2t_decode_clipboard_set(&set, input->body.data, input->body.len) == (int)input->body.len);
+    if (!set.data.len) {
+        ++desktop_clears;
+        return 0;
+    }
     CHECK(set.data.len == strlen(host_text) && !memcmp(set.data.data, host_text, set.data.len));
     ++desktop_copies;
     return 0;
@@ -261,14 +310,18 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
 #define SDL_HasClipboardText() has_text
 #define SDL_HasClipboardData(type) (!strcmp(type, "image/png"))
 #define SDL_GetClipboardData(type, size) (*(size) = 8, SDL_strdup("\211PNG\r\n\032\n"))
-#define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
+#define SDL_GetClipboardText() read_host_text()
 #define SDL_Delay record_delay
 #define SDL_GetWindowFlags(w) (minimized ? SDL_WINDOW_MINIMIZED : SDL_GetWindowFlags(w))
 #define SDL_GetRenderOutputSize viewer_output_size
 #define n2t_client_step viewer_step
 #define n2t_client_poll_frame viewer_poll
+#define send viewer_send
+#define poll viewer_wait
 #define SDL_AppIterate n2t_gui_iterate
 #include "../gui/main.c"
+#undef poll
+#undef send
 #undef n2t_video_trace
 #undef SDL_AppIterate
 #include "../tools/cli/native/desktop_title.c"
@@ -350,6 +403,28 @@ static void test_viewer_caps(void)
         uint64_t caps = n2t_gui_viewer_caps(remote[i]);
         CHECK(caps == ((local & ~(uint64_t)(N2T_CAP_SHM | N2T_CAP_SHM_REPLAY)) | N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD | N2T_CAP_RGB8_REPLAY));
     }
+}
+
+static void test_live_config(void)
+{
+    char path[] = "/tmp/n2t-live-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    const char first[] = "N2T_THEME=old", bad[] = "N2T_THEME=broken\0value", next[] = "N2T_THEME=newer";
+    struct stat last = {0};
+    n2t_live_config cfg;
+    CHECK(write(fd, first, sizeof first - 1) == sizeof first - 1);
+    CHECK(n2t_live_read(path, &last, &cfg) && !strcmp(cfg.theme, "old"));
+    const char *theme = cfg.theme;
+    CHECK(pwrite(fd, bad, sizeof bad - 1, 0) == sizeof bad - 1);
+    CHECK(!n2t_live_read(path, &last, &cfg) && last.st_size == sizeof first - 1);
+    CHECK(cfg.theme == theme && !strcmp(theme, "old"));
+    CHECK(!ftruncate(fd, 0) && pwrite(fd, next, sizeof next - 1, 0) == sizeof next - 1);
+    CHECK(n2t_live_read(path, &last, &cfg) && !strcmp(cfg.theme, "newer"));
+    CHECK(!close(fd) && !unlink(path));
+    CHECK(!mkfifo(path, 0600));
+    CHECK(!n2t_live_read(path, &last, &cfg) && !strcmp(cfg.theme, "newer"));
+    CHECK(!unlink(path));
 }
 
 static void test_config(void)
@@ -446,6 +521,7 @@ static void test_config(void)
         const char *bad = i ? "257" : "0.5";
         CHECK(!setenv("N2T_TERM_FONT_SIZE", bad, 1));
         CHECK(!n2t_gui_resolve_font(&c, NULL, &font, &size));
+        CHECK(!setenv("N2T_TERM_FONT_SIZE", "21", 1));
         live.font_size = bad;
         CHECK(!n2t_gui_resolve_font(&c, &live, &font, &size));
         CHECK(!n2t_gui_measure_font(NULL, i ? 257 : 0.5f, NULL, NULL));
@@ -766,6 +842,8 @@ static void draw_lists(n2t_gui_renderer *r)
     CHECK(n2t_draw_builder_rounded_rect(&b, &(n2t_draw_rounded_rect){
         48, 4, 20, 20, 8, N2T_GOGH_BASE0A}) == 0);
     CHECK(n2t_draw_builder_line(&b, &(n2t_draw_line){76, 8, 96, 8, 1, N2T_GOGH_BASE0B}) == 0);
+    CHECK(!n2t_draw_builder_line(&b, &(n2t_draw_line){96, 16, 76, 16, 4, N2T_GOGH_BASE0B}));
+    CHECK(!n2t_draw_builder_line(&b, &(n2t_draw_line){86, 24, 86, 24, 4, N2T_GOGH_BASE0B}));
 
     uint8_t bytes[128];
     n2t_cell cell = {.fg = N2T_GOGH_BASE07, .bg = N2T_GOGH_BASE0F,
@@ -843,6 +921,118 @@ static n2t_bytes receive_event(n2t_client *peer, uint32_t id, uint16_t opcode)
     CHECK(n2t_client_poll_frame(peer, &h, &p, &len, &fd) == 1);
     CHECK(h.target_id == id && h.opcode == opcode && fd == -1);
     return (n2t_bytes){p, len};
+}
+
+static void test_session_selection(app a, n2t_client *peer)
+{
+    a.cfg.session_name = "work";
+    n2t_session_info rooms[] = {{9, {"work", 4}, 1}, {7, {"work", 4}, 2}};
+    uint8_t bytes[64];
+    for (int i = 0; i < 2; ++i) {
+        int n = n2t_encode_session_info(bytes, sizeof bytes, &rooms[i]);
+        CHECK(n > 0);
+        int m = n2t_encode_session_info(bytes + n, sizeof bytes - n, &rooms[1 - i]);
+        CHECK(m > 0 && !unsetenv("N2T_VIEW_SESSION_ID"));
+        CHECK(select_session(&a, (n2t_bytes){bytes, n + m}) == -EINVAL);
+        CHECK(!select_session(&a, (n2t_bytes){bytes, n}));
+        CHECK(!n2t_client_flush(a.client, 0));
+        receive_event(peer, rooms[i].session_id, N2T_OP_SESSION_ATTACH);
+        CHECK(!setenv("N2T_VIEW_SESSION_ID", "7", 1));
+        CHECK(!select_session(&a, (n2t_bytes){bytes, n + m}));
+        CHECK(!n2t_client_flush(a.client, 0));
+        receive_event(peer, 7, N2T_OP_SESSION_ATTACH);
+        CHECK(!setenv("N2T_VIEW_SESSION_ID", "8", 1));
+        CHECK(!select_session(&a, (n2t_bytes){bytes, n}) && !a.count);
+        CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
+    }
+    CHECK(!unsetenv("N2T_VIEW_SESSION_ID"));
+    free(a.sessions);
+}
+
+static void test_tab_switch(app a, n2t_client *peer)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    a.tab_fd = pair[0];
+    a.cfg.session_name = "work";
+    n2t_session_info rooms[] = {{9, {"work", 4}, 1}, {7, {"work", 4}, 2}};
+    uint8_t bytes[64];
+    CHECK(!setenv("N2T_VIEW_SESSION_ID", "9", 1));
+    int n = n2t_encode_session_info(bytes, sizeof bytes, &rooms[0]);
+    CHECK(n > 0);
+    int m = n2t_encode_session_info(bytes + n, sizeof bytes - n, &rooms[1]);
+    CHECK(m > 0 && !select_session(&a, (n2t_bytes){bytes, n + m}));
+    CHECK(!n2t_client_flush(a.client, 0));
+    receive_event(peer, 9, N2T_OP_SESSION_ATTACH);
+    char packet[] = "switch\t7\twork\tterm\t1\tC-b\t1 work | \t2 work\t";
+    uint32_t len = SDL_Swap32LE(sizeof packet - 1);
+    CHECK(write(pair[1], &len, 2) == 2);
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && a.session == 9);
+    CHECK(write(pair[1], (char *)&len + 2, 2) == 2);
+    CHECK(write(pair[1], packet, sizeof packet - 1) == sizeof packet - 1);
+    a.root = ROOT;
+    SDL_Event gained = {.type = SDL_EVENT_WINDOW_FOCUS_GAINED};
+    keyboard_focus = a.window;
+    CHECK(SDL_AppEvent(&a, &gained) == SDL_APP_CONTINUE && !n2t_client_flush(a.client, 0));
+    receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
+    receive_event(peer, ROOT, N2T_OP_CLIPBOARD_GET); /* Withdrawn without a reply. */
+    a.pressed = 1;
+    a.pending_move = a.clipboard.host_changed = true;
+    uint64_t generation = a.clipboard.generation;
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && !a.session && !a.root && a.detached);
+    CHECK(!a.pending_move && !a.pressed && !a.clipboard.host_changed &&
+          a.clipboard.generation != generation && a.origin.read_only);
+    receive_event(peer, 9, N2T_OP_SESSION_DETACH);
+    receive_event(peer, 0, N2T_OP_SESSION_LIST);
+    /* A second switch makes the first session list stale. */
+    char *mode = strstr(packet, "term\t") + 5;
+    *mode = '0';
+    CHECK(write(pair[1], &len, sizeof len) == sizeof len);
+    CHECK(write(pair[1], packet, sizeof packet - 1) == sizeof packet - 1);
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE);
+    receive_event(peer, 0, N2T_OP_SESSION_LIST);
+    uint8_t reply[80];
+    int size = n2t_encode_session_list_reply(reply, sizeof reply,
+                                             &(n2t_session_list_reply){{bytes, n + m}});
+    n2t_header list = {.opcode = N2T_OP_SESSION_LIST_REPLY};
+    CHECK(size > 0 && !dispatch(&a, list, reply, size, NULL) && !a.session);
+    CHECK(a.clipboard.outstanding == 1);
+    CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
+    CHECK(!dispatch(&a, list, reply, size, NULL));
+    CHECK(!n2t_client_flush(a.client, 0));
+    n2t_bytes payload = receive_event(peer, 7, N2T_OP_SESSION_ATTACH);
+    n2t_session_attach attach;
+    CHECK(n2t_decode_session_attach(&attach, payload.data, payload.len) == (int)payload.len &&
+          !attach.read_only);
+    a.root = TILES;
+    CHECK(SDL_AppEvent(&a, &gained) == SDL_APP_CONTINUE && !n2t_client_flush(a.client, 0));
+    receive_event(peer, TILES, N2T_OP_FOCUS_EVENT);
+    receive_event(peer, TILES, N2T_OP_CLIPBOARD_GET);
+    n2t_clipboard_data data = {{"text/plain", 10}, {(const uint8_t *)"copied", 6}};
+    int data_len = n2t_encode_clipboard_data(bytes, sizeof bytes, &data);
+    n2t_header clip = {.opcode = N2T_OP_CLIPBOARD_DATA, .target_id = TILES};
+    CHECK(data_len > 0 && !dispatch(&a, clip, bytes, data_len, NULL));
+    CHECK(!a.clipboard.outstanding && clipboard_writes == 1 && a.clipboard.pushed);
+    clipboard_writes = 0;
+    keyboard_focus = NULL;
+    /* Replacing a presented lease requires a fresh attachment to the same room. */
+    *mode = '1';
+    CHECK(write(pair[1], &len, sizeof len) == sizeof len);
+    CHECK(write(pair[1], packet, sizeof packet - 1) == sizeof packet - 1);
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && !a.session);
+    receive_event(peer, 7, N2T_OP_SESSION_DETACH);
+    receive_event(peer, 0, N2T_OP_SESSION_LIST);
+    CHECK(!dispatch(&a, list, reply, size, NULL) && !n2t_client_flush(a.client, 0));
+    payload = receive_event(peer, 7, N2T_OP_SESSION_ATTACH);
+    CHECK(n2t_decode_session_attach(&attach, payload.data, payload.len) == (int)payload.len &&
+          attach.read_only);
+    len = SDL_Swap32LE(4097);
+    CHECK(write(pair[1], &len, sizeof len) == sizeof len);
+    CHECK(poll_tab(&a) == -EPROTO && a.session == 7);
+    close(pair[0]);
+    close(pair[1]);
+    CHECK(!unsetenv("N2T_VIEW_SESSION_ID"));
+    free(a.sessions);
 }
 
 static void test_dispatch_shm(app *a, n2t_client *peer, uint32_t id, uint32_t width, bool skip)
@@ -986,8 +1176,31 @@ static void test_probe(app *a, n2t_client *peer)
     SDL_DestroySurface(pixels);
 }
 
+static void SDLCALL check_error(void *count, int category, SDL_LogPriority priority, const char *message)
+{
+    (void)category;
+    (void)priority;
+    CHECK(!strstr(message, "private") && !strchr(message, '\033'));
+    if (strstr(message, "rejected") && strstr(message, "(-22)")) ++*(int *)count;
+}
+
 static void test_clipboard_wire(app *a, n2t_client *peer)
 {
+    SDL_LogOutputFunction previous_log_callback;
+    void *userdata;
+    int count = 0;
+    SDL_GetLogOutputFunction(&previous_log_callback, &userdata);
+    SDL_SetLogOutputFunction(check_error, &count);
+    uint8_t bytes[64];
+    n2t_error error = {.failed_opcode = N2T_OP_DRAW_LIST, .code = -22, .message = {"private\033", 8}};
+    int size = n2t_encode_error(bytes, sizeof bytes, &error);
+    for (int desktop = 0; desktop <= 1; desktop++) {
+        a->desktop = desktop;
+        CHECK(size > 0 && !dispatch(a, (n2t_header){.opcode = N2T_OP_ERROR}, bytes, size, NULL));
+    }
+    a->desktop = false;
+    SDL_SetLogOutputFunction(previous_log_callback, userdata);
+    CHECK(count == 2);
     keyboard_focus = a->window;
     CHECK(SDL_AppEvent(a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
     SDL_Event update = {.clipboard = {.type = SDL_EVENT_CLIPBOARD_UPDATE, .owner = false}};
@@ -1162,13 +1375,40 @@ static void test_clipboard_wire(app *a, n2t_client *peer)
     CHECK(len > 0 && !dispatch(a, h, buf, len, NULL) && desktop_copies == 3 && !a->clipboard.pushed);
     SDL_Event paste = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_V,
                                .mod = SDL_KMOD_CTRL | SDL_KMOD_CAPS | SDL_KMOD_NUM}};
+    const char *invalid[] = {NULL, "", "\xff"};
+    for (size_t i = 0; i < SDL_arraysize(invalid); i++) {
+        host_text = invalid[i];
+        CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_shortcuts == (int)i + 1);
+    }
+    host_text = "copied";
+    has_text = false;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_shortcuts == 4);
+    has_text = true;
+    blur_on_read = true;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_copies == 3 && !desktop_pastes);
+    blur_on_read = false;
+    keyboard_focus = a->window;
+    invalidate_read = &a->clipboard.generation;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_copies == 3 && !desktop_pastes);
+    invalidate_read = NULL;
+    CHECK(desktop_clears == 4 && desktop_shortcuts == 4);
+    a->clipboard.pushed = SDL_strdup(host_text);
+    CHECK(a->clipboard.pushed);
+    payload_limit = 54 + 5;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_shortcuts == 5 && !desktop_pastes);
+    payload_limit = 54 + 6;
     CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_pastes == 1);
     CHECK(copy_revision == 13 && copy_epoch == 8 && !desktop_commits);
     paste.key.mod |= SDL_KMOD_SHIFT;
     a->desktop_focused = false;
     CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_copies == 4 && desktop_pastes == 1);
     a->desktop_focused = true;
+    payload_limit = 54 + 5;
+    CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_copies == 4 &&
+          desktop_pastes == 1 && !desktop_commits);
+    payload_limit = 54 + 6;
     CHECK(SDL_AppEvent(a, &paste) == SDL_APP_CONTINUE && desktop_pastes == 2 && desktop_commits == 1);
+    payload_limit = N2T_MAX_PAYLOAD_LEN;
     host_text = "host";
 
     a->desktop = false;
@@ -1227,8 +1467,10 @@ static void test_titles(app *a, int pair[2])
     n2t_desktop_title_fd = desktop_fd("N2T_DESKTOP_TITLE_FD", true);
     CHECK(!unsetenv("N2T_DESKTOP_TITLE_FD"));
     CHECK(n2t_desktop_title_fd == pair[0]);
-    CHECK(fcntl(pair[0], F_GETFD) & FD_CLOEXEC);
-    CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
+    int descriptor_flags = fcntl(pair[0], F_GETFD);
+    int status_flags = fcntl(pair[0], F_GETFL);
+    CHECK(descriptor_flags >= 0 && (descriptor_flags & FD_CLOEXEC));
+    CHECK(status_flags >= 0 && (status_flags & O_NONBLOCK));
     CHECK(write(pair[1], "old\n", 4) == 4);
     CHECK(write(pair[1], "new\n", 4) == 4);
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
@@ -1372,6 +1614,13 @@ static void test_desktop_ready(app a)
     output_h = N2T_GUI_ORIGIN_HEIGHT;
     CHECK(!request_target(&a));
     CHECK(recv(pair[1], &signal, 1, MSG_DONTWAIT) == 1 && signal == 'R');
+    close_wait_fd = pair[0];
+    request_close(pair[0]);
+    CHECK(close_sends == 3 && close_waits == 2 && recv(pair[1], &signal, 1, MSG_DONTWAIT) == 1 && signal == 'C');
+    close_wait_fd = -1;
+    CHECK(!shutdown(pair[1], SHUT_WR));
+    request_close(pair[0]);
+    CHECK(recv(pair[1], &signal, 1, MSG_DONTWAIT) == 1 && signal == 'C');
     output_override = viewer_caps = 0;
     close(pair[0]);
     close(pair[1]);
@@ -1436,6 +1685,15 @@ static int upload_shared_surface(n2t_gui_renderer *r)
     n2t_shm_damage d = {.buffer_id = 17, .x = 2, .y = 3, .w = 7, .h = 3, .sequence = 1};
     CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == -EINVAL);
     d.w = 4;
+    CHECK(!n2t_gui_renderer_configure(r, SHARED, 7, 8));
+    CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == -EINVAL);
+    CHECK(!n2t_gui_renderer_configure(r, SHARED, 8, 7));
+    CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == -EINVAL);
+    CHECK(!n2t_gui_renderer_release_shm(r, SHARED, 17));
+    check_closed(fd);
+    CHECK(!n2t_gui_renderer_configure(r, SHARED, 8, 8));
+    fd = dup(source);
+    CHECK(fd >= 0 && !n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, fd));
     CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == 0);
     CHECK(pwrite(source, "x", 1, 0) == -1 && errno == EPERM);
     CHECK(n2t_gui_renderer_release_shm(r, SHARED, 17) == 0);
@@ -1979,6 +2237,8 @@ static void test_callbacks(void)
     a->window = SDL_CreateWindow("n2t", 32, 32, SDL_WINDOW_HIDDEN);
     CHECK(a->window);
     test_desktop_ready(*a);
+    test_session_selection(*a, peer);
+    test_tab_switch(*a, peer);
 #if SDL_VERSION_ATLEAST(3, 4, 0)
     test_scroll_wire(*a, peer);
 #endif
@@ -2109,6 +2369,64 @@ static void test_partial_shm_damage(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
 }
 
+static void test_raster_limits(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    app a = {.renderer = r};
+    n2t_header h = {.opcode = N2T_OP_RASTER_TILE, .target_id = ROOT};
+    uint8_t raw[4 * 20], encoded[128], payload[192];
+    memset(raw, 0xff, sizeof raw);
+    n2t_raster_tile tile = {.w = 4, .h = 4, .stride = 20, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {raw, sizeof raw}};
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, 8, 4));
+    int len = n2t_encode_raster_tile(payload, sizeof payload, &tile);
+    CHECK(len > 0);
+    viewer_caps = N2T_CAP_RASTER_TILE;
+    payload_limit = len - 1;
+    CHECK(dispatch(&a, h, payload, len, NULL) == -EMSGSIZE);
+    payload_limit = len;
+    CHECK(!dispatch(&a, h, payload, len, NULL));
+
+    const uint16_t flags[] = {N2T_FLAG_COMPRESSED_LZ4, N2T_FLAG_COMPRESSED_ZSTD};
+    const uint64_t caps[] = {N2T_CAP_LZ4, N2T_CAP_ZSTD};
+    for (int i = 0; i < 2; ++i) {
+        for (size_t j = 0; j < sizeof raw; j += 4) raw[j + i] = 0;
+        int n = n2t_raster_compress(flags[i], encoded, sizeof encoded, raw, sizeof raw);
+        CHECK(n > 0);
+        tile.pixels = (n2t_bytes){encoded, n};
+        tile.x = 4;
+        len = n2t_encode_raster_tile(payload, sizeof payload, &tile);
+        CHECK(len > 0 && (size_t)len < sizeof raw);
+        h.flags = flags[i];
+        viewer_caps = caps[i];
+        CHECK(dispatch(&a, h, payload, len, NULL) == -EPROTO);
+        viewer_caps = N2T_CAP_RASTER_TILE | caps[1 - i];
+        CHECK(dispatch(&a, h, payload, len, NULL) == -EPROTO);
+        viewer_caps = N2T_CAP_RASTER_TILE | caps[i];
+        payload_limit = sizeof raw - 1;
+        CHECK(dispatch(&a, h, payload, len, NULL) == -EMSGSIZE);
+        payload_limit = sizeof raw;
+        tile.x = 0;
+        len = n2t_encode_raster_tile(payload, sizeof payload, &tile);
+        CHECK(len > 0 && !dispatch(&a, h, payload, len, NULL));
+        CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+        SDL_Surface *s = snapshot(r, out);
+        expect_pixel(s, 3, 3, i ? 0x0000ffff : 0x00ffffff);
+        expect_pixel(s, 4, 3, N2T_GOGH_BASE00);
+        SDL_DestroySurface(s);
+    }
+    viewer_caps |= N2T_CAP_LZ4;
+    h.flags = flags[0] | flags[1];
+    CHECK(dispatch(&a, h, payload, len, NULL) == -EPROTO);
+    viewer_caps = 0;
+    payload_limit = N2T_MAX_PAYLOAD_LEN;
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    SDL_Surface *s = snapshot(r, out);
+    expect_pixel(s, 3, 3, 0x0000ffff);
+    expect_pixel(s, 4, 3, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
+}
+
 static void test_zstd_replay(n2t_gui_renderer *r, SDL_Renderer *out)
 {
     uint8_t base[12 * 4 * 3], patch[4 * 4 * 4], compressed[128], payload[192];
@@ -2169,7 +2487,7 @@ static bool software_copy(SDL_Renderer *out, SDL_Texture *dst, const n2t_gpu_fra
     ++gpu_copies;
     uint8_t rgba[] = {0xaa, 0xbb, 0xcc, 0xff};
     bool fail = f->sequence == 2 && !f->x;
-    if (fail) rgba[0] = 0xee;
+    if (f->sequence == 2) rgba[0] = 0xee;
     CHECK(SDL_UpdateTexture(dst, &(SDL_Rect){f->x, f->y, 1, 1}, rgba, 4));
     return !fail; /* Simulate a late error after writing the texture. */
 }
@@ -2237,7 +2555,7 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     close(pair[1]);
     s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0x102030ff);
-    expect_pixel(s, 1, 0, 0xaabbccff);
+    expect_pixel(s, 1, 0, 0xeebbccff);
     SDL_DestroySurface(s);
 
     CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
@@ -2271,7 +2589,7 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     close(pair[0]);
     close(pair[1]);
     s = snapshot(r, out);
-    expect_pixel(s, 1, 0, 0xaabbccff);
+    expect_pixel(s, 1, 0, 0xeebbccff);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_retry_uploads(r));
     check_picture_path(r, "Raster tiles");
@@ -2354,6 +2672,12 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     n2t_raster_tile tile = {.w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
                             .pixels = {rgba, sizeof rgba}};
     CHECK(n2t_gui_renderer_configure(r, ROOT, 4, 4) == 0);
+    tile.x = 4;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == -EINVAL);
+    tile.x = 0;
+    tile.y = 4;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == -EINVAL);
+    tile.y = 0;
     CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
     CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
     rgba[0] = 0x40;
@@ -2437,6 +2761,14 @@ static void test_retained_draw_lists(n2t_gui_renderer *r, SDL_Renderer *out)
     n2t_draw_builder b;
     n2t_bytes list;
     CHECK(n2t_draw_builder_init(&b) == 0);
+    n2t_draw_line stroke = {-FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX, N2T_GOGH_BASE01};
+    CHECK(!n2t_draw_builder_line(&b, &stroke));
+    submit(r, ROOT, &b);
+    CHECK(n2t_gui_renderer_render_only(r, ROOT, WIDTH, HEIGHT) == -EIO);
+    stroke.x1 = stroke.x2;
+    CHECK(!n2t_draw_builder_line(&b, &stroke));
+    submit(r, ROOT, &b);
+    CHECK(n2t_gui_renderer_render_only(r, ROOT, WIDTH, HEIGHT) == -EIO);
     CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE01}) == 0);
     submit(r, ROOT, &b);
 
@@ -3220,7 +3552,7 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
                                   .screen = screen, .start = SDL_GetTicksNS()};
     pthread_t producer;
     CHECK(!pthread_create(&producer, NULL, produce_video, &source));
-    Uint64 first = 0;
+    Uint64 first = 0, transfer_end;
     sent[0] = source.start;
     for (;;) {
         Uint64 now = SDL_GetTicksNS();
@@ -3282,12 +3614,15 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
                     end = now;
                     bytes = n2t_client_received_bytes(a->client) - initial;
                 }
-                if (!video) break;
+                if (!video) {
+                    transfer_end = now;
+                    break;
+                }
             }
             committed = 0;
         }
     }
-    double repair = enc[frames] ? (SDL_GetTicksNS() - end) / 1e6 : 0;
+    double repair = (transfer_end - end) / 1e6;
     CHECK(!pthread_join(producer, NULL));
     enum backend last_e = UNKNOWN, last_d = UNKNOWN;
     for (unsigned seq = 1; seq <= frames; ++seq) {
@@ -3342,7 +3677,7 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
                "hold_p50_ms=%.2f hold_p95_ms=%.2f hold_max_ms=%.2f timely=%u missed=%u ",
                lossless ? "lossless" : "auto", frames * 1e9 / (source.flushed - source.start),
                source.received, count, count * 1e9 / (end - source.start),
-               (unsigned long long)all, all * 8000.0 / (end - source.start),
+               (unsigned long long)all, all * 8000.0 / (transfer_end - source.start),
                holds[(n - 1) / 2] / 1e6, holds[(95 * n - 1) / 100] / 1e6, holds[n - 1] / 1e6,
                timely, INPUTS - timely);
         if (timely)
@@ -3475,6 +3810,17 @@ static void test_server_video(void)
     viewer_caps = 0;
 }
 
+static int finish_encode(n2t_video *encoder, const void **packet, size_t *bytes)
+{
+    Uint64 end = SDL_GetTicks() + 5000;
+    int rc;
+    while (!(rc = n2t_video_finish(encoder, packet, bytes))) {
+        CHECK(SDL_GetTicks() < end);
+        SDL_Delay(1);
+    }
+    return rc;
+}
+
 static void test_video(SDL_Renderer *gpu)
 {
     CHECK(n2t_video_available());
@@ -3557,7 +3903,7 @@ static void test_video(SDL_Renderer *gpu)
     const void *packet;
     size_t bytes;
     int rc;
-    while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+    rc = finish_encode(encoder, &packet, &bytes);
     CHECK(rc == 1);
     for (int i = -2; i < 3; ++i) {
         if (i == -2) {
@@ -3578,7 +3924,7 @@ static void test_video(SDL_Renderer *gpu)
                 /* A decodable P with the wrong base must never be acknowledged. */
                 CHECK(!n2t_video_encode_frame(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8,
                                                rgba, sizeof rgba, 1));
-                while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+                rc = finish_encode(encoder, &packet, &bytes);
                 CHECK(rc == 1 && !n2t_video_is_idr(encoder));
                 expected_video_base = 6;
             }
@@ -3763,7 +4109,7 @@ static void test_video(SDL_Renderer *gpu)
         }
         CHECK(!n2t_video_encode_frame(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8,
                                       rgba, sizeof rgba, step != 0));
-        while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+        rc = finish_encode(encoder, &packet, &bytes);
         CHECK(rc == 1 && n2t_video_is_idr(encoder) == (step == 0));
         expected_video_base = base;
         output_override = step == 3 ? -1 : 1;
@@ -3823,7 +4169,7 @@ static void test_video(SDL_Renderer *gpu)
     CHECK(!n2t_gui_renderer_configure(a.renderer, TILES, WIDTH, HEIGHT));
     expected_video_base = 0;
     CHECK(!n2t_video_encode(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8, rgba, sizeof rgba));
-    while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+    rc = finish_encode(encoder, &packet, &bytes);
     CHECK(rc == 1 && n2t_video_is_idr(encoder));
     n2t_h264_frame child = {9, 0, WIDTH, HEIGHT, {packet, bytes}};
     int len = n2t_encode_h264_frame(buf, sizeof buf, &child);
@@ -3928,6 +4274,8 @@ static void test_render(void)
     expect_pixel(s, 48, 4, N2T_GOGH_BASE01);
     expect_pixel(s, 58, 14, N2T_GOGH_BASE0A);
     expect_pixel(s, 80, 8, N2T_GOGH_BASE0B);
+    expect_pixel(s, 80, 15, N2T_GOGH_BASE0B);
+    expect_pixel(s, 85, 23, N2T_GOGH_BASE0B);
     expect_pixel(s, 5, 54, N2T_GOGH_BASE07);
     expect_pixel(s, 21, 44, N2T_GOGH_BASE07);
     expect_pixel(s, 21, 45, N2T_GOGH_BASE0F);
@@ -3973,6 +4321,7 @@ static void test_render(void)
     test_empty_draw_list(r, out);
     test_retained_raster(r, out);
     if (HAVE_SNAPSHOTS) test_partial_shm_damage(r, out);
+    test_raster_limits(r, out);
     test_zstd_replay(r, out);
     test_retained_draw_lists(r, out);
     test_blank_runs(r, out);
@@ -4000,7 +4349,24 @@ static void test_ws_message(void)
     h = (n2t_header){.opcode = N2T_OP_SHM_ATTACH, .flags = N2T_FLAG_HAS_FD};
     CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
     CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE) == -EPROTO);
+    h = (n2t_header){.opcode = N2T_OP_DRAW_LIST, .flags = N2T_FLAG_COMPRESSED_ZSTD};
+    for (int i = 0; i < 2; i++) {
+        CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+        CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE) == -EPROTO);
+        h.flags |= N2T_FLAG_ZSTD_PREFIX;
+    }
+    h = (n2t_header){.opcode = N2T_OP_SESSION_LIST, .flags = N2T_FLAG_END_OF_FRAME};
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE) == -EPROTO);
+    h = (n2t_header){.opcode = N2T_OP_FRAME_COMMIT, .target_id = ROOT, .payload_len = 8};
+    CHECK(n2t_encode_frame_commit(data + N2T_HEADER_SIZE, 8, &(n2t_frame_commit){1}) == 8);
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE + 8) == -EPROTO);
     CHECK(rx.buf.len == 2 * N2T_HEADER_SIZE + 1);
+    h.flags = N2T_FLAG_END_OF_FRAME;
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    CHECK(!n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE + 8));
+    CHECK(rx.buf.len == 3 * N2T_HEADER_SIZE + 9);
     n2t_frame_reader_free(&rx);
 }
 
@@ -4116,6 +4482,7 @@ int main(int argc, char **argv)
     test_origin();
     test_viewer_caps();
     test_ws_message();
+    test_live_config();
     test_config();
     test_input();
     test_paste();

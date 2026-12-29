@@ -1,5 +1,6 @@
 #include "vt_selection.h"
 #include "vt_render.h"
+#include "term_input.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -61,6 +62,54 @@ static void line(n2t_vt *vt, unsigned row, const char *want)
     assert(len == strlen(want));
     assert(!n2t_vt_read_line(vt, row, buf, len + 1, &len));
     assert(!strcmp(buf, want));
+}
+
+static void test_theme_boundaries(void)
+{
+    n2t_vt *vt = create();
+    n2t_theme theme = n2t_theme_gogh();
+    uint32_t palette[16] = {[1] = 0x123456ff};
+    feed(vt, "\033]10;#334455\a\033[3");
+    n2t_vt_set_theme(vt, &theme, palette);
+    palette[1] = 0xabcdefff;
+    n2t_vt_set_theme(vt, &theme, palette);
+    feed(vt, "1mA\033[0mB\033]0;ti");
+    grid g = {0};
+    snapshot(vt, &g, true);
+    assert(g.cells[0][0].fg == palette[1] && g.cells[0][1].fg == theme.fg);
+    n2t_vt_set_theme(vt, &theme, palette);
+    feed(vt, "tle\a\033P$q");
+    assert(!strcmp(n2t_vt_title(vt), "title"));
+    n2t_vt_set_theme(vt, &theme, palette);
+    feed(vt, "m\033\\\xc3");
+    n2t_vt_set_theme(vt, &theme, palette);
+    feed(vt, "\xa9\033]7501;wor");
+    n2t_vt_set_theme(vt, &theme, palette);
+    feed(vt, "king\a\033]10;#112233\aC");
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_WORKING);
+    line(vt, 0, "ABéC");
+    snapshot(vt, &g, true);
+    assert(g.cells[0][3].fg == 0x112233ff);
+    n2t_vt_destroy(vt);
+}
+
+static void test_capture_suffix(void)
+{
+    n2t_theme theme = n2t_theme_gogh();
+    n2t_vt *vt = n2t_vt_create(10, 1, 0, NULL, &theme);
+    assert(vt);
+    feed(vt, "abcdefghij");
+    n2t_buf buf;
+    n2t_buf_init(&buf, 8);
+    assert(!n2t_vt_capture(vt, 0, false, &buf) && buf.len == 8 && !memcmp(buf.data, "cdefghij", 8));
+    feed(vt, "\rabcdefghie\xcc\x81");
+    assert(!n2t_vt_capture(vt, 0, false, &buf) && buf.len == 8 &&
+           !memcmp(buf.data, "efghie\xcc\x81", 8));
+    n2t_buf_free(&buf);
+    n2t_buf_init(&buf, 2);
+    assert(!n2t_vt_capture(vt, 0, false, &buf) && !buf.len);
+    n2t_buf_free(&buf);
+    n2t_vt_destroy(vt);
 }
 
 static void test_copy_range(void)
@@ -356,6 +405,26 @@ static void test_input(void)
     n2t_vt_destroy(vt);
 }
 
+static n2t_bytes first_grid(n2t_draw_builder *b, n2t_draw_iter *it)
+{
+    n2t_bytes payload;
+    n2t_draw_command cmd;
+    assert(!n2t_draw_builder_finish(b, &payload));
+    assert(!n2t_draw_iter_init(it, payload.data, payload.len));
+    assert(n2t_draw_iter_next(it, &cmd) == 1 && cmd.header.opcode == N2T_DRAW_CELL_GRID_DELTA);
+    return cmd.body.cell_grid_delta.cells;
+}
+
+static n2t_cell next_cell(n2t_bytes *cells)
+{
+    n2t_cell cell;
+    int n = n2t_decode_cell(&cell, cells->data, cells->len);
+    assert(n > 0);
+    cells->data += n;
+    cells->len -= n;
+    return cell;
+}
+
 static void test_retained_blanks(void)
 {
     n2t_vt *vt = create();
@@ -368,27 +437,20 @@ static void test_retained_blanks(void)
         if (pass) feed(vt, "\033]11;#ff0044\007");
         n2t_draw_builder_reset(&b);
         assert(!n2t_vt_build_frame(vt, &b, 0x141617ff, 8, 16, 96, 48));
-        n2t_bytes payload;
         n2t_draw_iter it;
         n2t_draw_command cmd;
-        assert(!n2t_draw_builder_finish(&b, &payload));
-        assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
-        assert(n2t_draw_iter_next(&it, &cmd) == 1 && cmd.header.opcode == N2T_DRAW_CELL_GRID_DELTA);
-        n2t_bytes cells = cmd.body.cell_grid_delta.cells;
+        n2t_bytes cells = first_grid(&b, &it);
         /* Once OSC 11 changes the default, even the gap must be painted. */
         for (unsigned i = 0; i < (pass ? 36u : 6u); i++) {
-            n2t_cell c;
-            int n = n2t_decode_cell(&c, cells.data, cells.len);
+            n2t_cell c = next_cell(&cells);
             unsigned pos = !pass && i >= 3 ? i + 1 : i;
-            assert(n > 0 && c.col == pos % 12 && c.row == pos / 12);
+            assert(c.col == pos % 12 && c.row == pos / 12);
             if (pos < 3) assert(c.bg == 0xea6962ff);
             else if (pos == 4) assert(c.style & N2T_CELL_STYLE_UNDERLINE);
             else if (pos == 5) assert(c.style & N2T_CELL_STYLE_STRIKETHROUGH);
             else if (pos == 6)
                 assert(c.grapheme.len == 3 && !memcmp(c.grapheme.data, " \xcc\x81", 3));
             else assert(c.bg == 0xff0044ff);
-            cells.data += n;
-            cells.len -= n;
         }
         assert(!cells.len && !n2t_draw_iter_next(&it, &cmd));
     }
@@ -423,23 +485,16 @@ static void test_image_cells(void)
         }
         n2t_draw_builder_reset(&b);
         assert(!n2t_vt_build_frame(vt, &b, 0x141617ff, 8, 16, 96, 48));
-        n2t_bytes payload;
         n2t_draw_iter it;
         n2t_draw_command cmd;
-        assert(!n2t_draw_builder_finish(&b, &payload));
-        assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
-        assert(n2t_draw_iter_next(&it, &cmd) == 1 && cmd.header.opcode == N2T_DRAW_CELL_GRID_DELTA);
-        n2t_bytes cells = cmd.body.cell_grid_delta.cells;
+        n2t_bytes cells = first_grid(&b, &it);
         for (unsigned x = 0; x < 4; x++) {
             if (x == 2) continue; /* Only Z is completely obscured. */
-            n2t_cell c;
-            int n = n2t_decode_cell(&c, cells.data, cells.len);
-            assert(n > 0 && c.col == x && !c.row);
+            n2t_cell c = next_cell(&cells);
+            assert(c.col == x && !c.row);
             if (pass == 2 && x == 1) assert(!c.grapheme.len && !c.style);
             else assert(c.grapheme.len == 1 && *c.grapheme.data == "XYZW"[x]);
             assert(c.bg == (!pass && !x ? N2T_GOGH_BASE06 : 0));
-            cells.data += n;
-            cells.len -= n;
         }
         assert(!cells.len && !n2t_draw_iter_next(&it, &cmd));
     }
@@ -667,6 +722,8 @@ static void test_draw(void)
 
 int main(void)
 {
+    test_theme_boundaries();
+    test_capture_suffix();
     test_copy_range();
     test_grid();
     test_styles();

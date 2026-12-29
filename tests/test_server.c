@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -688,6 +689,8 @@ static void test_draw_zstd(void)
         n2t_frame_commit base;
         CHECK(n2t_decode_frame_commit(&base, viewer.body + 4, 8) == 8 && base.sequence == seq - 1);
         uint8_t decoded[4096];
+        const uint8_t length[] = {sizeof decoded & 0xff, sizeof decoded >> 8, 0, 0};
+        CHECK(!memcmp(viewer.body, length, sizeof length));
         CHECK(n2t_decompress_zstd_prefix(decoded, sizeof decoded, viewer.body + 12,
                                          h.payload_len - 12, (n2t_bytes){previous, sizeof previous})
               == sizeof decoded);
@@ -1189,10 +1192,18 @@ static void test_pointer_source(void)
     const uint16_t finger = N2T_SCROLL_FINGER, ctrl = N2T_MODIFIER_CTRL;
     SEND(a, SCROLL_EVENT, root, scroll_event, .5f, -2, finger);
     SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, finger | N2T_SCROLL_STOP_X);
+    /* A displaced release did not reclaim B's hover. Position A's scroll first. */
+    expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 6, 0, N2T_POINTER_ACTION_MOVE, 0});
     EXPECT(&owner, SCROLL_EVENT, child, scroll_event, .5f, -2, finger);
     EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, finger | N2T_SCROLL_STOP_X);
     quiet(&legacy);
     quiet(&owner);
+
+    /* A wheel addressed to the leaf uses the move through the scaled root. */
+    SEND(a, POINTER_EVENT, root, pointer_event, 5, 5, 0, N2T_POINTER_ACTION_MOVE, 0);
+    expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 6, 0, N2T_POINTER_ACTION_MOVE, 0});
+    SEND(a, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
 
     /* Neither a cancelled child pinch nor a legacy pinch may follow a moved embed. */
     const unsigned begin = ctrl | N2T_SCROLL_PINCH_BEGIN, update = ctrl | N2T_SCROLL_PINCH_UPDATE;
@@ -1239,6 +1250,9 @@ static void test_pointer_source(void)
     SEND(a, POINTER_EVENT, child, pointer_event, 2, 3, 1, N2T_POINTER_ACTION_PRESS, 0);
     expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 3, 1, N2T_POINTER_ACTION_PRESS, 0});
     presence(b, a, child, 2, 3);
+    SEND(a, POINTER_EVENT, child, pointer_event, 2, 3, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 3, 0, N2T_POINTER_ACTION_LEAVE, 0});
+    expect_pointer_cancel(b, a, child);
     SEND(a, FOCUS_EVENT, root, focus_event, 0);
     EXPECT(&legacy, FOCUS_EVENT, root, focus_event, 0);
     expect_pointer_cancel(&owner, a, child);
@@ -1261,6 +1275,9 @@ static void test_pointer_source(void)
     SEND(a, POINTER_EVENT, root, pointer_event, 6, 3, 0, N2T_POINTER_ACTION_MOVE, 0);
     expect_pointer_source(&owner, a, child, (n2t_pointer_event){4, 2, 0, N2T_POINTER_ACTION_MOVE, 0});
     presence(b, a, root, 6, 3);
+    /* The older direct child presence (4,3) must not override (4,2). */
+    SEND(a, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
     disconnect_peer(a);
     expect_pointer_cancel(&owner, a, child);
 
@@ -1608,7 +1625,25 @@ static void test_readonly_desktop_copy(void)
     disconnect_peer(&reader);
 }
 
-enum desktop_case { RESIZE_FOCUS, LOCK_ROOM, SHORT_SET, LONG_SET };
+enum desktop_case { RESIZE_FOCUS, LOCK_ROOM, TAGGED_SCROLL, SHORT_SET, LONG_SET };
+
+static void desktop_scroll(peer *output, n2t_desktop_event e, float dy, uint16_t flags)
+{
+    uint8_t body[32];
+    int n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){1, 1, 0, dy, flags});
+    CHECK(n > 0);
+    SEND(output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+}
+
+static void desktop_pointer(peer *output, n2t_desktop_event e, n2t_pointer_event pointer)
+{
+    uint8_t body[32];
+    int n = n2t_encode_pointer_event(body, sizeof body, &pointer);
+    CHECK(n > 0);
+    SEND(output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_POINTER_EVENT, {body, n});
+}
 
 static void test_resize_focus(enum desktop_case scenario)
 {
@@ -1616,7 +1651,8 @@ static void test_resize_focus(enum desktop_case scenario)
     handshake_caps(&direct, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
                    N2T_CAP_SCROLL_GESTURES);
     handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, N2T_MAX_PAYLOAD_LEN,
-                   N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP);
+                   N2T_CAP_SCROLL_GESTURES | N2T_CAP_KEYMAP |
+                   (scenario == TAGGED_SCROLL ? N2T_CAP_POINTER_SOURCE : 0));
     uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
     uint32_t child = create_surface(&owner, room, 4, 4);
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 0, 0, 4, 4, 1);
@@ -1698,7 +1734,68 @@ static void test_resize_focus(enum desktop_case scenario)
     if (scenario != RESIZE_FOCUS) {
         CHECK(e.focused && !e.read_only && e.surface_id == child);
         SEND(&direct, SESSION_ATTACH, room, session_attach, 0);
-        if (scenario == LOCK_ROOM) {
+        if (scenario == TAGGED_SCROLL) {
+            const unsigned begin = N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_BEGIN;
+            const unsigned end = N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_END;
+            const unsigned stop = N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y;
+            n2t_pointer_event move = {1, 1, 0, N2T_POINTER_ACTION_MOVE, 0};
+            desktop_scroll(&output, e, 1, 0);
+            expect_pointer_source(&owner, &output, child, move);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+            desktop_scroll(&output, e, 0, begin);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+            SEND(&direct, POINTER_EVENT, child, pointer_event, 2, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+            expect_pointer_source(&owner, &direct, child,
+                                  (n2t_pointer_event){2, 2, 0, N2T_POINTER_ACTION_MOVE, 0});
+            SEND(&direct, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+            desktop_scroll(&output, e, 0, end);
+            desktop_scroll(&output, e, 0, stop);
+            quiet(&owner);
+            desktop_scroll(&output, e, 0, begin);
+            expect_pointer_source(&owner, &output, child, move);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+            SEND(&direct, SCROLL_EVENT, child, scroll_event, 0, 0, end);
+            SEND(&direct, SCROLL_EVENT, child, scroll_event, 0, 0, stop);
+            quiet(&owner);
+            desktop_scroll(&output, e, 0, end);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, end);
+
+            /* Each writer regains hover after losing its grab to the other writer. */
+            n2t_pointer_event press = {1, 1, 1, N2T_POINTER_ACTION_PRESS, 0};
+            n2t_pointer_event back = {2, 2, 0, N2T_POINTER_ACTION_MOVE, 0};
+            n2t_pointer_event release = {1, 1, 1, N2T_POINTER_ACTION_RELEASE, 0};
+            SEND(&direct, POINTER_EVENT, child, pointer_event, 1, 1, 1, N2T_POINTER_ACTION_PRESS, 0);
+            expect_pointer_source(&owner, &direct, child, press);
+            desktop_pointer(&output, e, press);
+            expect_pointer_source(&owner, &output, child, press);
+            SEND(&direct, POINTER_EVENT, child, pointer_event, 2, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+            SEND(&direct, POINTER_EVENT, child, pointer_event, 1, 1, 1, N2T_POINTER_ACTION_RELEASE, 0);
+            SEND(&direct, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+            expect_pointer_source(&owner, &direct, child, back);
+            expect_pointer_source(&owner, &direct, child, release);
+            expect_pointer_source(&owner, &direct, child, move);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+            desktop_pointer(&output, e, back);
+            desktop_pointer(&output, e, release);
+            desktop_scroll(&output, e, 1, 0);
+            expect_pointer_source(&owner, &output, child, back);
+            expect_pointer_source(&owner, &output, child, release);
+            expect_pointer_source(&owner, &output, child, move);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+
+            /* A producer may ignore button 6, leaving hover at (2,2). */
+            press.button = release.button = 6;
+            desktop_pointer(&output, e, back);
+            desktop_pointer(&output, e, press);
+            desktop_pointer(&output, e, release);
+            desktop_scroll(&output, e, 1, 0);
+            expect_pointer_source(&owner, &output, child, back);
+            expect_pointer_source(&owner, &output, child, press);
+            expect_pointer_source(&owner, &output, child, release);
+            expect_pointer_source(&owner, &output, child, move);
+            EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+        } else if (scenario == LOCK_ROOM) {
             SEND(&owner, SHARE_POLICY, room, share_policy, 1, N2T_RESIZE_POLICY_ACTIVE_CLIENT);
             EXPECT(&owner, FOCUS_EVENT, child, focus_event, 0);
             READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
@@ -2058,13 +2155,27 @@ static void check_replay_key(peer *v, peer *owner, uint32_t id, uint16_t key)
 
 static void test_blocked_compressed_replay(void)
 {
-    enum { W = 1024, H = 2048, ROW = W * 4 };
+    enum { W = 1024, H = 2048, ROW = W * 4, ROWS = 16 };
     peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
     uint32_t room = create_session(&owner);
     uint32_t id = create_surface(&owner, room, W, H);
     uint8_t zeros[ROW] = {0};
-    SEND(&owner, RASTER_TILE, id, raster_tile, 0, 0, 1, 1,
-         N2T_PIXEL_FORMAT_RGBA8, 4, {zeros, 4});
+    uint8_t pixels[ROWS][ROW] = {0}, packed[1536];
+    /* Each compressed row must be large enough for a batch to span pipe pages. */
+    uint32_t sample = 1;
+    for (size_t i = 0; i < ROW / 4; ++i) {
+        sample = sample * 1664525u + 1013904223u;
+        pixels[0][i] = sample >> 24;
+    }
+    int row_len = n2t_compress_zstd(packed, sizeof packed, pixels[0], ROW);
+    CHECK(row_len >= ROW / 4);
+    for (size_t i = 1; i < ROWS; ++i)
+        memcpy(pixels[i], pixels[0], ROW);
+    int len = n2t_compress_zstd(packed, sizeof packed, pixels, sizeof pixels);
+    CHECK(len > 0);
+    for (int y = 0; y < H; y += ROWS)
+        SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+                   0, y, W, ROWS, N2T_PIXEL_FORMAT_RGBA8, ROW, {packed, len});
     SEND(&owner, FRAME_COMMIT, id, frame_commit, 1);
     peer viewers[2];
     size_t filler[COUNT(viewers)];
@@ -2088,13 +2199,25 @@ static void test_blocked_compressed_replay(void)
     for (size_t a = 0; a < COUNT(viewers); ++a)
         SEND(&viewers[a], PING, 0, ping, 2);
 
-    /* Free 4 KiB on each pipe. A partial write should not trigger
-     * another full compression batch ahead of the next ping. */
-    uint8_t page[4096];
+    /* Drain only enough filler to make each pipe writable. */
+    uint8_t drain[ROW];
     for (size_t a = 0; a < COUNT(viewers); ++a) {
-        CHECK(filler[a] >= sizeof page);
-        read_wire(&viewers[a], page, sizeof page);
-        filler[a] -= sizeof page;
+        struct pollfd fd = {viewers[a].server_write_fd, POLLOUT, 0};
+        CHECK(poll(&fd, 1, 0) == 0);
+        do {
+            size_t chunk = filler[a] < sizeof drain ? filler[a] : sizeof drain;
+            CHECK(chunk);
+            read_wire(&viewers[a], drain, chunk);
+            filler[a] -= chunk;
+        } while (poll(&fd, 1, 0) == 0);
+        CHECK(fd.revents & POLLOUT);
+    }
+    step();
+    for (size_t a = 0; a < COUNT(viewers); ++a) {
+        int pending;
+        CHECK(ioctl(n2t_transport_get_fd(viewers[a].io), FIONREAD, &pending) == 0);
+        /* Even half a replay batch contains at least 128 compressed rows. */
+        CHECK((size_t)pending > filler[a] && (size_t)pending - filler[a] < 128u * (size_t)row_len);
     }
     check_replay_key(&viewers[0], &owner, id, 9);
     for (size_t a = 0; a < COUNT(viewers); ++a)
@@ -2131,7 +2254,7 @@ static void test_blocked_compressed_replay(void)
             CHECK(n2t_decode_raster_tile(&t, v->body, h.payload_len) == (int)h.payload_len);
             CHECK(!t.x && t.y == y && t.w == W && t.h == 1);
             CHECK(n2t_raster_decompress(h.flags, row, ROW, t.pixels.data, t.pixels.len) == ROW);
-            CHECK(!memcmp(row, zeros, ROW));
+            CHECK(!memcmp(row, pixels[0], ROW));
         }
         CHECK(replied);
         EXPECT(v, FRAME_COMMIT, id, frame_commit, 1);
@@ -2480,8 +2603,33 @@ static void check_peer_rejected(enum peer_fault fault)
 }
 #endif
 
+static void check_unix_shm(n2t_transport *io);
+
 static void test_unix(void)
 {
+#ifdef __linux__
+    start(defaults());
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    CHECK(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &(int){1}, sizeof(int)));
+    n2t_transport *local = n2t_transport_unix_from_fd(pair[0]);
+    CHECK(!n2t_server_add_client(server, local, N2T_CONN_RAW));
+    check_unix_shm(n2t_transport_unix_from_fd(pair[1]));
+
+    /* Outside a descriptor transfer the server must reject and close received rights. */
+    peer unexpected = {0};
+    int ends[2];
+    CHECK(!n2t_transport_socketpair(&local, &unexpected.io));
+    CHECK(!n2t_server_add_client(server, local, N2T_CONN_RAW));
+    CHECK(!pipe(ends));
+    CHECK(n2t_transport_send_fd(unexpected.io, ends[1]) == 1 && !close(ends[1]));
+    error_reply(&unexpected, 0, -EPROTO);
+    struct pollfd reader = {.fd = ends[0]};
+    CHECK(poll(&reader, 1, 0) == 1 && (reader.revents & POLLHUP));
+    CHECK(!close(ends[0]));
+    disconnect_peer(&unexpected);
+    n2t_server_destroy(server);
+#endif
     start(defaults());
     char lock[sizeof path + 5];
     snprintf(lock, sizeof lock, "%s.lock", path);
@@ -2517,7 +2665,16 @@ static void test_unix(void)
     check_peer_rejected(SHORT_CRED);
     puts("PASS Unix peer rejection before handshake (UID, lookup error, short credentials)");
 #endif
-    peer p = {.io = n2t_transport_unix_connect(path)};
+    check_unix_shm(n2t_transport_unix_connect(path));
+    n2t_server_destroy(server);
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    CHECK(access(lock, F_OK) == -1 && errno == ENOENT);
+    puts("PASS Unix listener and SCM_RIGHTS SHM");
+}
+
+static void check_unix_shm(n2t_transport *io)
+{
+    peer p = {.io = io};
     CHECK(p.io);
     handshake(&p, N2T_CLIENT_ROLE_PLUGIN, true);
     puts("PASS same-UID Unix handshake");
@@ -2547,10 +2704,6 @@ static void test_unix(void)
     quiet(&p);
     disconnect_peer(&v);
     disconnect_peer(&p);
-    n2t_server_destroy(server);
-    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
-    CHECK(access(lock, F_OK) == -1 && errno == ENOENT);
-    puts("PASS Unix listener and SCM_RIGHTS SHM");
 }
 
 /* There is no listener fd accessor. Ask the kernel for an ephemeral port,
@@ -3200,6 +3353,12 @@ static void video_partial_replay(void)
         SEND(&owner, FRAME_COMMIT, id, frame_commit, seq);
         h = receive_packet(&viewer);
         CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+        n2t_raster_tile t;
+        CHECK(n2t_decode_raster_tile(&t, viewer.body, h.payload_len) == (int)h.payload_len);
+        CHECK(!t.x && !t.y && t.w == W && t.h == QUARTER &&
+              t.format == N2T_PIXEL_FORMAT_RGBA8 && t.stride == W * 4);
+        CHECK(n2t_raster_decompress(h.flags, decoded, QBYTES, t.pixels.data, t.pixels.len) == QBYTES);
+        CHECK(!memcmp(rgba, decoded, QBYTES));
         EXPECT(&viewer, FRAME_COMMIT, id, frame_commit, seq);
         SEND(&viewer, FRAME_ACK, id, frame_ack, seq, 1);
         ping(&viewer);

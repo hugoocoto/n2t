@@ -2,13 +2,13 @@
 # Run from a checkout with build/ghostty-vt, Python 3 and OpenSSH installed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-work=/tmp/n2t-m13-test
+work=$(mktemp -d /tmp/n2t-m13-test.XXXXXXXX)
 build=${BUILD_DIR:-$work/build}
-mkdir -m700 "$work"
+export XDG_STATE_HOME=$work/state
 trusted=
 cleanup() {
     if [[ -n $trusted ]]; then
-        for runtime in server client duplicate; do
+        for runtime in server client duplicate desktop; do
             if [[ -d $work/$runtime ]]; then
                 HOME=$trusted/server XDG_RUNTIME_DIR=$work/$runtime "$build/n2t" shutdown >/dev/null || true
             fi
@@ -29,7 +29,9 @@ server=$trusted/server
 client=$trusted/client
 plugins=$server/.local/share/n2t/plugins
 mkdir "$server" "$client" "$work"/{server,client,duplicate}
-cp -R "$build/plugins" "$trusted/plugins"
+mkdir "$trusted/plugins"
+cp -RP "$build/plugins/." "$trusted/plugins/"
+rm -f -- "$trusted/plugins/n2t-alt-viewer" "$trusted/plugins/n2t-sdl"
 install -Dm755 examples/external-app/n2t-counter "$plugins/n2t-counter"
 export PATH="$build:/usr/bin:/bin" N2T_PLUGIN_PATH=$trusted/plugins
 export HOME=$server XDG_RUNTIME_DIR=$work/server
@@ -152,6 +154,37 @@ install -Dm755 "$plugins/n2t-counter" "$trusted/second/n2t-counter"
 )
 rm "$trusted/second/n2t-counter"
 echo 'PASS (e) both claims rejected'
+
+# A local Wayland stand-in records the private argv without running the desktop command.
+(
+    export HOME=$trusted/desktop XDG_RUNTIME_DIR=$work/desktop N2T_PLUGIN_PATH=$trusted/second
+    mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config/n2t" "$HOME/.local/share/applications"
+    echo 'return {discover_desktop_apps=true}' >"$HOME/.config/n2t/cli.lua"
+    cp plugins/wl/wl.n2t.json "$N2T_PLUGIN_PATH/"
+    cat >"$N2T_PLUGIN_PATH/n2t-wl" <<'EOF'
+#!/bin/sh
+url=$2 id=$4
+shift 4
+printf '%s\n' "$@" >"$HOME/received"
+exec "$HOME/../plugins/n2t-board" --connect "$url" --session "$id"
+EOF
+    chmod +x "$N2T_PLUGIN_PATH/n2t-wl"
+    entries=$HOME/.local/share/applications
+    for app in plain expanded; do
+        command='/private/fixture "private argument"'
+        if [[ $app == expanded ]]; then command+=' %k'; fi
+        printf '[Desktop Entry]\nType=Application\nName=Fixture\nExec=%s\n' "$command" >"$entries/fixture-$app.desktop"
+    done
+    help=$(n2t --help)
+    for app in plain expanded; do
+        grep -Fq "Wayland: fixture-$app" <<<"$help"
+    done
+    [[ $help != *'/private/fixture'* && $help != *'private argument'* ]]
+    n2t fixture-expanded --detach >/dev/null
+    [[ $(cat "$HOME/received") == $'--\n/private/fixture\nprivate argument\n'"$entries/fixture-expanded.desktop" ]]
+    n2t shutdown
+)
+echo 'PASS desktop previews use IDs and private launch arguments stay intact'
 
 printf '#!/bin/sh\nexit 1\n' >"$plugins/n2t-broken"
 chmod +x "$plugins/n2t-broken"

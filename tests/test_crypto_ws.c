@@ -199,6 +199,11 @@ static void test_http(void) {
     const uint8_t nonce[] = "the sample nonce";
     char key[25], parsed[25], request[512], response[512];
     size_t n, m, used;
+    CHECK(n2t_ws_build_client_request("x", "/chat#part", nonce, key, request,
+                                      sizeof request, &n) == N2T_WS_INVALID);
+    CHECK(!n2t_ws_build_client_request("x", "/chat%23part", nonce, key, request,
+                                       sizeof request, &n));
+    CHECK(!n2t_ws_parse_upgrade(request, n, parsed, &used) && used == n);
     CHECK(n2t_ws_build_client_request("server.example.com", "/chat", nonce, key, request,
                                       sizeof request, &n) == 0);
     CHECK(!strcmp(key, KEY) && n == strlen(request));
@@ -243,6 +248,7 @@ static void test_http(void) {
     }
 
     const char *bad[] = {
+        "GET /chat#part HTTP/1.1\r\nHost: x\r\n" UPGRADE VERSION CHALLENGE "\r\n",
         "POST / HTTP/1.1\r\nHost: x\r\n" UPGRADE VERSION CHALLENGE "\r\n",
         "GET / HTTP/1.1\r\n" UPGRADE VERSION CHALLENGE "\r\n",
         REQUEST UPGRADE VERSION "\r\n",
@@ -259,6 +265,8 @@ static void test_http(void) {
         CHECK(n2t_ws_parse_upgrade(bad[i], strlen(bad[i]), parsed, &used) == N2T_WS_INVALID);
     const char *bad_reply[] = {
         "HTTP/1.1 200 OK\r\n" UPGRADE ANSWER "\r\n",
+        STATUS UPGRADE "Upgrade: websocket\r\n" ANSWER "\r\n",
+        STATUS "Upgrade: websocket, h2c\r\nConnection: Upgrade\r\n" ANSWER "\r\n",
         STATUS UPGRADE ANSWER ANSWER "\r\n",
         STATUS UPGRADE "\r\n",
         STATUS UPGRADE ANSWER "Sec-WebSocket-Extensions: unknown\r\n\r\n",
@@ -332,17 +340,24 @@ static void test_frames(void) {
         {0xc2, 0},           {0xa2, 0},
         {0x92, 0},           {0x83, 0},
         {0x82, 126, 0, 125}, {0x82, 127, 0, 0, 0, 0, 0, 0, 255, 255},
-        {0x82, 127, 128},    {0x82, 127, 0, 0, 0, 0, 1, 0, 0, 13}, // 16 MiB + 13
+        {0x82, 127, 128},
     };
     for (size_t i = 0; i < COUNT(invalid); i++)
         CHECK(n2t_ws_decode_frame(false, invalid[i], sizeof invalid[i], &dst, &used) ==
               N2T_WS_INVALID);
+    uint8_t oversized[] = {0x82, 127, 0, 0, 0, 0, 1, 0, 0, 13}; // 16 MiB + 13
+    CHECK(n2t_ws_decode_frame(false, oversized, sizeof oversized - 1, &dst, &used) == N2T_WS_MORE);
+    CHECK(n2t_ws_decode_frame(false, oversized, sizeof oversized, &dst, &used) == N2T_WS_TOO_LARGE);
+    oversized[0] = 0x80; // Continuation
+    CHECK(n2t_ws_decode_frame_limited(false, oversized, sizeof oversized, SIZE_MAX, &dst, &used) ==
+          N2T_WS_TOO_LARGE);
     n2t_ws_frame large = {true, N2T_WS_BINARY, payload, sizeof payload};
     CHECK(n2t_ws_encode_frame(false, NULL, &large, wire, sizeof wire, &used) == N2T_WS_INVALID);
 
     // Handcraft wire input independently so both codec paths see each invalid case.
     uint8_t bad[][8] = {
         {0x81, 0},
+        {0x81, 126},
         {0x09, 0},
         {0x0a, 0},
         {0x08, 0},

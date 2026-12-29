@@ -3,12 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-root=$HOME/.n2t-m73-pkg
+root=$(mktemp -d "$HOME/.n2t-m73-pkg.XXXXXXXX")
+export XDG_STATE_HOME=$root/state
 ghostty=$PWD/build/ghostty-vt
 ghostty_license=$PWD/thirdparty/ghostty/LICENSE
 core=$root/reloc-core
 desktop=$root/reloc-desktop
-mkdir "$root"
 cleanup() {
     if [[ -S $root/n2t-manager-$UID/control ]]; then
         timeout 10 "$cli" shutdown || true
@@ -28,25 +28,37 @@ if TERMUX_VERSION=test CC=false PKG_CONFIG=true GHOSTTY="$ghostty" XDG_CACHE_HOM
 grep -x 'n2t: missing required packages: libandroid-spawn' "$root/missing-spawn"
 grep '^pkg install .*libandroid-spawn' "$root/missing-spawn"
 [[ ! -e $root/cache ]]
+# Use the local Ghostty prefix for both the offline override and the bundle.
+payload=$root/payload
+bundle_prefix=$payload/linux-x86_64-gnu
+mkdir -p "$bundle_prefix/lib" "$root/stub"
+cp -R "$ghostty/include" "$bundle_prefix/"
+cp -P "$ghostty"/lib/libghostty-vt.so* "$bundle_prefix/lib/"
 # Exercise first-run permissions without compiling or fetching Ghostty.
 (
-    mkdir -p "$root/stub/lib"
-    touch "$root/stub/lib/libghostty-vt.so"
     cat > "$root/stub/make" <<'EOF'
 #!/bin/sh
 set -eu
 mkdir -p ../build/plugins
-touch ../build/plugins/test.so
+cp tools/cli/n2t_config.lua ../build/
 printf '#!/bin/sh\numask\n' > ../build/n2t
 chmod +x ../build/n2t
+cp ../build/n2t ../build/n2t-term
+cp ../build/n2t-term plugins/term/term.n2t.json ../build/plugins/
+if [ "$2" = programs ]; then
+    cp ../build/n2t ../build/n2t-gui
+    cp ../build/n2t ../build/n2t-connect
+    cp ../build/n2t ../build/n2t-wl
+    cp ../build/n2t-wl plugins/wl/wl.n2t.json ../build/plugins/
+fi
 EOF
     chmod +x "$root/stub/make"
-    export PATH="$root/stub:$PATH" GHOSTTY="$root/stub" PKG_CONFIG=true XDG_CACHE_HOME="$root/cache"
+    export PATH="$root/stub:$PATH" GHOSTTY="$bundle_prefix" PKG_CONFIG=true XDG_CACHE_HOME="$root/cache"
     umask 0002
     for headless in 0 1; do
         [[ $(N2T_HEADLESS=$headless "$root/pkg/n2t") == 0002 ]]
     done
-    plugins=("$root"/cache/n2t/*/build/plugins/test.so)
+    plugins=("$root"/cache/n2t/*/build/plugins/n2t-term)
     [[ ${#plugins[@]} == 2 ]]
     [[ -z $(find "$root/cache" \( -type d -o -type f \) -perm /022 -print -quit) ]]
 )
@@ -71,14 +83,11 @@ fi
 echo 'PASS source ZIP, developer materials and notices'
 (
     # Simulate both architectures with the host library so the real API probe runs.
-    payload=$root/payload
-    mkdir -p "$payload/licenses" "$payload/linux-x86_64-gnu/lib"
+    mkdir "$payload/licenses"
     cp "$ghostty_license" "$payload/licenses/LICENSE"
-    cp -a "$ghostty/include" "$payload/linux-x86_64-gnu/"
-    cp -a "$ghostty"/lib/libghostty-vt.so* "$payload/linux-x86_64-gnu/lib/"
-    cp -a "$payload/linux-x86_64-gnu" "$payload/linux-aarch64-musl"
+    cp -a "$bundle_prefix" "$payload/linux-aarch64-musl"
     # Keep Git and Zig off PATH and ignore system-wide Ghostty installations.
-    for tool in unzip mkdir touch chmod rm ln nproc as ld mktemp mv sha256sum; do
+    for tool in unzip mkdir cp chmod rm ln nproc as ld mktemp mv sha256sum; do
         ln -s "$(command -v "$tool")" "$root/stub/$tool"
     done
     cat > "$root/stub/uname" <<'EOF'
@@ -87,7 +96,10 @@ case "$1" in -m) echo "$ARCH" ;; *) exec /usr/bin/uname "$@" ;; esac
 EOF
     cat > "$root/stub/cc" <<'EOF'
 #!/bin/sh
-case "$*" in *"/ghostty/"*) exec /usr/bin/cc "$@" ;; *) exit 1 ;; esac
+case $(/usr/bin/readlink "${1#-I}/ghostty/vt.h") in
+    *"/ghostty/linux-"*|*"/ghostty/headers/"*) exec /usr/bin/cc "$@" ;;
+    *) exit 1 ;;
+esac
 EOF
     printf '#!/bin/sh\n[ "$PLATFORM" != aarch64-musl ] || exit 1\necho "glibc 2.28"\n' > "$root/stub/getconf"
     printf '#!/bin/sh\necho "musl libc" >&2\nexit 1\n' > "$root/stub/ldd"
@@ -104,11 +116,11 @@ EOF
     unzip -p "$root/bundled/n2t" ghostty/licenses/LICENSE | cmp "$ghostty_license" -
     for platform in x86_64-gnu aarch64-musl; do
         launch "$platform"
-        link=$(realpath "$root/$platform"/n2t/*/build/ghostty-vt)
-        [[ $link == */ghostty/linux-"$platform" && -L $link/lib/libghostty-vt.so ]]
+        link=$(realpath "$root/$platform"/n2t/*/build/ghostty-vt/lib/libghostty-vt.so)
+        [[ $link == */ghostty/linux-"$platform"/lib/* ]]
     done
-    GHOSTTY="$root/stub" launch x86_64 override
-    [[ $(realpath "$root"/override/n2t/*/build/ghostty-vt) == "$root/stub" ]]
+    GHOSTTY="$bundle_prefix" launch x86_64 override
+    [[ $(realpath "$root"/override/n2t/*/build/ghostty-vt/include/ghostty/vt.h) == "$bundle_prefix/include/ghostty/vt.h" ]]
     if launch aarch64-gnu fallback 2>"$root/missing-tools"; then exit 1; fi
     grep -x 'n2t: missing required tools: zig git' "$root/missing-tools"
     # Upstream installs libghostty-vt.pc with Name: ghostty-vt.
@@ -132,11 +144,13 @@ Version: 1.1.1
 EOF
         PKG_CONFIG_LIBDIR="$root" PKG_CONFIG_PATH= launch aarch64-gnu "$module" pkg-config
         links=("$root/$module"/n2t/*/build/ghostty-vt)
-        [[ ${links[0]}/lib -ef $ghostty/lib && ${links[0]}/include -ef $ghostty/include ]]
+        for file in lib/libghostty-vt.so include/ghostty/vt.h; do
+            [[ ${links[0]}/$file -ef $ghostty/$file ]]
+        done
         rm "$root/$module.pc"
     done
     echo 'PASS installed Ghostty with pkg-config libdir and includedir'
-    printf '\n' >> "$payload/linux-x86_64-gnu/include/ghostty/vt.h"
+    printf '\n' >> "$bundle_prefix/include/ghostty/vt.h"
     package_bundle
     launch x86_64-gnu
     builds=("$root"/x86_64-gnu/n2t/*/.built)
@@ -207,8 +221,9 @@ cd "$root"
 for bin in n2t-term plugins/n2t-term; do
     readelf -d "$desktop/$bin" | grep RUNPATH | grep -F '$ORIGIN'
     deps=$(ldd "$desktop/$bin")
-    grep -F "=> $desktop/" <<<"$deps" | grep libghostty-vt
-    [[ $(realpath "$(awk '/libghostty-vt/ {print $3}' <<<"$deps")") == "$desktop"/ghostty-vt/lib/* ]]
+    ghostty_dep=$(sed -nE 's/^[[:space:]]*libghostty-vt[^[:space:]]*[[:space:]]+=>[[:space:]]+(.*) \(0x[[:xdigit:]]+\)$/\1/p' <<<"$deps")
+    [[ $ghostty_dep == "$desktop/"* ]]
+    [[ $(realpath -- "$ghostty_dep") == "$desktop"/ghostty-vt/lib/* ]]
 done
 cli=$desktop/n2t
 export N2T_PLUGIN_PATH=$desktop/plugins
@@ -221,7 +236,7 @@ done
 echo 'PASS relocated standard plugins and Ghostty'
 for id in web pdf; do
     rm -f "$desktop/n2t-$id" "$desktop/plugins/"{n2t-$id,$id.n2t.json}
-    if timeout 10 "$cli" "$id" >error 2>&1; then exit 1; fi
+    if timeout 10 "$cli" "$id" >error 2>&1; then exit 1; else [[ $? == 1 ]]; fi
     grep -F "unavailable plugin $id" error
 done
 "$cli" shutdown

@@ -6,7 +6,7 @@ smoke_objects := $(patsubst tests/native/%.cpp,$(BUILD_DIR)/obj/tests/native/%.o
 
 $(smoke_objects): $(BUILD_DIR)/obj/tests/native/%.o: tests/native/%.cpp tests/native/smoke.mk $(CONFIG)
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wpedantic -Iprotocol -Ilibn2t \
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -Iprotocol -Ilibn2t \
 	    $(shell $(PKG_CONFIG) --cflags $(smoke_packages)) -MMD -MP -c $< -o $@
 
 -include $(smoke_objects:.o=.d)

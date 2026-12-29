@@ -89,10 +89,10 @@ static void check_list(n2t_session_store *store, n2t_session *s, n2t_session *ot
                        unsigned clients)
 {
     n2t_session_info list[2] = {0};
-    CHECK(n2t_session_list(store, NULL, 0) == 2);
-    CHECK(n2t_session_list(store, list, 1) == 2);
+    CHECK(n2t_session_store_list(store, NULL, 0) == 2);
+    CHECK(n2t_session_store_list(store, list, 1) == 2);
     CHECK(list[0].session_id && !list[1].session_id);
-    CHECK(n2t_session_list(store, list, 2) == 2);
+    CHECK(n2t_session_store_list(store, list, 2) == 2);
     CHECK(list[0].session_id != list[1].session_id);
     for (unsigned i = 0; i < 2; ++i) {
         n2t_session *expected = list[i].session_id == s->session_id ? s : other;
@@ -108,9 +108,9 @@ static void test_persistence(void)
     const char *path = "/home/hugo/code/n2t", *suffix = "/home/hugo/code/n2t#2";
     n2t_session_store store = {0};
     n2t_session *s, *other, *duplicate;
-    CHECK(n2t_session_create(&store, path, &s) == 0);
-    CHECK(n2t_session_create(&store, suffix, &other) == 0);
-    CHECK(n2t_session_create(&store, path, &duplicate) == -EEXIST);
+    CHECK(n2t_session_store_create(&store, path, &s) == 0);
+    CHECK(n2t_session_store_create(&store, suffix, &other) == 0);
+    CHECK(n2t_session_store_create(&store, path, &duplicate) == -EEXIST);
     uint32_t sid = s->session_id;
     CHECK(sid && other->session_id && sid != other->session_id);
     CHECK(n2t_session_find_by_name(&store, suffix) == other);
@@ -165,7 +165,7 @@ static void test_persistence(void)
     CHECK(!child->parent && s->root_surface_id == cid);
     CHECK(n2t_session_destroy(&store, sid) == 0);
     CHECK(!n2t_session_find_by_name(&store, path) && !n2t_session_find_by_id(&store, sid));
-    CHECK(n2t_session_list(&store, NULL, 0) == 1);
+    CHECK(n2t_session_store_list(&store, NULL, 0) == 1);
     n2t_session_store_destroy(&store);
     CHECK(!store.sessions);
 }
@@ -415,7 +415,7 @@ static void test_damage_lifetime(void)
     CHECK(n2t_scene_take_release(&s, &release));
     uint32_t first = release.buffer_id;
     CHECK(n2t_scene_take_release(&s, &release));
-    CHECK(first != release.buffer_id && first + release.buffer_id == 3);
+    CHECK((first == 1 && release.buffer_id == 2) || (first == 2 && release.buffer_id == 1));
     CHECK(!n2t_scene_take_release(&s, &release) && !s.buffers);
     CHECK(fd_count() == before);
 
@@ -677,6 +677,64 @@ static void hit(n2t_surface *root, float x, float y, n2t_surface *want, float u,
     CHECK(actual == want && local_x == u && local_y == v);
 }
 
+static void test_desktop_mapping(void)
+{
+    n2t_surface nodes[7], *leaf = NULL;
+    n2t_surface_create size = {.width = 1001, .height = 1001, .scale = 1};
+    for (unsigned i = 0; i < 7; ++i) {
+        CHECK(!n2t_scene_init(&nodes[i], i + 1, 1, 42, &size));
+        if (i)
+            CHECK(!n2t_scene_embed(&nodes[i - 1], &nodes[i],
+                                   &(n2t_compose_embed){i + 1, 500, 500, 1, 1, 0}));
+    }
+    n2t_desktop_layer layer = {.content_w = 37, .content_h = 37, .visible_w = 37, .visible_h = 37};
+    float x = -1, y = -1;
+    for (unsigned i = 0; i < 2; ++i) {
+        n2t_surface *capture = i ? &nodes[6] : NULL;
+        CHECK(n2t_scene_map(nodes, &layer, NAN, 0, capture, &leaf, &x, &y) == -EINVAL);
+        CHECK(n2t_scene_map(nodes, &layer, 0, INFINITY, capture, &leaf, &x, &y) == -EINVAL);
+        CHECK(!leaf && x == -1 && y == -1);
+    }
+    CHECK(!n2t_scene_map(nodes, &layer, 18.5f, 18.5f, NULL, &leaf, &x, &y));
+    CHECK(leaf == &nodes[6] && x == 500.5f && y == 500.5f);
+    CHECK(!n2t_scene_map(nodes, &layer, 18.5f, 18.5f, leaf, &leaf, &x, &y));
+    CHECK(x == 500.5f && y == 500.5f);
+    CHECK(n2t_scene_map(nodes, &layer, -1, 37, NULL, &leaf, &x, &y) == -ENOENT);
+    CHECK(!n2t_scene_map(nodes, &layer, -1, 37, leaf, &leaf, &x, &y));
+    CHECK(x == 0 && y == nextafterf(1001, 0));
+    CHECK(n2t_scene_map(leaf, &layer, 0, 0, nodes, &leaf, &x, &y) == -ENOENT);
+
+    n2t_scene_rect damage = {0, 0, 1001, 1001}, out;
+    CHECK(n2t_scene_project(leaf, &layer, damage, &out));
+    CHECK(out.x == 18 && out.y == 18 && out.w == 1 && out.h == 1);
+    layer.content_w = layer.content_h = layer.visible_w = layer.visible_h = 38;
+    CHECK(!n2t_scene_map(nodes, &layer, 19, 19, NULL, &leaf, &x, &y) && leaf == &nodes[6]);
+    CHECK(n2t_scene_project(leaf, &layer, damage, &out));
+    CHECK(out.x <= 19 && out.x + out.w > 19 && out.y <= 19 && out.y + out.h > 19);
+    /* Five shrinks collapse one pixel at 500.5. Magnify across the root's clip edge. */
+    CHECK(!n2t_scene_embed(nodes, &nodes[1], &(n2t_compose_embed){2, -1001, -1001, 2002, 2002, 0}));
+    CHECK(n2t_scene_project(leaf, &layer, (n2t_scene_rect){500, 500, 1, 1}, &out));
+    CHECK(!out.x && !out.y && out.w == 1 && out.h == 1);
+    CHECK(n2t_scene_project(leaf, &layer, (n2t_scene_rect){0, 0, 501, 501}, &out));
+    CHECK(!out.x && !out.y && out.w == 1 && out.h == 1);
+    CHECK(!n2t_scene_project(leaf, &layer, (n2t_scene_rect){0, 0, 500, 500}, &out));
+    n2t_surface child;
+    CHECK(!n2t_scene_init(&child, 8, 1, 42, &size));
+    CHECK(!n2t_scene_embed(leaf, &child, &(n2t_compose_embed){8, 0, 0, 501, 501, 0}));
+    n2t_surface *target;
+    CHECK(!n2t_scene_hit_test(nodes, 0, 0, &target, &x, &y) && target == &child);
+    CHECK(n2t_scene_project(&child, &layer, damage, &out));
+    CHECK(!out.x && !out.y && out.w == 1 && out.h == 1);
+    CHECK(!n2t_scene_embed(leaf, &child, &(n2t_compose_embed){8, 0, 0, 500, 500, 0}));
+    CHECK(!n2t_scene_project(&child, &layer, damage, &out));
+    n2t_scene_destroy(&child);
+    CHECK(!n2t_scene_project(leaf, &layer, (n2t_scene_rect){1, 1, 0, 1}, &out));
+    CHECK(!n2t_scene_embed(&nodes[5], leaf, &(n2t_compose_embed){7, -1, 0, 1, 1, 0}));
+    CHECK(!n2t_scene_project(leaf, &layer, damage, &out));
+    for (unsigned i = 0; i < 7; ++i)
+        n2t_scene_destroy(&nodes[i]);
+}
+
 static void test_tree_depth(void)
 {
     n2t_surface nodes[65];
@@ -742,6 +800,9 @@ static void test_tree(void)
     pd = (n2t_compose_embed){4, -9, -9, 10, 10, 0};
     CHECK(n2t_scene_embed(&a, &d, &pd) == 0);
     hit(&a, 0.25f, 0.5f, &d, 92.5f, 76);
+    n2t_desktop_layer layer = {.content_w = 100, .content_h = 80, .visible_w = 100, .visible_h = 80};
+    CHECK(!n2t_scene_map(&a, &layer, -0.5f, -0.5f, &d, &out, &x, &y));
+    CHECK(out == &d && x == 85 && y == 68);
     float edge = nextafterf(1, 0);
     hit(&a, edge, edge, &d, nextafterf(100, 0), nextafterf(80, 0));
     hit(&a, 1, edge, &a, 1, edge);
@@ -768,7 +829,7 @@ static void test_viewports_and_ack(void)
     n2t_session *s;
     n2t_surface *root;
     n2t_surface_create size = {.width = 800, .height = 600, .scale = 2};
-    CHECK(n2t_session_create(&store, "viewports", &s) == 0);
+    CHECK(n2t_session_store_create(&store, "viewports", &s) == 0);
     CHECK(n2t_session_add_surface(s, 42, &size, &root) == 0);
     uint32_t id = root->surface_id;
     n2t_attachment *a = attach(s, 1, id, N2T_CLIENT_ROLE_VIEWER);
@@ -849,8 +910,8 @@ static void test_limits(void)
     n2t_session_store store = {.next_session_id = UINT32_MAX, .next_surface_id = UINT32_MAX};
     n2t_session *s, *extra;
     n2t_surface *root, *other;
-    CHECK(n2t_session_create(&store, NULL, &s) == 0 && s->session_id == UINT32_MAX);
-    CHECK(n2t_session_create(&store, NULL, &extra) == -EOVERFLOW);
+    CHECK(n2t_session_store_create(&store, NULL, &s) == 0 && s->session_id == UINT32_MAX);
+    CHECK(n2t_session_store_create(&store, NULL, &extra) == -EOVERFLOW);
     n2t_surface_create large = small;
     large.width = 16385;
     CHECK(n2t_session_add_surface(s, 42, &large, &other) == -EINVAL);
@@ -866,7 +927,7 @@ static void test_limits(void)
     CHECK(n2t_session_remove_surface(s, UINT32_MAX) == 0);
     CHECK(n2t_session_add_surface(s, 42, &small, &other) == -EOVERFLOW);
     n2t_session_store_destroy(&store);
-    CHECK(n2t_session_create(&store, NULL, &extra) == -EOVERFLOW);
+    CHECK(n2t_session_store_create(&store, NULL, &extra) == -EOVERFLOW);
 }
 
 enum { REPLAY_TIMEOUT = 3000, REPLAY_LIMIT = 62 };
@@ -1230,6 +1291,7 @@ int main(void)
     test_resize_tiles();
     test_resize_damage();
     test_tree();
+    test_desktop_mapping();
     test_tree_depth();
     test_viewports_and_ack();
     test_sequence();

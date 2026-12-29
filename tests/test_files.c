@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -321,8 +322,14 @@ static void test_preview(void)
     p.seen = 0;
     filter(files, "notes");
     expect_selected(files, "notes.txt");
+    /* Leave one descriptor for the verified file, with no room to reopen it. */
+    struct rlimit saved;
+    int slot = open(".", O_RDONLY | O_DIRECTORY);
+    assert(slot >= 0 && !close(slot) && !getrlimit(RLIMIT_NOFILE, &saved));
+    assert(!setrlimit(RLIMIT_NOFILE, &(struct rlimit){slot + 1, saved.rlim_max}));
     render_frame(files, 260, "Text", "plain text", true, N2T_MAX_PAYLOAD_LEN, capture, &p);
     assert(!p.seen);
+    assert(!setrlimit(RLIMIT_NOFILE, &saved));
     filter(files, "xyzzy");
     assert(!n2t_picker_selected(n2t_files_picker(files)));
     assert(key(files, ENTER, 0) == N2T_PICKER_NONE);
@@ -333,6 +340,10 @@ static void test_preview(void)
     render(files, 260, "No image preview", NULL, true);
     render(files, 260, "1 × 1", &p, false);
     assert(p.seen == 0x7);
+    assert(!rename("notes.txt", "saved") && !mkdir("notes.txt", 0700));
+    filter(files, "notes");
+    render(files, 260, "No image preview", &p, true);
+    assert(!rmdir("notes.txt") && !rename("saved", "notes.txt"));
     n2t_files_destroy(files);
 }
 

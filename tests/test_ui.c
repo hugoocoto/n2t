@@ -122,14 +122,30 @@ static void test_controls(void)
     pointer(N2T_POINTER_ACTION_PRESS, 10, 10);
     controls(false, false);
     pointer(N2T_POINTER_ACTION_RELEASE, 10, 30);
+    pointer(N2T_POINTER_ACTION_LEAVE, 0, 0);
     controls(false, false);
     assert(!checked);
+    pointer(N2T_POINTER_ACTION_PRESS, 10, 30);
+    pointer(N2T_POINTER_ACTION_LEAVE, 0, 0);
+    pointer(N2T_POINTER_ACTION_RELEASE, 10, 30);
+    controls(false, false);
     click(10, 30);
+    pointer(N2T_POINTER_ACTION_LEAVE, 0, 0);
     controls(false, true);
     assert(checked);
     controls(false, false);
     key(0x2c, 0);
     controls(false, true);
+    assert(!checked);
+    key(0x2c, 0);
+    pointer(N2T_POINTER_ACTION_PRESS, 10, 10);
+    pointer(N2T_POINTER_ACTION_RELEASE, 10, 90);
+    controls(false, true);
+    key(0x28, 0);
+    pointer(N2T_POINTER_ACTION_PRESS, 10, 30);
+    pointer(N2T_POINTER_ACTION_RELEASE, 10, 90);
+    key(0x2c, 0);
+    controls(true, true);
     assert(!checked);
 }
 
@@ -181,6 +197,70 @@ static void test_edit(void)
     field(0, "hi");
 }
 
+static void fields(char values[2][16], int first, int second, const char *a, const char *b)
+{
+    begin();
+    assert(n2t_ui_text_input(&ui, 1, values[0], sizeof values[0], NULL) == first);
+    assert(n2t_ui_text_input(&ui, 2, values[1], sizeof values[1], NULL) == second);
+    finish();
+    assert(!strcmp(values[0], a) && !strcmp(values[1], b));
+}
+
+static void test_input_order(void)
+{
+    n2t_ui_init(&ui, NULL, 8, 16);
+    char values[2][16] = {"A", "B"};
+    type("ignored");
+    click(5, 5);
+    type("é");
+    fields(values, 1, 0, "Aé", "B");
+
+    key(0x2a, 0);
+    type("猫");
+    key(0x28, 0);
+    click(5, 30);
+    key(0x18, N2T_MODIFIER_CTRL);
+    type("b");
+    fields(values, 2, 1, "A猫", "b");
+
+    type("1");
+    click(5, 5);
+    type("2");
+    click(5, 30);
+    type("3");
+    fields(values, 1, 1, "A猫2", "b13");
+
+    key(0x28, 0);
+    click(5, 5);
+    type("4");
+    key(0x28, 0);
+    fields(values, 2, 2, "A猫24", "b13");
+
+    type("5");
+    pointer(N2T_POINTER_ACTION_PRESS, 5, 30);
+    pointer(N2T_POINTER_ACTION_LEAVE, 0, 0);
+    type("ignored");
+    fields(values, 1, 0, "A猫245", "b13");
+
+    click(5, 5);
+    type("6");
+    click(5, 30);
+    type("7");
+    click(5, 5);
+    type("8");
+    click(5, 90);
+    type("ignored");
+    fields(values, 1, 1, "A猫24568", "b137");
+
+    for (size_t i = 0; i < 4095; ++i) {
+        click(5, 5);
+        key(0x18, N2T_MODIFIER_CTRL);
+    }
+    click(5, 30);
+    type("zé");
+    fields(values, 1, 1, "", "b137z");
+}
+
 static float scroll;
 static int selected = -1;
 static void list(size_t count, bool change, int index, float offset)
@@ -229,6 +309,10 @@ static void test_list(void)
     scroll = 999;
     list(2, true, 1, 0);
     list(0, true, -1, 0);
+    key(0x51, 0);
+    click(10, 5);
+    key(0x51, 0);
+    list(6, true, 1, 0);
 }
 
 static void test_layout(void)
@@ -262,15 +346,17 @@ static void test_layout(void)
     p = nth(N2T_DRAW_CLIP_PUSH, 1).body.clip_push;
     assert(p.x == 86 && p.y == 38 && p.w == 94 && p.h == 36);
 
-    for (int i = 0; i < 3; ++i) {
-        if (i == 1)
+    for (int i = 0; i < 4; ++i) {
+        if (i == 3)
+            key(0x28, 0);
+        if (i == 1 || i == 3)
             click(10, 10);
         if (i == 2)
             click(100, 80);
         begin();
         assert(!n2t_ui_button(&ui, 6, "Behind"));
         n2t_ui_begin_modal(&ui, "Title", 120, 80);
-        assert(n2t_ui_button(&ui, 7, "OK") == (i == 2));
+        assert(n2t_ui_button(&ui, 7, "OK") == (i >= 2));
         n2t_ui_end_modal(&ui);
         finish();
         n2t_draw_fill_rect dim = nth(N2T_DRAW_FILL_RECT, 0).body.fill_rect;
@@ -287,6 +373,8 @@ static void test_clipping(void)
     for (int i = 0; i < 2; ++i) {
         /* The inner panel extends past the outer panel's right edge. */
         click(i ? 70 : 110, 30);
+        if (!i)
+            key(0x28, 0);
         begin();
         n2t_ui_begin_panel(&ui, NULL, 0, 0, 80, 80);
         n2t_ui_begin_panel(&ui, NULL, 40, 10, 100, 60);
@@ -438,6 +526,11 @@ static void test_confirm(void)
     assert(n2t_ui_confirm_key(43, 0, &yes) == N2T_CONFIRM_CHANGED && yes);
 
     n2t_ui_init(&ui, NULL, 10, 20);
+    n2t_ui_begin(&ui, &builder, 640, 40);
+    assert(n2t_ui_confirm_modal(&ui, "Title", "Question?\nWarning", true) == N2T_CONFIRM_NONE);
+    assert(!ui.modal);
+    finish();
+    run(0, "Resize to confirm or Esc to cancel");
     for (int i = 0; i <= 2; ++i) {
         if (i) {
             n2t_draw_rounded_rect button = nth(N2T_DRAW_ROUNDED_RECT, i).body.rounded_rect;
@@ -474,6 +567,7 @@ int main(void)
     assert(!unsetenv("N2T_THEME"));
     test_controls();
     test_edit();
+    test_input_order();
     test_list();
     test_layout();
     test_clipping();

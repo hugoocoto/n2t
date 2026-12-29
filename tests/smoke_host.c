@@ -41,14 +41,18 @@ static int stop(pid_t pid)
     pid_t ret;
     do ret = waitpid(pid, &status, WNOHANG); while (ret < 0 && errno == EINTR);
     if (ret != 0) return -1;
-    kill(pid, SIGTERM);
+    if (kill(pid, SIGTERM) < 0 && errno != ESRCH) return -1;
     for (int i = 0; i < 300; i++) {
-        if (waitpid(pid, &status, WNOHANG) == pid) return 0;
+        ret = waitpid(pid, &status, WNOHANG);
+        if (ret == pid)
+            return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ||
+                   (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM) ? 0 : -1;
+        if (ret < 0 && errno != EINTR) return -1;
         usleep(10000);
     }
     kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return 0;
+    return -1;
 }
 
 static int finish(lua_State *L)
@@ -57,7 +61,7 @@ static int finish(lua_State *L)
     luaL_argcheck(L, slot >= 0 && slot < 16 && children[slot], 1, "invalid child");
     pid_t pid = children[slot];
     children[slot] = 0;
-    if (stop(pid)) return luaL_error(L, "child %d exited early", (int)pid);
+    if (stop(pid)) return luaL_error(L, "child %d failed shutdown", (int)pid);
     return 0;
 }
 

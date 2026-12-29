@@ -1,4 +1,5 @@
 #include "smoke.hpp"
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
@@ -49,7 +50,8 @@ Row json(const string &s)
 }
 Env environment(const Path &home)
 {
-    return {{"PATH", getenv("PATH")},  {"HOME", home},
+    const char *path = getenv("PATH");
+    return {{"PATH", path ? path : "/bin:/usr/bin"},  {"HOME", home},
             {"SHELL", "/bin/sh"},      {"TMPDIR", home},
             {"XDG_RUNTIME_DIR", home}, {"XDG_CONFIG_HOME", home / ".config"}};
 }
@@ -100,14 +102,22 @@ bool Process::running()
 {
     if (status != -1)
         return false;
+    siginfo_t info{};
+    int rc;
+    do {
+        rc = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (rc < 0 && errno == EINTR);
+    CHECK(rc == 0);
+    if (!info.si_pid)
+        return true;
+    // Keep the leader PID reserved until the last signal to its process group.
+    kill(-pid, SIGKILL);
     int result;
     pid_t p;
     do {
-        p = waitpid(pid, &result, WNOHANG);
+        p = waitpid(pid, &result, 0);
     } while (p < 0 && errno == EINTR);
-    CHECK(p >= 0);
-    if (!p)
-        return true;
+    CHECK(p == pid);
     status = WIFEXITED(result) ? WEXITSTATUS(result) : 128 + WTERMSIG(result);
     return false;
 }

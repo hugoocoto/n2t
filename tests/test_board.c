@@ -1,5 +1,6 @@
-#include "../plugins/board/board_core.h"
-#include "n2t_client.h"
+#define main board_main
+#include "../plugins/board/main.c"
+#undef main
 
 #include <errno.h>
 #include <stdio.h>
@@ -82,6 +83,16 @@ static void test_core(void)
     CHECK(n2t_board_clear(&board) == 0);
     check_board(&board, 0);
     n2t_board_free(&board);
+}
+
+static void test_destroy(void)
+{
+    app a = {.surface = 7, .board.dirty = true};
+    n2t_header h = {.opcode = N2T_OP_SURFACE_DESTROY, .target_id = 8};
+    CHECK(!handle_frame(&a, h, NULL, 0) && a.surface == 7 && !a.quit);
+    h.target_id = 7;
+    CHECK(handle_frame(&a, h, (uint8_t[]){0}, 1) == -EPROTO && a.surface == 7 && !a.quit);
+    CHECK(!handle_frame(&a, h, NULL, 0) && !a.surface && a.quit);
 }
 
 static n2t_client *viewer(const char *socket, uint32_t session, const char *name)
@@ -216,6 +227,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     test_core();
+    test_destroy();
     puts("board core passed");
     if (argc == 4) {
         test_sharing(argv[1], id(argv[2]), id(argv[3]));

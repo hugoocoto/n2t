@@ -2,6 +2,7 @@
 #include "n2t_proto.h"
 #include <SDL3/SDL.h>
 #include <poll.h>
+#include <cerrno>
 #include <cstring>
 #include <regex>
 #include <sys/socket.h>
@@ -95,14 +96,25 @@ struct Proxy {
         auto addr = address(path);
         CHECK(!connect(server.fd, (sockaddr *)&addr, sizeof(addr)));
     }
-    void forward(int src)
+    void forward(int src, Clock::time_point end)
     {
         uint8_t data[65536];
         auto n = recv(src, data, sizeof(data), 0);
         CHECK(n > 0);
         int target = src == gui.fd ? server.fd : gui.fd;
         for (ssize_t i = 0; i < n;) {
-            auto sent = send(target, data + i, n - i, MSG_NOSIGNAL);
+            auto left = end - Clock::now();
+            if (left <= 0ms)
+                fail("viewer traffic timeout");
+            auto sent = send(target, data + i, n - i, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd writable{target, POLLOUT, 0};
+                int ready = poll(&writable, 1, std::chrono::ceil<std::chrono::milliseconds>(left).count());
+                CHECK(ready >= 0 || errno == EINTR);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR)
+                continue;
             CHECK(sent > 0);
             i += sent;
         }
@@ -186,7 +198,7 @@ exec tee "$HOME/input"
             CHECK(poll(fds.data(), fds.size(), 10) >= 0);
             for (size_t i = 0; i < fds.size(); i++)
                 if (fds[i].revents)
-                    proxies[i / 2]->forward(fds[i].fd);
+                    proxies[i / 2]->forward(fds[i].fd, end);
         }
         fail("viewer traffic timeout");
     }

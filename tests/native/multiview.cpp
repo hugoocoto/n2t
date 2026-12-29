@@ -36,6 +36,8 @@ done
                         return false;
                     for (auto id : before)
                         titles.erase(id);
+                    if (titles.empty())
+                        return false;
                     w = titles.begin()->first;
                     XWindowAttributes attr{};
                     return has(titles[w], "work") && XGetWindowAttributes(display, w, &attr) &&

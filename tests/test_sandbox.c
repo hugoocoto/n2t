@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#undef NDEBUG
 #include "n2t_sandbox.h"
 #include <assert.h>
 #include <fcntl.h>

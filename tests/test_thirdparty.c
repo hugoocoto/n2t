@@ -1,4 +1,7 @@
+#define _GNU_SOURCE
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <flag.h>
@@ -49,9 +52,8 @@ test_config(void)
 {
         const char *tmp = getenv("TMPDIR");
         if (!tmp || !*tmp) tmp = "/tmp";
-        char path[128];
-        int n = snprintf(path, sizeof path, "%s/n2t-conf-XXXXXX", tmp);
-        CHECK(n > 0 && (size_t)n < sizeof path);
+        char *path;
+        CHECK(asprintf(&path, "%s/n2t-conf-XXXXXX", tmp) >= 0);
         int fd = mkstemp(path);
         CHECK(fd >= 0);
         const char lua[] = "return { app = { name = 'demo', count = 6 * 7, "
@@ -76,6 +78,7 @@ test_config(void)
         Conf conf;
         int status = Conf_open(&conf, path);
         CHECK(unlink(path) == 0);
+        free(path);
         CHECK(status == CONF_OK);
 
         const char *name;

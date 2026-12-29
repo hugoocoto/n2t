@@ -1,8 +1,10 @@
+#undef NDEBUG
 #include "n2t_commands.h"
 #include "n2t_keys.h"
 #include "n2t_draw.h"
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -279,6 +281,12 @@ static void config(void)
     has("desktop.help", "Ctrl+z then ?");
 }
 
+static void expect_diagnostic(const char *expected)
+{
+    char line[256];
+    assert(fgets(line, sizeof line, logfile) && !strcmp(line, expected));
+}
+
 static void conflicts(void)
 {
     setup();
@@ -292,11 +300,6 @@ static void conflicts(void)
         "['overview.up']='j',['overview.down']='k'}}",
         NULL, NULL));
     assert(n2t_commands_resolve(registry, &focus) == 1);
-    rewind(logfile);
-    char line[256];
-    assert(fgets(line, sizeof line, logfile));
-    assert(!strcmp(line, "studio overview Shift+Left overview.move_left overview.move_right\n"));
-    fseek(logfile, 0, SEEK_END);
     assert(!row("overview.move_right") && row("overview.move_left")->count == 1);
     assert(tap("Shift+Left").route == N2T_CMD_CONSUME);
     invoke("Alt+h", "overview.move_left");
@@ -307,11 +310,23 @@ static void conflicts(void)
                              "['desktop.help']={'Shift+/','F1'},['player.play']='Space'}}",
                              NULL, NULL));
     assert(n2t_commands_resolve(registry, &focus) == 1);
+    rewind(logfile);
+    expect_diagnostic("studio overview Shift+Left overview.move_left overview.move_right\n");
+    expect_diagnostic("studio unresolved player.play\n");
+    expect_diagnostic("studio leader Ctrl+? desktop.help desktop.tab.next\n");
+    fseek(logfile, 0, SEEK_END);
     assert(!row("desktop.tab.next"));
+    has("desktop.help", "Ctrl+Space then ?");
+    has("desktop.help", "Ctrl+Space then F1");
     arm();
-    assert(tap("?").route == N2T_CMD_CONSUME);
+    invoke("?", "desktop.help");
     arm();
     invoke("F1", "desktop.help");
+    arm();
+    assert(send_event(N2T_CMD_DOWN, ++serial, "Ctrl+?").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_REPEAT, serial, "Ctrl+?").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_TEXT, serial, NULL).route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_UP, serial, NULL).route == N2T_CMD_CONSUME);
     n2t_command_spec s = {
         .id = "player.play", .description = "Play", .context = "app:player", .available = true};
     assert(n2t_commands_register(registry, &s));
@@ -352,6 +367,57 @@ static void conflicts(void)
     assert(n2t_commands_resolve(registry, &focus) == 1);
     assert(!row("desktop.help"));
     has("image.left", "Left");
+}
+
+static void leader_conflicts(void)
+{
+    setup();
+    const char *prefix = "Ctrl+Alt+Space";
+    assert(n2t_commands_load(registry,
+                             "return {mappings={['desktop.help']='Ctrl+z',['desktop.tab.next']='Alt+z'}}",
+                             prefix, NULL));
+    assert(n2t_commands_resolve(registry, &focus) == 1);
+    has("desktop.help", "Ctrl+Alt+Space then Ctrl+z");
+    has("desktop.tab.next", "Ctrl+Alt+Space then Alt+z");
+    tap(prefix);
+    invoke("Ctrl+z", "desktop.help");
+    tap(prefix);
+    invoke("Alt+z", "desktop.tab.next");
+    tap(prefix);
+    assert(tap("Ctrl+Alt+z").route == N2T_CMD_CONSUME);
+
+    assert(n2t_commands_available(registry, "desktop.tab.next", false));
+    assert(!n2t_commands_resolve(registry, &focus));
+    assert(!row("desktop.tab.next"));
+    tap(prefix);
+    invoke("Ctrl+Alt+z", "desktop.help");
+    tap(prefix);
+    assert(tap("Alt+z").route == N2T_CMD_CONSUME);
+    rewind(logfile);
+    expect_diagnostic("studio leader Ctrl+Alt+z desktop.help desktop.tab.next\n");
+    assert(fgetc(logfile) == EOF);
+
+    setup();
+    assert(n2t_commands_load(registry, "return {mappings={['desktop.help']={'z','C-z'}}}", prefix, NULL));
+    assert(!n2t_commands_resolve(registry, &focus));
+    assert(row("desktop.help")->count == 2);
+    tap(prefix);
+    invoke("Ctrl+z", "desktop.help");
+    assert(n2t_commands_load(registry, "return {mappings={['desktop.help']={'z','C-z'},"
+                                       "['desktop.tab.next']='Ctrl+z'}}", prefix, NULL));
+    assert(n2t_commands_resolve(registry, &focus) == 2);
+    assert(!row("desktop.tab.next") && row("desktop.help")->count == 1);
+    has("desktop.help", "Ctrl+Alt+Space then z");
+    tap(prefix);
+    invoke("Alt+z", "desktop.help");
+    tap(prefix);
+    assert(tap("Ctrl+z").route == N2T_CMD_CONSUME);
+    tap(prefix);
+    assert(tap("Ctrl+Alt+z").route == N2T_CMD_CONSUME);
+    rewind(logfile);
+    expect_diagnostic("studio leader Ctrl+Alt+z desktop.help desktop.tab.next\n");
+    expect_diagnostic("studio leader Ctrl+z desktop.help desktop.tab.next\n");
+    assert(fgetc(logfile) == EOF);
 }
 
 static void input(void)
@@ -483,6 +549,79 @@ static void prompt_stop(void)
     n2t_command_result r = tap("x");
     assert(r.route == N2T_CMD_PROMPT && r.session_id == 12 && r.launch_id == 71);
     send_event(N2T_CMD_PRESENTED, 0, NULL);
+}
+
+static uint64_t picker_stop_with_ctrl(void)
+{
+    n2t_command_event ctrl = {.epoch = focus.epoch, .serial = ++serial, .usage = 224};
+    assert(n2t_commands_event(registry, ctrl).route == N2T_CMD_PASS);
+    n2t_command_result stop = tap("Ctrl+Delete");
+    assert(stop.route == N2T_CMD_PROMPT && !strcmp(stop.id, "picker.stop"));
+    assert(n2t_commands_stop_choice(registry) == N2T_STOP_CANCEL);
+    return ctrl.serial;
+}
+
+static void stop_releases(void)
+{
+    setup();
+    focus.app = NULL;
+    focus.component = "picker";
+    focus.session_list = focus.manageable = true;
+    assert(!n2t_commands_resolve(registry, &focus));
+    uint64_t ctrl = picker_stop_with_ctrl();
+    assert(tap("y").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_PASS);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+    assert(tap("Esc").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_TEXT, ctrl, NULL).route == N2T_CMD_CONSUME);
+
+    assert(tap("a").route == N2T_CMD_PASS);
+    uint64_t released = serial;
+    uint64_t down = ++serial;
+    assert(send_event(N2T_CMD_DOWN, down, "Down").route == N2T_CMD_INVOKE);
+    ctrl = picker_stop_with_ctrl();
+    assert(send_event(N2T_CMD_REPEAT, ctrl, NULL).route == N2T_CMD_CONSUME);
+    assert(tap("Esc").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_TEXT, released, NULL).route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_REPEAT, down, "Down").route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_UP, down, NULL).route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_REPEAT, ctrl, NULL).route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_TEXT, ctrl, NULL).route == N2T_CMD_CONSUME);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_PASS);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+
+    ctrl = picker_stop_with_ctrl();
+    assert(tap("Esc").route == N2T_CMD_CONSUME);
+    assert(tap("Ctrl+Delete").route == N2T_CMD_PROMPT);
+    send_event(N2T_CMD_RESIZE, 0, NULL);
+    send_event(N2T_CMD_RENAME, 0, NULL);
+    send_event(N2T_CMD_PRESENTED, 0, NULL);
+    n2t_command_event click = {.epoch = focus.epoch, .type = N2T_CMD_POINTER, .hit = N2T_STOP_CANCEL};
+    assert(n2t_commands_event(registry, click).route == N2T_CMD_CONSUME);
+    click.type = N2T_CMD_POINTER_UP;
+    assert(n2t_commands_event(registry, click).route == N2T_CMD_CONSUME);
+    assert(n2t_commands_stop_choice(registry) == N2T_STOP_NONE);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_PASS);
+
+    ctrl = picker_stop_with_ctrl();
+    send_event(N2T_CMD_BLUR, 0, NULL);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+    assert(tap("Esc").route == N2T_CMD_CONSUME);
+    ctrl = picker_stop_with_ctrl();
+    send_event(N2T_CMD_CLOSE, 0, NULL);
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+    ctrl = picker_stop_with_ctrl();
+    focus.epoch++;
+    assert(!n2t_commands_resolve(registry, &focus));
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+    ctrl = picker_stop_with_ctrl();
+    focus.launch_id++;
+    assert(!n2t_commands_resolve(registry, &focus));
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
+    ctrl = picker_stop_with_ctrl();
+    focus.read_only = true;
+    assert(!n2t_commands_resolve(registry, &focus));
+    assert(send_event(N2T_CMD_UP, ctrl, NULL).route == N2T_CMD_CONSUME);
 }
 
 static void stop_and_access(void)
@@ -625,19 +764,25 @@ static void handshake(int pair[2], uint64_t caps)
     frame(pair[0], N2T_OP_CAPABILITIES, 0, buf, n2t_encode_capabilities(buf, sizeof buf, &peer));
 }
 
-static void check_draw(int fd, const char *title)
+static int receive_frame(int fd, uint16_t op, uint8_t *buf, size_t capacity)
 {
-    uint8_t buf[65536];
     n2t_header h;
     do {
         assert(recv(fd, buf, N2T_HEADER_SIZE, MSG_WAITALL) == N2T_HEADER_SIZE);
         assert(n2t_decode_header(&h, buf, N2T_HEADER_SIZE) == N2T_HEADER_SIZE);
-        assert(h.payload_len <= sizeof buf);
+        assert(h.payload_len <= capacity);
         assert(recv(fd, buf, h.payload_len, MSG_WAITALL) == h.payload_len);
-    } while (h.opcode != N2T_OP_DRAW_LIST);
+    } while (h.opcode != op);
+    return h.payload_len;
+}
+
+static void check_draw(int fd, const char *title)
+{
+    uint8_t buf[65536];
+    int len = receive_frame(fd, N2T_OP_DRAW_LIST, buf, sizeof buf);
     n2t_draw_iter it;
     n2t_draw_command cmd;
-    assert(!n2t_draw_iter_init(&it, buf, h.payload_len));
+    assert(!n2t_draw_iter_init(&it, buf, len));
     int rc;
     bool found = false;
     while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
@@ -665,9 +810,10 @@ static void overlays(void)
     frame(manager[0], N2T_OP_SESSION_SNAPSHOT, 0, buf,
           n2t_encode_session_snapshot(buf, sizeof buf, &snapshot));
     handshake(ui, N2T_CAP_DRAW_LIST);
-    n2t_surface_create surface = {2, 960, 600, 1};
+    n2t_surface_create surface = {2, 120, 40, 1};
     frame(ui[0], N2T_OP_SURFACE_CREATE, 1, buf, n2t_encode_surface_create(buf, sizeof buf, &surface));
-    snprintf(command, sizeof command, "XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --session 1 "
+    snprintf(command, sizeof command, "XDG_CONFIG_HOME= HOME= N2T_TERM_CELL_W=10 N2T_TERM_CELL_H=20 "
+             "\"" COMMANDS_BIN "\" --session 1 "
              "--fd %d --manager-fd %d --target 7 --launch-id 00000000000040008000000000000000",
              ui[1], manager[1]);
     FILE *child = popen(command, "r");
@@ -679,15 +825,56 @@ static void overlays(void)
     frame(ui[0], N2T_OP_KEY_EVENT, 2, buf, n2t_encode_key_event(buf, sizeof buf, &key));
     key = (n2t_key_event){27, 0, N2T_KEY_ACTION_PRESS};
     frame(ui[0], N2T_OP_KEY_EVENT, 2, buf, n2t_encode_key_event(buf, sizeof buf, &key));
-    name[255] = 0;
+    check_draw(ui[0], "Resize to confirm");
+    n2t_frame_ack ack = {2, 1};
+    frame(ui[0], N2T_OP_FRAME_ACK, 2, buf, n2t_encode_frame_ack(buf, sizeof buf, &ack));
+    key = (n2t_key_event){28, 0, N2T_KEY_ACTION_PRESS};
+    frame(ui[0], N2T_OP_KEY_EVENT, 2, buf, n2t_encode_key_event(buf, sizeof buf, &key));
+    n2t_resize_event expand = {8192, 600, 1};
+    frame(ui[0], N2T_OP_RESIZE_EVENT, 2, buf, n2t_encode_resize_event(buf, sizeof buf, &expand));
     snprintf(title, sizeof title, "Stop %s (#7) for all viewers?", name);
     check_draw(ui[0], title);
+    expand.width = 800;
+    frame(ui[0], N2T_OP_RESIZE_EVENT, 2, buf, n2t_encode_resize_event(buf, sizeof buf, &expand));
+    snprintf(title, sizeof title, "Stop %.50s… (#7) for all viewers?", name);
+    check_draw(ui[0], title);
+    key.action = N2T_KEY_ACTION_RELEASE;
+    frame(ui[0], N2T_OP_KEY_EVENT, 2, buf, n2t_encode_key_event(buf, sizeof buf, &key));
+    ack.sequence = 4;
+    frame(ui[0], N2T_OP_FRAME_ACK, 2, buf, n2t_encode_frame_ack(buf, sizeof buf, &ack));
+    key.action = N2T_KEY_ACTION_PRESS;
+    frame(ui[0], N2T_OP_KEY_EVENT, 2, buf, n2t_encode_key_event(buf, sizeof buf, &key));
+    n = receive_frame(manager[0], N2T_OP_SESSION_STOP, buf, sizeof buf);
+    n2t_session_stop stop;
+    assert(n2t_decode_session_stop(&stop, buf, n) == n && stop.session_id == 7 &&
+           stop.launch_id.len == sizeof uuid && !memcmp(stop.launch_id.data, uuid, sizeof uuid));
     frame(ui[0], N2T_OP_SURFACE_DESTROY, 2, NULL, 0);
     assert(!pclose(child));
     close(ui[0]);
     close(manager[0]);
 
+    handshake(manager, N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH | N2T_CAP_SESSION_MANAGE);
+    n2t_mgmt_error denied = {1, N2T_OP_SESSION_WATCH, N2T_MGMT_CODE_DENIED, {"peer message", 12}};
+    frame(manager[0], N2T_OP_MGMT_ERROR, 0, buf, n2t_encode_mgmt_error(buf, sizeof buf, &denied));
     handshake(ui, N2T_CAP_DRAW_LIST);
+    snprintf(command, sizeof command, "XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --session 1 "
+             "--fd %d --manager-fd %d --target 7 --launch-id 00000000000040008000000000000000 2>&1",
+             ui[1], manager[1]);
+    child = popen(command, "r");
+    assert(child);
+    close(ui[1]);
+    close(manager[1]);
+    char diagnostic[256] = {0};
+    assert(fread(diagnostic, 1, sizeof diagnostic - 1, child) && feof(child));
+    snprintf(title, sizeof title, "Session request failed (code %u)", (unsigned)denied.code);
+    assert(strstr(diagnostic, title) && !strstr(diagnostic, "peer message"));
+    int status = pclose(child);
+    assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    close(ui[0]);
+    close(manager[0]);
+
+    handshake(ui, N2T_CAP_DRAW_LIST);
+    surface = (n2t_surface_create){2, 960, 600, 1};
     frame(ui[0], N2T_OP_SURFACE_CREATE, 1, buf, n2t_encode_surface_create(buf, sizeof buf, &surface));
     snprintf(command, sizeof command, "XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --session 1 "
              "--fd %d --route <<'EOF'\nkey Space 1 1 0\nkey ? 0 1 0\nkey q 0 1 0\nquit\nEOF", ui[1]);
@@ -700,6 +887,26 @@ static void overlays(void)
     char output[128] = {0};
     assert(fread(output, 1, sizeof output, child) < sizeof output && !pclose(child));
     assert(!strcmp(output, "consume\nhelp 1\nhelp 0\nconsume\n"));
+    close(ui[0]);
+
+    handshake(ui, N2T_CAP_DRAW_LIST);
+    frame(ui[0], N2T_OP_SURFACE_CREATE, 1, buf, n2t_encode_surface_create(buf, sizeof buf, &surface));
+    snprintf(command, sizeof command, "XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --session 1 "
+             "--fd %d --route >/dev/null", ui[1]);
+    child = popen(command, "w");
+    assert(child);
+    close(ui[1]);
+    assert(fprintf(child, "%-4096s\n%-8193s\nkey Space 1 1 0\nkey ? 0 1 0\nkey q",
+                   "text a", "quit") > 0 && !fflush(child));
+    check_draw(ui[0], NULL);
+    check_draw(ui[0], "Commands ");
+    n2t_resize_event resize = {800, 480, 1};
+    frame(ui[0], N2T_OP_RESIZE_EVENT, 2, buf, n2t_encode_resize_event(buf, sizeof buf, &resize));
+    check_draw(ui[0], "Commands ");
+    assert(fputs(" 0 1 0\nkey", child) >= 0 && !fflush(child));
+    check_draw(ui[0], NULL);
+    frame(ui[0], N2T_OP_SURFACE_DESTROY, 2, NULL, 0);
+    assert(!pclose(child));
     close(ui[0]);
 }
 
@@ -742,8 +949,8 @@ static void malformed_routes(void)
 {
     FILE *child = popen(
         "printf 'context board app 0\\nkey c 0 1 0\\000hidden\\nkey c 0 1 0 extra\\n"
-        "%-4097s\\ncontext term app 0 extra\\nfocus 0 extra\\nquit extra\\nkey c 0 1 0\\n' "
-        "'key c 0 1 0' | XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --route", "r");
+        "%-4097s\\ncontext term app 0 extra\\nfocus 0 extra\\nquit extra\\n%-4096s' "
+        "'key c 0 1 0' 'key c 0 1 0' | XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --route", "r");
     assert(child);
     char line[64];
     for (int i = 0; i < 7; i++)
@@ -758,8 +965,10 @@ int main(void)
     inventory();
     config();
     conflicts();
+    leader_conflicts();
     input();
     modes();
+    stop_releases();
     stop_and_access();
     overlays();
     routing();

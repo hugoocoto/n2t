@@ -138,8 +138,9 @@ static void viewers(n2t_sharing_state *s, unsigned count)
 static void permissions(n2t_sharing_state *s, uint32_t sid, uint32_t id,
                         int write, int read)
 {
+    n2t_clipboard_set msg = {.mime = {"text/plain", 10}};
     CHECK(n2t_sharing_can_send_input(s, sid, id) == write);
-    CHECK(n2t_sharing_can_write_clipboard(s, sid, id) == write);
+    CHECK(n2t_sharing_clipboard_set(s, sid, id, &msg) == (write ? 0 : -EACCES));
     CHECK(n2t_sharing_can_read_clipboard(s, sid, id) == read);
 }
 
@@ -170,6 +171,7 @@ static void test_permissions(void)
     CHECK(!n2t_sharing_set_client(&s, 1, N2T_CLIENT_ROLE_VIEWER, 0, 1));
     CHECK(n2t_sharing_can_push_clipboard(&s, MAIN, 1));
     CHECK(!n2t_sharing_set_client(&s, 2, N2T_CLIENT_ROLE_VIEWER, 0, 0));
+    permissions(&s, MAIN, 1, 1, 1);
     CHECK(!n2t_sharing_can_push_clipboard(&s, MAIN, 1));
     n2t_sharing_free(&s);
 }

@@ -1,3 +1,4 @@
+#undef NDEBUG
 #ifndef N2T_PICKER_INTEGRATION
 #include "../plugins/picker/catalog.c"
 #include "../plugins/picker/remote.c"
@@ -210,7 +211,8 @@ static void picker_colors(void)
     assert(!n2t_draw_builder_finish(&b, &data) && !n2t_draw_iter_init(&it, data.data, data.len));
     n2t_draw_command cmd;
     bool bg = false, selection = false, selected = false, normal = false;
-    while (n2t_draw_iter_next(&it, &cmd) > 0) {
+    int rc;
+    while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
         if (cmd.header.opcode == N2T_DRAW_CLEAR) bg = cmd.body.clear.color == 0x01020344;
         if (cmd.header.opcode == N2T_DRAW_FILL_RECT) selection |= cmd.body.fill_rect.color == 0x040506ff;
         if (cmd.header.opcode != N2T_DRAW_TEXT_RUN) continue;
@@ -218,7 +220,7 @@ static void picker_colors(void)
         if (equals(t.text, paths[0])) selected = t.color == 0x070809ff;
         if (equals(t.text, paths[1])) normal = t.color == 0x222222ff;
     }
-    assert(bg && selection && selected && normal);
+    assert(rc == 0 && !it.remaining && bg && selection && selected && normal);
     n2t_draw_builder_free(&b);
     n2t_picker_destroy(p);
     assert(!unsetenv("N2T_PICKER_COLORS") && !unsetenv("N2T_THEME"));
@@ -436,6 +438,38 @@ static void hosted_lists(void)
     }
 }
 
+static void ungrouped_pin(void)
+{
+    unsigned mods = CTRL | N2T_MODIFIER_SHIFT;
+    for (int running = 0; running < 2; ++running) {
+        picker_ui p = {.running = running, .grid = {10, 20}};
+        assert(picker_append(&p, (const char *[]){"1", "Term", "", "Running", "term", "", ""}));
+        assert(!picker_init(&p, NULL) && !p.groups);
+        press(&p, 19, mods);
+        assert(p.done && !p.confirm && !strcmp(p.action, "toggle"));
+        p.done = false;
+        p.current->pinned = true;
+        press(&p, 19, mods);
+        assert(!p.done && p.confirm == CONFIRM_UNPIN);
+        press(&p, 41, 0);
+        assert(!p.done && !p.confirm);
+        p.action = NULL;
+        p.read_only = true;
+        press(&p, 19, mods);
+        assert(!p.done && !p.confirm);
+        p.read_only = false;
+        press(&p, 19, mods);
+        assert(!p.done && p.confirm == CONFIRM_UNPIN && !picker_layout(&p, 80, 24));
+        press(&p, 40, 0);
+        assert(!p.done && !p.confirm && !p.action);
+        press(&p, 19, mods);
+        press(&p, 43, 0);
+        press(&p, 40, 0);
+        assert(p.done && !strcmp(p.action, "unpin"));
+        picker_free(&p);
+    }
+}
+
 static void check_cards(picker_ui *p)
 {
     assert(p->card_count <= OVERVIEW_CARDS);
@@ -609,6 +643,33 @@ static void hosted_origin(void)
     picker_free(&p);
 }
 
+static void grouped_merge(void)
+{
+    picker_ui p = {.tree = true};
+    assert(!picker_init(&p, NULL) && !p.hits && !p.groups[0]);
+    char first[] = "app:term\0Terminal\0\0Apps\0term\0\0\0"
+                   "1\0A\0\0One\0term\0\0\0"
+                   "2\0B\0\0One\0term\0\0";
+    FILE *input = fmemopen(first, sizeof first, "r");
+    assert(input && !picker_merge(&p, input) && !fclose(input));
+    assert(p.hits == 2 && p.group_count == 1 && p.groups[1] == 2);
+    picker_select(&p, p.matches[1]);
+    char more[] = "3\0C\0\0Two\0term\0\0\0"
+                  "4\0D\0\0Three\0term\0\0\0"
+                  "5\0E\0\0Four\0term\0\0";
+    input = fmemopen(more, sizeof more, "r");
+    assert(input && !picker_merge(&p, input) && !fclose(input));
+    assert(p.count == 6 && p.hits == 5 && p.group_count == 4 && p.groups[4] == 5);
+    assert(p.current == p.matches[1] && !strcmp(p.current->value[KEY], "2"));
+    assert(!picker_move_tab(&p, "left") && p.current == p.rows + 1);
+    assert(p.rows[0].app && !strcmp(p.rows[1].value[KEY], "2") && !strcmp(p.rows[2].value[KEY], "1"));
+    assert(!picker_move_tab(&p, "right") && p.current == p.rows + 2);
+    assert(!picker_move_tab(&p, "down") && p.current == p.rows + 3 && p.current->group == 1);
+    assert(!picker_move_tab(&p, "up") && p.current == p.rows + 1 && !p.current->group);
+    assert(p.rows[0].app && !strcmp(p.current->value[KEY], "2") && p.hits == 5);
+    picker_free(&p);
+}
+
 static void hosted_tree(void)
 {
     assert(n2t_picker_parse_mode("tree") == PICKER_TREE);
@@ -617,26 +678,33 @@ static void hosted_tree(void)
                    .origin = n2t_origin_parse("tcp://work:7420", false)};
     assert(picker_append(&p, (const char *[]){"1", "bash", "", "This window", "", "focused", ""}));
     assert(picker_append(&p, (const char *[]){"2", "nvim", "", "This window", "", "", ""}));
-    assert(picker_append(&p, (const char *[]){"3", "top", "", "Session 1", "", "", ""}));
+    char group[128];
+    memset(group, 'A', 114);
+    strcpy(group + 114, "ééééé");
+    assert(picker_append(&p, (const char *[]){"3", "top", "", group, "", "", ""}));
     p.rows[1].spectator = true;
     assert(!picker_init(&p, NULL) && !p.searching && p.group_count == 2);
     p.current->pinned = true;
     assert(!picker_layout(&p, 20, 15));
     check_badges(&p, "TCP work:7420", 2, 1);
-    assert(!picker_layout(&p, 80, 5) && !p.card_count && !p.first);
+    assert(!picker_layout(&p, 160, 10) && !p.card_count && !p.first);
     n2t_bytes data;
     n2t_draw_iter it;
     n2t_draw_command cmd;
     assert(!n2t_draw_builder_finish(&p.draw, &data));
     assert(!n2t_draw_iter_init(&it, data.data, data.len));
-    bool header = false;
+    char expected[128];
+    snprintf(expected, sizeof expected, "▾ %.114s (1 tab)", group);
+    bool header = false, long_header = false;
     while (n2t_draw_iter_next(&it, &cmd) > 0) {
         if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
         char label[sizeof p.origin.label];
         n2t_draw_text_run t = badge_run(&it, cmd.body.cell_grid_delta, p.grid, label);
         header |= equals(t.text, "▾ This window (2 tabs)");
+        long_header |= equals(t.text, expected);
     }
-    assert(header);
+    assert(header && long_header);
+    assert(!picker_layout(&p, 80, 5) && !p.card_count && !p.first);
     commit_text(&p, "j");
     assert(p.current == p.rows + 1);
     press(&p, 81, 0);
@@ -740,7 +808,11 @@ static void hosted_overview(void)
     assert(!p.confirm);
     commit_text(&p, "x");
     assert(p.confirm);
-    assert(!picker_layout(&p, 100, 30) && !p.card_count);
+    assert(!picker_layout(&p, 4, 2) && p.confirm_clipped);
+    press(&p, 28, 0);
+    commit_text(&p, "y");
+    assert(p.confirm && !p.done);
+    assert(!picker_layout(&p, 100, 30) && !p.card_count && !p.confirm_clipped);
     n2t_bytes payload;
     n2t_draw_iter it;
     n2t_draw_command c;
@@ -748,12 +820,16 @@ static void hosted_overview(void)
     assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
     n2t_draw_rounded_rect buttons[3];
     int count = 0;
+    char title[128];
+    snprintf(title, sizeof title, "Stop #%s on TCP host:42?", p.current->value[KEY]);
+    bool remote = false;
     while (n2t_draw_iter_next(&it, &c) > 0) {
+        if (c.header.opcode == N2T_DRAW_TEXT_RUN && equals(c.body.text_run.text, title)) remote = true;
         if (c.header.opcode != N2T_DRAW_ROUNDED_RECT) continue;
         assert(count < 3);
         buttons[count++] = c.body.rounded_rect;
     }
-    assert(count == 3);
+    assert(count == 3 && remote);
     n2t_ui ui;
     n2t_ui_init(&ui, NULL, p.grid.cw, p.grid.ch);
     n2t_pointer_event down = {.x = buttons[1].x + 5, .y = buttons[1].y + 5,
@@ -814,12 +890,11 @@ static void hosted_overview(void)
     assert(p.done && !strcmp(p.action, "toggle"));
     p.done = false;
     p.current->pinned = true;
-    p.current->viewers = 1;
     commit_text(&p, "p");
-    assert(p.done && !p.confirm && !strcmp(p.action, "toggle"));
-    p.done = false;
+    assert(!p.done && p.confirm == CONFIRM_UNPIN);
+    press(&p, 41, 0);
+    assert(!p.done && !p.confirm);
     p.action = NULL;
-    p.current->viewers = 0;
     commit_text(&p, "p");
     assert(p.confirm == CONFIRM_UNPIN && !p.done && !picker_layout(&p, 100, 30));
     press(&p, 40, 0);
@@ -976,7 +1051,8 @@ static void cross_host(const char *self)
     commit_text(&p, "compiler");
     assert(p.hits == 1 && !strcmp(p.current->value[CHOOSER], "remote"));
     press(&p, 76, CTRL);
-    assert(!p.confirm);
+    press(&p, 19, CTRL | N2T_MODIFIER_SHIFT);
+    assert(!p.confirm && !p.done);
     for (int i = 0; i < 6000 && search.pending; ++i) {
         assert(!picker_search_step(&search, &p, false));
         usleep(1000);
@@ -1038,6 +1114,65 @@ static void cross_host(const char *self)
     unsetenv("N2T_PICKER_HOSTS");
 }
 
+static void check_arguments(picker_ui *p, const char *expected[])
+{
+    n2t_bytes args = {0};
+    assert(!picker_arguments(p, &args));
+    size_t off = 0;
+    for (size_t i = 0; expected[i]; ++i) {
+        n2t_text_item arg;
+        assert(off < args.len);
+        int n = n2t_decode_text_item(&arg, args.data + off, args.len - off);
+        assert(n > 0 && equals(arg.value, expected[i]));
+        off += n;
+    }
+    assert(off == args.len);
+    free((void *)args.data);
+}
+
+static void bridge_arguments(void)
+{
+    const char *ids[] = {"wl", "x11", "sample"};
+    for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) {
+        char descriptor[512];
+        int n = snprintf(descriptor, sizeof descriptor,
+                         "{\"id\":\"%s\",\"name\":\"Bridge\",\"roles\":[\"app\"],\"arguments\":["
+                         "{\"name\":\"command\",\"type\":\"string\",\"required\":true,"
+                         "\"positional\":true,\"repeatable\":true},"
+                         "{\"name\":\"width\",\"type\":\"integer\",\"option\":true}]}", ids[i]);
+        assert(n > 0 && (size_t)n < sizeof descriptor);
+        n2t_catalog_item item = {.plugin_id = {ids[i], strlen(ids[i])}, .descriptor = {descriptor, n}};
+        picker_ui p = {0};
+        assert(!picker_application(&p, item) && !picker_init(&p, NULL));
+        press(&p, 40, 0);
+        assert(p.form && p.extra == PATH + 2);
+        strcpy(p.inputs[PATH].text, "/bin/echo");
+        strcpy(p.inputs[PATH + 1].text, "800");
+        if (!strcmp(ids[i], "sample")) {
+            strcpy(p.inputs[p.extra].text, "--wrap");
+            check_arguments(&p, (const char *[]){"--width=800", "--wrap", "/bin/echo", NULL});
+            picker_free(&p);
+            continue;
+        }
+        strcpy(p.inputs[p.extra].text, "'two words' \"\" --height=2");
+        check_arguments(&p, (const char *[]){"--width=800", "/bin/echo", "two words", "",
+                                             "--height=2", NULL});
+        strcpy(p.inputs[PATH].text, "-cmd");
+        strcpy(p.inputs[p.extra].text, "hello");
+        check_arguments(&p, (const char *[]){"--width=800", "--", "-cmd", "hello", NULL});
+        p.inputs[PATH].text[0] = 0;
+        strcpy(p.inputs[p.extra].text, "/bin/echo hello");
+        press(&p, 40, 0);
+        assert(p.done);
+        check_arguments(&p, (const char *[]){"--width=800", "/bin/echo", "hello", NULL});
+        strcpy(p.inputs[p.extra].text, "'unfinished");
+        n2t_bytes args = {0};
+        assert(picker_arguments(&p, &args) == -EINVAL);
+        free((void *)args.data);
+        picker_free(&p);
+    }
+}
+
 static void favorite_launch(void)
 {
     const char descriptor[] =
@@ -1066,8 +1201,10 @@ static void folder_rows(void)
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        assert(!setenv("N2T_FOLDER_ROOTS", tmp, 1) && !setenv("HOME", tmp, 1));
         picker_root *roots = NULL;
+        assert(!unsetenv("HOME") && !setenv("N2T_FOLDER_ROOTS", "~/code", 1));
+        assert(picker_open_roots(&roots) == -EINVAL && !roots);
+        assert(!setenv("N2T_FOLDER_ROOTS", tmp, 1));
         assert(!picker_open_roots(&roots) && !picker_load_json());
         assert(!n2t_sandbox_no_fs());
 #ifdef N2T_HAVE_LANDLOCK
@@ -1084,6 +1221,25 @@ static void folder_rows(void)
     }
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    const char *previous = getenv("N2T_FOLDER_ROOTS");
+    char *saved = previous ? strdup(previous) : NULL;
+    assert(!previous || saved);
+    picker_root *roots = NULL;
+    assert(!setenv("N2T_FOLDER_ROOTS", path, 1) && !picker_open_roots(&roots));
+    assert(!unlink(link) && !rename(path, link));
+    picker_root *missing = NULL;
+    assert(!picker_open_roots(&missing) && !mkdir(path, 0700));
+    picker_ui stale = {.folders = true};
+    assert(!picker_folders(&stale, roots) && !stale.count && stale.message);
+    stale.message = NULL;
+    assert(!picker_folders(&stale, missing) && !stale.count && stale.message);
+    picker_free(&stale);
+    picker_close_roots(roots);
+    picker_close_roots(missing);
+    assert(!rmdir(path) && !rename(link, path) && !symlink(path, link));
+    if (saved) assert(!setenv("N2T_FOLDER_ROOTS", saved, 1));
+    else assert(!unsetenv("N2T_FOLDER_ROOTS"));
+    free(saved);
     assert(!setenv("N2T_PERSISTENT_term", "0", 1));
     unsetenv("N2T_LAUNCH_TIMEOUT");
     assert(launch_timeout() == 30);
@@ -1131,13 +1287,17 @@ static void folder_rows(void)
 #else
 #include "../plugins/picker/desktop.h"
 #include "n2t_client.h"
+#include "n2t_fd_internal.h"
 #include "n2t_server.h"
 #include <pthread.h>
 #include <sodium.h>
+#include <spawn.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static void *serve(void *server)
 {
@@ -1148,7 +1308,7 @@ static void *serve(void *server)
 static int peer(n2t_server *s, n2t_grant grant)
 {
     int fd[2];
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    assert(!n2t_socketpair(SOCK_STREAM, fd, false));
     n2t_transport *t = n2t_transport_unix_from_fd(fd[0]);
     assert(t);
     if (grant.view_id)
@@ -1305,6 +1465,16 @@ static void integration(const char *binary)
     g.view_id = 2 + MODES * 2;
     g.desktop_ui = false;
     int replacement = peer(s, g);
+    size_t count = 0, inherited = 0;
+    while (environ[count]) count++;
+    char **env = calloc(count + 3, sizeof *env);
+    assert(env);
+    for (size_t i = 0; i < count; ++i)
+        if (strncmp(environ[i], "N2T_PICKER_HOSTS=", sizeof "N2T_PICKER_HOSTS=" - 1) &&
+            strncmp(environ[i], "N2T_LAUNCH_TIMEOUT=", sizeof "N2T_LAUNCH_TIMEOUT=" - 1) &&
+            strncmp(environ[i], "N2T_PERSISTENT_term=", sizeof "N2T_PERSISTENT_term=" - 1))
+            env[inherited++] = environ[i];
+    env[inherited + 1] = "N2T_PERSISTENT_term=1";
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, serve, s));
     assert(!n2t_client_handshake(v, N2T_CLIENT_ROLE_VIEWER, render, "test-output"));
@@ -1336,15 +1506,18 @@ static void integration(const char *binary)
         snprintf(endpoint, sizeof endpoint, "fd:%d,%d", mgr[i], ui[i]);
         FILE *out = tmpfile();
         assert(out);
-        pid_t pid = fork();
-        assert(pid >= 0);
-        if (!pid) {
-            assert(dup2(fileno(out), STDOUT_FILENO) == STDOUT_FILENO);
-            assert(!setenv("N2T_LAUNCH_TIMEOUT", i == 3 ? "0" : "73", 1));
-            assert(!setenv("N2T_PERSISTENT_term", "1", 1));
-            execl(binary, binary, modes[i], endpoint, (char *)NULL);
-            _exit(127);
-        }
+        env[inherited] = i == 3 ? "N2T_LAUNCH_TIMEOUT=0" : "N2T_LAUNCH_TIMEOUT=73";
+        char *args[] = {(char *)binary, (char *)modes[i], endpoint, NULL};
+        posix_spawn_file_actions_t actions;
+        assert(!posix_spawn_file_actions_init(&actions));
+        assert(!posix_spawn_file_actions_adddup2(&actions, fileno(out), STDOUT_FILENO));
+        if (fileno(out) != STDOUT_FILENO)
+            assert(!posix_spawn_file_actions_addclose(&actions, fileno(out)));
+        assert(!posix_spawn_file_actions_adddup2(&actions, mgr[i], mgr[i]));
+        assert(!posix_spawn_file_actions_adddup2(&actions, ui[i], ui[i]));
+        pid_t pid;
+        assert(!posix_spawn(&pid, binary, &actions, NULL, args, env));
+        assert(!posix_spawn_file_actions_destroy(&actions));
         close(mgr[i]);
         close(ui[i]);
         bool sent = false, resized = false, ready = false;
@@ -1414,6 +1587,7 @@ static void integration(const char *binary)
         if (i) assert(!strcmp(results[i], "cancel\n"));
         fclose(out);
     }
+    free(env);
     pick_first(replacement, original, results[0]);
     n2t_draw_builder_free(&b);
     n2t_server_stop(s);
@@ -1443,16 +1617,19 @@ int main(int argc, char **argv)
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     folder_rows();
+    bridge_arguments();
     favorite_launch();
 #endif
     assert(!setenv("N2T_THEME", "fg=000000ff,status_bg=000000ff,status_fg=ffffffff", 1));
     hosted_lists();
+    ungrouped_pin();
     assert(!unsetenv("N2T_THEME"));
     overview_grid();
     assert(!setenv("N2T_THEME", "tab_fg=fedcbaff,status_fg=ffffffff", 1));
     assert(!setenv("N2T_PICKER_COLORS", "selected_fg=123456ff", 1));
     hosted_origin();
     assert(!unsetenv("N2T_PICKER_COLORS") && !unsetenv("N2T_THEME"));
+    grouped_merge();
     hosted_tree();
     hosted_overview();
     ranking();

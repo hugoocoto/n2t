@@ -1,3 +1,4 @@
+#undef NDEBUG
 #define main image_main
 #include "../plugins/image/main.c"
 #undef main
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #ifdef N2T_HAVE_LIBPNG
 #include <png.h>
@@ -82,6 +84,9 @@ static void test_files(n2t_client *client)
     const char p6[] = "P6\n# test\n2 2\n255\n\n#\0\xff\0\0\0\xff\0\0\0\xff";
     write_bytes(p6, sizeof p6 - 1);
     verify(expected);
+    const char cr[] = "P6\n2 2\n255\r\n#\0\xff\0\0\0\xff\0\0\0\xff";
+    write_bytes(cr, sizeof cr - 1);
+    verify(expected);
     const char p3[] = "P3 2 2 510\n20 70 0 # rgb\n510 0 0 0 510 0 0 0 510";
     write_bytes(p3, sizeof p3 - 1);
     test_prompt_retry(client);
@@ -89,6 +94,10 @@ static void test_files(n2t_client *client)
     n2t_image_rgba im;
     assert(!n2t_image_load(path, &im) && im.width == 2 && im.height == 2);
     assert(!memcmp(im.pixels, expected, sizeof expected));
+    n2t_image_free(&im);
+    const char crlf[] = "P6\r\n1 1\r\n255\r\n\n#\0";
+    write_bytes(crlf, sizeof crlf - 1);
+    assert(!n2t_image_load(path, &im) && !memcmp(im.pixels, expected, 4));
     n2t_image_free(&im);
     const char wide[] = "P6\n1 1\n65535\n\xff\xff\x80\0\0\0";
     write_bytes(wide, sizeof wide - 1);
@@ -105,13 +114,18 @@ static void test_files(n2t_client *client)
                        35,      10,       255,      0,         0,         0, 255, 0};
     write_bytes(tga, sizeof tga);
     verify(expected);
-    expected[3] = 42;
     bmp[22] = 254;
     bmp[23] = bmp[24] = bmp[25] = 255;
     bmp[28] = 32;
     const uint8_t bgra[] = {0, 35, 10, 42, 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255};
     memcpy(bmp + 54, bgra, 16);
+    bmp[61] = 0;
     write_bytes(bmp, sizeof bmp);
+    verify(expected);
+    uint8_t tga32[34] = {[2] = 2, [12] = 2, [14] = 2, [16] = 32, [17] = 40};
+    memcpy(tga32 + 18, bgra, 16);
+    expected[3] = 42;
+    write_bytes(tga32, sizeof tga32);
     verify(expected);
     bmp[30] = 1;
     write_bytes(bmp, sizeof bmp);
@@ -226,6 +240,16 @@ static void test_tiles(n2t_client *client, n2t_client *peer, uint16_t flags)
     n2t_image_output o = {
         .client = client, .surface = 7, .compression = flags, .hud_name = "tile.bmp",
         .grid = {9, 18}};
+    char name[257];
+    if (flags) {
+        memset(name, 0x80, 256);
+        name[256] = 0;
+        if (flags == N2T_FLAG_COMPRESSED_LZ4) {
+            memset(name, 'a', 254);
+            memcpy(name + 254, "é", 2);
+        }
+        o.hud_name = name;
+    }
     assert(n2t_image_present(&o, &v) == 1 && !n2t_client_flush(client, 1000));
     assert(!o.shm);
     packet m = receive(peer, N2T_OP_RASTER_TILE);
@@ -249,6 +273,10 @@ static void test_tiles(n2t_client *client, n2t_client *peer, uint16_t flags)
     assert(cmd.body.text_run.x == 9 && cmd.body.text_run.y == 0);
     assert(!cmd.body.text_run.font_id && !cmd.body.text_run.size);
     n2t_string text = cmd.body.text_run.text;
+    if (flags) {
+        size_t prefix = flags == N2T_FLAG_COMPRESSED_LZ4 ? 254 : 0;
+        assert(text.len > prefix && !memcmp(text.data, name, prefix) && text.data[prefix] == ' ');
+    }
     const char *mode = flags == 1 ? "LZ4" : flags == 2 ? "Zstd" : "raw";
     assert(text.len > strlen(mode) &&
            !memcmp(text.data + text.len - strlen(mode), mode, strlen(mode)));
@@ -367,7 +395,7 @@ int __wrap_n2t_transport_recv_fd(n2t_transport *t, int *fd)
 }
 #endif
 
-static void negotiate(n2t_client *client, n2t_client *peer, uint32_t limit, bool shm)
+static uint64_t handshake_reply(n2t_client *peer, uint32_t limit, bool shm)
 {
     uint64_t caps = N2T_CAP_RASTER_TILE | N2T_CAP_DRAW_LIST;
     if (shm)
@@ -383,6 +411,12 @@ static void negotiate(n2t_client *client, n2t_client *peer, uint32_t limit, bool
         assert(n > 0 && n2t_encode_header(buf, sizeof buf, &(n2t_header){n, ops[i], 0, 0}) > 0);
         assert(write(n2t_client_write_fd(peer), buf, N2T_HEADER_SIZE + n) == N2T_HEADER_SIZE + n);
     }
+    return caps;
+}
+
+static void negotiate(n2t_client *client, n2t_client *peer, uint32_t limit, bool shm)
+{
+    uint64_t caps = handshake_reply(peer, limit, shm);
     assert(!n2t_client_handshake(client, N2T_CLIENT_ROLE_PLUGIN, caps, "image-test"));
     for (int i = 0; i < 2; i++) {
         packet m;
@@ -500,6 +534,14 @@ int main(void)
 {
     test_view();
     n2t_client *client, *peer;
+    if (clients(&client, &peer)) {
+        viewer a = {.name = "test.bmp", .out = {.client = client}};
+        handshake_reply(peer, 4096, false);
+        assert(!shutdown(n2t_client_write_fd(peer), SHUT_WR));
+        assert(run(&a, false, true) == -ECONNRESET && n2t_client_get_info(client));
+    }
+    n2t_client_destroy(client);
+    n2t_client_destroy(peer);
     clients(&client, &peer);
     test_tiles(client, peer, 0);
     test_tiles(client, peer, N2T_FLAG_COMPRESSED_LZ4);

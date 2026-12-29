@@ -673,7 +673,8 @@ void tabs_tests()
         auto rows = f.sessions();
         CHECK(std::find(rows.begin(), rows.end(), f.work) != rows.end());
     });
-    std::istringstream paths(getenv("PATH"));
+    const char *path = getenv("PATH");
+    std::istringstream paths(path ? path : "");
     bool nvim = false;
     for (string dir; std::getline(paths, dir, ':');)
         if (access((Path(dir) / "nvim").c_str(), X_OK) == 0)

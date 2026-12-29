@@ -1,7 +1,6 @@
 // Reuse the private pipe-connected sshd without running the unrelated SSH suite.
-#define ssh_tests ordinary_ssh_tests
+#define N2T_SMOKE_CONNECT
 #include "ssh_cli.cpp"
-#undef ssh_tests
 #include "../../gui/n2t_gui_defaults.h"
 #include <SDL3/SDL.h>
 #include <fcntl.h>
@@ -225,6 +224,29 @@ static void prompt(string mode, string name, int status, string output, char sho
     CHECK(size >= 0 && string(buf, size) == output);
 }
 
+static void small_confirmation()
+{
+    Fixture f;
+    compact_grid(f);
+    f.env["N2T_TERM_CELL_H"] = "10";
+    f.env["SSH_ASKPASS_PROMPT"] = "confirm";
+    int fd[2];
+    CHECK(pipe2(fd, O_CLOEXEC) == 0);
+    Process p({build / "n2t-connect", "Fixture question"}, f.env, f.cwd, fd[1]);
+    close(fd[1]);
+    // The resize hint uses the window background instead of the modal panel.
+    dialog(p, "confirmation", 0x141617);
+    tap(XK_y);
+    tap(XK_Tab);
+    tap(XK_Return);
+    p.alive();
+    tap(XK_Escape);
+    CHECK(p.wait() == 1);
+    char byte;
+    CHECK(read(fd[0], &byte, 1) == 0);
+    close(fd[0]);
+}
+
 static Path child(Process &p, string name)
 {
     auto pid = to_string(p.pid);
@@ -401,6 +423,7 @@ void ssh_tests()
     SDL_Quit();
     test("confirmation defaults to cancel", [] { prompt("confirm", "SSH confirmation", 1, ""); });
     test("explicit confirmation", [] { prompt("confirm", "SSH confirmation", 0, "yes\n"); });
+    test("small grid only allows cancellation", small_confirmation);
     for (char c : string("yYnN"))
         test(string("confirmation shortcut ") + c, [c] {
             bool yes = c == 'y' || c == 'Y';

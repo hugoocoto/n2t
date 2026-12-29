@@ -340,29 +340,28 @@ void picker_tests()
         f.picker();
         CHECK(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11", SDL_HINT_OVERRIDE));
         CHECK(SDL_Init(SDL_INIT_VIDEO));
-        auto paste = [](const char *s) {
+        auto paste = [](const char *s, const std::function<bool()> &received, const char *message) {
             CHECK(SDL_SetClipboardText(s));
+            key(XK_Shift_L);
+            ctrl(XK_v);
+            key(XK_Shift_L, false);
             // Serve X11 clipboard requests from the picker.
-            for (int i = 0; i < 40; ++i) {
-                if (i == 20) {
-                    key(XK_Shift_L);
-                    ctrl(XK_v);
-                    key(XK_Shift_L, false);
-                }
+            wait_for([&] {
                 SDL_PumpEvents();
-                sleep_for(10ms);
-            }
+                return received();
+            }, message);
         };
         type("tr");
-        paste("e\u0301ml");
-        wait_for([] { return !picker_selected(); }, "pasted query has no matches");
+        paste("e\u0301ml", [] { return !picker_selected(); }, "pasted query has no matches");
         tap(XK_Left);
         tap(XK_Left);
         tap(XK_BackSpace);
         wait_for(picker_selected, "restored terminal match");
         tap(XK_Escape);
         tap(XK_BackSpace);
-        paste("ir👩‍💻is");
+        wait_for([] { return !picker_selected(); }, "terminal launch form");
+        auto form = capture();
+        paste("ir👩‍💻is", [&] { return capture() != form; }, "pasted session name");
         tap(XK_Home);
         tap(XK_Right);
         tap(XK_Right);
@@ -514,6 +513,12 @@ void picker_tests()
             XSync(display, False);
             sleep_for(60ms);
         };
+        click(width * 9 / 10);
+        visible(1);
+        CHECK(same(f.sessions(), rows));
+        click(width / 2);
+        tap(XK_Left);
+        visible(0);
         click(width * 9 / 10);
         visible(1);
         CHECK(same(f.sessions(), rows));

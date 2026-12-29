@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include "../plugins/term/term_input.h"
 #include "../plugins/term/term_output.h"
 #include "../plugins/term/pty.h"
@@ -50,7 +51,10 @@ static n2t_term *start_selection(char *script, bool foot, bool manual)
     n2t_term *t = n2t_term_create(&opts);
     assert(t);
     int fd = n2t_term_fd(t);
-    assert((fcntl(fd, F_GETFL) & O_NONBLOCK) && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    int status_flags = fcntl(fd, F_GETFL);
+    int descriptor_flags = fcntl(fd, F_GETFD);
+    assert(status_flags >= 0 && (status_flags & O_NONBLOCK));
+    assert(descriptor_flags >= 0 && (descriptor_flags & FD_CLOEXEC));
     return t;
 }
 
@@ -154,9 +158,13 @@ static void until_draw(n2t_term *t, screen *s, const char *text,
 {
     /* Small PTY queues can require hundreds of wakeups for a single paste. */
     int64_t end = deadline(10000);
-    while (!s->eof && remaining(end)) {
+    int ms;
+    while (!s->eof && (ms = remaining(end)) > 0) {
         struct pollfd fd = {n2t_term_fd(t), POLLIN | (n2t_term_want_write(t) ? POLLOUT : 0), 0};
-        assert(poll(&fd, 1, 2000) > 0);
+        int ready = poll(&fd, 1, ms);
+        if (ready < 0 && errno == EINTR) continue;
+        assert(ready >= 0);
+        if (!ready) break;
         bool dirty, title, cwd;
         n2t_bytes clip;
         int rc = n2t_term_poll_pty(t, &dirty, &title, &cwd, &clip);
@@ -236,8 +244,8 @@ static void send_key(n2t_term *t, unsigned hid, unsigned mods, unsigned action)
 static void repeat_once(n2t_term *t)
 {
     int64_t due = n2t_term_repeat_deadline(t);
-    assert(due && !n2t_term_repeat(t, due - 1) && n2t_term_repeat_deadline(t) == due);
-    assert(!n2t_term_repeat(t, due) && n2t_term_repeat_deadline(t) == due + 40);
+    assert(due && !n2t_term_repeat(t, due - 1, false) && n2t_term_repeat_deadline(t) == due);
+    assert(!n2t_term_repeat(t, due, false) && n2t_term_repeat_deadline(t) == due + 40);
 }
 
 static void streaming_selection(bool manual)
@@ -745,6 +753,7 @@ static void kitty_graphics_test(unsigned pad)
     n2t_term_frame f = {0};
     assert(!n2t_draw_builder_init(&f.draw));
     const uint8_t colors[][4] = {{0, 0, 255, 255}, {0, 255, 0, 255}, {255, 0, 0, 255}};
+    uint8_t image[16][8] = {0};
     for (int frame = 0; frame < 6; frame++) {
         int i = frame > 2 ? frame - 2 : 0;
         if (frame == 1 || frame == 2) {
@@ -782,20 +791,26 @@ static void kitty_graphics_test(unsigned pad)
             for (uint32_t y = 0; y < tile.h; y++) {
                 for (uint32_t x = 0; x < tile.w; x++) {
                     const uint8_t *pixel = tile.pixels.data + y * tile.stride + x * 4;
+                    int64_t col = (int64_t)tile.x + x - (16 + pad);
+                    int64_t row = (int64_t)tile.y + y - (16 + pad);
+                    bool in_image = col >= 0 && col < 8 && row >= 0 && row < 16;
                     if (i == 3) {
                         assert(!memcmp(pixel, (uint8_t[4]){0}, 4));
+                        if (in_image && image[row][col]) {
+                            image[row][col] = false;
+                            seen = true;
+                        }
+                    } else if (!memcmp(pixel, colors[i], 4)) {
+                        assert(in_image);
+                        if (i == 2) image[row][col] = true;
                         seen = true;
-                        continue;
                     }
-                    if (memcmp(pixel, colors[i], 4)) continue;
-                    assert(tile.x + x >= 16 + pad && tile.x + x < 24 + pad);
-                    assert(tile.y + y >= 16 + pad && tile.y + y < 32 + pad);
-                    seen = true;
                 }
             }
             data = term_message(sender, peer, 42, &op);
         }
         assert(seen && op == N2T_OP_DRAW_LIST);
+        if (i == 3) assert(!memcmp(image, (uint8_t[16][8]){0}, sizeof image));
         screen s = {0};
         decode_screen(data, &s);
         assert(!memcmp(s.rows[0], "text", 4));
@@ -1166,6 +1181,13 @@ static void scroll_test(void)
     n2t_term_destroy(t);
 }
 
+#define EVENT(op, type, ...) do {                                               \
+    uint8_t buf[64];                                                            \
+    int n = n2t_encode_##type(buf, sizeof buf, &(n2t_##type){__VA_ARGS__});     \
+    assert(n > 0 && !n2t_term_dispatch_keyboard(t, N2T_OP_##op, buf, n));       \
+} while (0)
+#define SOURCE(viewer, epoch, kind) EVENT(INPUT_SOURCE, input_source, viewer, epoch, kind)
+
 static void capture_test(void)
 {
     n2t_term *t = start("stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY'; "
@@ -1184,15 +1206,22 @@ static void capture_test(void)
         assert(!n2t_term_handle_pointer(t, &p));
     }
     n2t_pointer_event app = {.button = 1, .action = N2T_POINTER_ACTION_PRESS};
+    SOURCE(1, 1, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &app));
+    SOURCE(2, 1, 0);
+    app.action = N2T_POINTER_ACTION_RELEASE;
+    SOURCE(2, 1, N2T_OP_POINTER_EVENT);
     assert(!n2t_term_handle_pointer(t, &app));
     app.button = 0;
     app.action = N2T_POINTER_ACTION_MOVE;
     app.modifiers = N2T_MODIFIER_SHIFT;
     app.x = 16;
+    SOURCE(1, 1, N2T_OP_POINTER_EVENT);
     assert(!n2t_term_handle_pointer(t, &app));
     app.button = 1;
     app.action = N2T_POINTER_ACTION_RELEASE;
     app.modifiers = 0;
+    SOURCE(1, 1, N2T_OP_POINTER_EVENT);
     assert(!n2t_term_handle_pointer(t, &app));
     n2t_pointer_event local = {.button = 1, .action = N2T_POINTER_ACTION_PRESS,
                                .modifiers = N2T_MODIFIER_SHIFT};
@@ -1251,12 +1280,6 @@ static void interrupt_test(void)
     n2t_term_destroy(t);
 }
 
-#define EVENT(op, type, ...) do {                                               \
-    uint8_t buf[64];                                                            \
-    int n = n2t_encode_##type(buf, sizeof buf, &(n2t_##type){__VA_ARGS__});     \
-    assert(n > 0 && !n2t_term_dispatch_keyboard(t, N2T_OP_##op, buf, n));       \
-} while (0)
-#define SOURCE(viewer, epoch, kind) EVENT(INPUT_SOURCE, input_source, viewer, epoch, kind)
 #define PASTE(action) EVENT(KEY_EVENT, key_event, 25, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, action)
 #define TEXT(str) EVENT(TEXT_INPUT, text_input, {str, sizeof(str) - 1})
 
@@ -1319,10 +1342,75 @@ static void scroll_report_test(void)
     n2t_term_destroy(t);
 }
 
+static void pointer_owner_test(void)
+{
+    n2t_term *t = start("printf READY; read x");
+    screen s = {0};
+    until(t, &s, "READY");
+    n2t_pointer_event press = {.button = 1, .action = N2T_POINTER_ACTION_PRESS};
+    n2t_pointer_event release = {.button = 1, .action = N2T_POINTER_ACTION_RELEASE, .x = 32};
+    SOURCE(1, 2, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &press));
+    SOURCE(2, 2, 0);
+    SOURCE(1, 1, 0);
+    SOURCE(2, 2, N2T_OP_SCROLL_EVENT);
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = .5f}));
+    SOURCE(1, 2, N2T_OP_SCROLL_EVENT);
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = .5f}));
+    SOURCE(2, 2, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &release) && !n2t_term_take_selection(t).len);
+    assert(!n2t_term_handle_pointer(t, &release) && !n2t_term_take_selection(t).len);
+    SOURCE(1, 2, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &release));
+    n2t_bytes selection = n2t_term_take_selection(t);
+    assert(selection.len == 5 && !memcmp(selection.data, "READY", 5));
+    SOURCE(2, 2, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 6, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_take_selection(t).len);
+
+    SOURCE(1, 3, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &press));
+    SOURCE(1, 3, 0);
+    SOURCE(1, 3, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &release) && !n2t_term_take_selection(t).len);
+    assert(!n2t_term_handle_pointer(t, &press));
+    SOURCE(1, 4, 0);
+    assert(!n2t_term_handle_pointer(t, &release) && n2t_term_take_selection(t).len == 5);
+    n2t_term_destroy(t);
+
+    t = start_selection("stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY'; "
+                        "want=$(printf '\\033[<1;1;1M\\033[<1;1;1m'); "
+                        "IFS= read -r got; [ \"$got\" = \"$want\" ] && printf MATCH", false, true);
+    s = (screen){0};
+    until(t, &s, "READY");
+    press.modifiers = N2T_MODIFIER_SHIFT;
+    SOURCE(1, 1, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &press));
+    SOURCE(1, 1, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &release) && !n2t_term_take_selection(t).len);
+    press.button = 2;
+    press.modifiers = 0;
+    SOURCE(2, 1, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &press));
+    SOURCE(1, 1, N2T_OP_SCROLL_EVENT);
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = 1}));
+    SOURCE(2, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 6, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_take_selection(t).len);
+    SOURCE(2, 1, 0);
+    release.button = 2;
+    SOURCE(2, 1, N2T_OP_POINTER_EVENT);
+    assert(!n2t_term_handle_pointer(t, &release));
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    n2t_term_destroy(t);
+}
+
 static void repeat_test(void)
 {
     n2t_term *t = start("stty raw -echo; printf READY; "
-                        "want=$(printf '\\177\\177\\177aaa\\033[A\\033[3~\\033[3~éé雪界\\177'); "
+                        "want=$(printf '\\177\\177\\177aaa\\033[A\\033[3~\\033[3~éé雪界\\177\\177'); "
                         "IFS= read -r got; [ \"$got\" = \"$want\" ] && printf MATCH");
     screen s = {0};
     until(t, &s, "READY");
@@ -1341,10 +1429,15 @@ static void repeat_test(void)
         EVENT(KEY_EVENT, key_event, id, 0, N2T_KEY_ACTION_REPEAT);
         if (id == 4) TEXT("a");
         assert(n2t_term_repeat_deadline(t) == due);
+        EVENT(KEY_EVENT, key_event, 0x700e1, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+        assert(n2t_term_repeat_deadline(t) == due);
+        assert(!n2t_term_repeat(t, due, true) && n2t_term_repeat_deadline(t) == due);
+        assert(!n2t_term_repeat(t, due, true) && n2t_term_repeat_deadline(t) == due + 40);
+        EVENT(KEY_EVENT, key_event, 0xe1, 0, N2T_KEY_ACTION_RELEASE);
         repeat_once(t);
-        repeat_once(t);
+        assert(!n2t_term_repeat(t, due + 80, true) && n2t_term_repeat_deadline(t) == due + 80);
         EVENT(KEY_EVENT, key_event, 0x70000 | id, 0, N2T_KEY_ACTION_RELEASE);
-        assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, due + 80));
+        assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, due + 80, true));
     }
 
     EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_PRESS);
@@ -1352,6 +1445,8 @@ static void repeat_test(void)
     EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_RELEASE);
     repeat_once(t);
     EVENT(KEY_EVENT, key_event, 0xe1, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    assert(n2t_term_repeat_deadline(t));
+    EVENT(KEY_EVENT, key_event, 0x4c, 0, N2T_KEY_ACTION_RELEASE);
     assert(!n2t_term_repeat_deadline(t));
     SOURCE(1, 1, N2T_OP_KEY_EVENT);
     EVENT(KEY_EVENT, key_event, 8, 0, N2T_KEY_ACTION_PRESS);
@@ -1366,9 +1461,18 @@ static void repeat_test(void)
     EVENT(TEXT_EDITING, text_editing, {"x", 1}, 0, 1);
     TEXT("雪界");
     assert(!n2t_term_repeat_deadline(t));
+    SOURCE(1, 2, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x2a, 0, N2T_KEY_ACTION_PRESS);
+    int64_t due = n2t_term_repeat_deadline(t);
+    assert(due && !n2t_term_repeat(t, due, true));
+    /* The second full batch ends with the source tag for the release. */
+    SOURCE(1, 2, N2T_OP_KEY_EVENT);
+    assert(!n2t_term_repeat(t, due, true));
+    EVENT(KEY_EVENT, key_event, 0x2a, 0, N2T_KEY_ACTION_RELEASE);
+    assert(!n2t_term_repeat_deadline(t));
     EVENT(KEY_EVENT, key_event, 0x2a, 0, N2T_KEY_ACTION_PRESS);
     assert(n2t_term_repeat_deadline(t) && !n2t_term_handle_focus(t, false));
-    assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, INT64_MAX));
+    assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, INT64_MAX, false));
     TEXT("\n");
     until(t, &s, NULL);
     assert(contains(&s, "MATCH"));
@@ -1744,7 +1848,7 @@ static void viewer_input_test(void)
     assert(contains(&s, "MATCH"));
     finish(t, pid);
 
-    t = start("stty raw -echo; printf READY; want=$(printf '%064d' 0 | tr 0 x; printf abc); "
+    t = start("stty raw -echo; printf READY; want=$(printf '%064d' 0 | tr 0 x; printf dpxyabc); "
               "IFS= read -r got; if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
     pid = n2t_term_pid(t);
     s = (screen){0};
@@ -1753,8 +1857,25 @@ static void viewer_input_test(void)
     for (unsigned i = 1; i <= 64; i++) {
         SOURCE(i, 1, N2T_OP_TEXT_INPUT);
         TEXT("x");
-        SOURCE(i, 1, 0);
     }
+    SOURCE(66, 1, N2T_OP_TEXT_INPUT);
+    TEXT("d");
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 1, N2T_OP_TEXT_INPUT);
+    TEXT("p");
+    SOURCE(2, 1, 0);
+    SOURCE(67, 1, N2T_OP_TEXT_INPUT);
+    TEXT("x");
+    SOURCE(2, 1, N2T_OP_TEXT_INPUT);
+    TEXT("cancelled");
+    SOURCE(68, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    SOURCE(69, 1, N2T_OP_TEXT_INPUT);
+    TEXT("y");
+    SOURCE(1, 1, N2T_OP_TEXT_INPUT);
+    TEXT("duplicate");
+    for (unsigned i = 1; i <= 69; i++) SOURCE(i, 1, 0);
     SOURCE(65, 1, N2T_OP_TEXT_INPUT);
     TEXT("a");
     SOURCE(65, 1, 0);
@@ -1785,9 +1906,32 @@ static void viewer_input_test(void)
     SOURCE(65, 1, N2T_OP_TEXT_INPUT);
     TEXT("");
     SOURCE(66, 1, N2T_OP_TEXT_INPUT);
-    TEXT("abc");
-    SOURCE(1, 2, N2T_OP_TEXT_INPUT);
-    TEXT("late");
+    TEXT("a");
+    SOURCE(67, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 5, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(68, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    SOURCE(69, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(67, 1, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    SOURCE(68, 1, N2T_OP_TEXT_INPUT);
+    TEXT("c");
+    for (unsigned i = 1; i <= 64; ++i) {
+        SOURCE(i, 2, N2T_OP_TEXT_INPUT);
+        TEXT("late");
+    }
+    for (unsigned i = 70; i < 200; ++i) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        PASTE(N2T_KEY_ACTION_PRESS);
+        SOURCE(i, 1, 0);
+    }
+    SOURCE(1, 3, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"x", 1}, 0, 1);
+    SOURCE(1, 3, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"", 0}, 0, 0);
+    SOURCE(70, 2, N2T_OP_TEXT_INPUT);
+    TEXT("overflow");
     TEXT("\n");
     until(t, &s, NULL);
     assert(contains(&s, "MATCH"));
@@ -2147,6 +2291,71 @@ static void held_slave_test(void)
 }
 
 #ifdef __linux__
+static void group_cleanup_test(bool natural)
+{
+    int saved, ready[2], finish_job[2];
+    assert(!prctl(PR_GET_CHILD_SUBREAPER, &saved) && !prctl(PR_SET_CHILD_SUBREAPER, 1));
+    assert(!pipe(ready) && !pipe(finish_job));
+    pid_t leader = fork();
+    assert(leader >= 0);
+    if (!leader) {
+        close(ready[0]);
+        close(finish_job[1]);
+        signal(SIGALRM, SIG_DFL);
+        alarm(5);
+        assert(setsid() == getpid());
+        signal(SIGHUP, SIG_DFL);
+        pid_t job = fork();
+        assert(job >= 0);
+        if (job) {
+            close(ready[1]);
+            close(finish_job[0]);
+            if (natural) _exit(37);
+            for (;;) pause();
+        }
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        alarm(5);
+        job = getpid();
+        assert(write(ready[1], &job, sizeof job) == sizeof job);
+        close(ready[1]);
+        char byte;
+        _exit(read(finish_job[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    close(ready[1]);
+    close(finish_job[0]);
+    pid_t job;
+    bool started = poll(&(struct pollfd){ready[0], POLLIN, 0}, 1, 3000) == 1 &&
+                   read(ready[0], &job, sizeof job) == sizeof job;
+    close(ready[0]);
+    if (!started) {
+        close(finish_job[1]);
+        kill(leader, SIGKILL);
+        kill(-leader, SIGKILL);
+        while (waitpid(leader, NULL, 0) < 0 && errno == EINTR) {}
+        while (waitpid(-leader, NULL, 0) > 0 || errno == EINTR) {}
+        assert(started);
+    }
+    if (natural) {
+        siginfo_t info;
+        assert(!waitid(P_PID, leader, &info, WEXITED | WNOWAIT));
+    }
+    n2t_pty p = {.master_fd = -1, .pid = leader};
+    n2t_pty_close(&p);
+    n2t_pty_close(&p);
+    assert(p.reaped && !p.pid);
+    if (natural) {
+        assert(WIFEXITED(p.status) && WEXITSTATUS(p.status) == 37);
+        assert(write(finish_job[1], "x", 1) == 1);
+    } else assert(WIFSIGNALED(p.status) && WTERMSIG(p.status) == SIGHUP);
+    close(finish_job[1]);
+    int status;
+    assert(waitpid(job, &status, 0) == job);
+    if (natural) assert(status == 0);
+    else assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    assert(!prctl(PR_SET_CHILD_SUBREAPER, saved));
+}
+
 static void foreground_test(void)
 {
     n2t_term *t = start("set -m; printf 'shell\\tname' > /proc/self/comm; "
@@ -2184,6 +2393,24 @@ static void foreground_test(void)
 static void cleanup_test(void)
 {
     n2t_pty p;
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(5);
+        for (;;) pause();
+    }
+    p = (n2t_pty){.master_fd = -1, .pid = child};
+    struct sigaction old, ignore = {.sa_handler = SIG_IGN};
+    sigemptyset(&ignore.sa_mask);
+    assert(!sigaction(SIGCHLD, &ignore, &old));
+    n2t_pty_close(&p);
+    assert(!sigaction(SIGCHLD, &old, NULL));
+    assert(n2t_pty_alive(&p));
+    n2t_pty_close(&p);
+    assert(p.reaped && !p.pid);
+    p = (n2t_pty){.master_fd = -1, .pid = child};
+    n2t_pty_close(&p);
+    assert(!p.reaped && !p.pid);
     assert(n2t_pty_spawn(NULL, "/nonexistent/n2t-shell", NULL, 80, 24, &p) == -ENOENT);
     assert(n2t_pty_spawn("/dev/null", "/bin/sh", NULL, 80, 24, &p) == -ENOTDIR);
     n2t_term *t = start("trap '' HUP TERM; printf READY; read line");
@@ -2253,9 +2480,11 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
     assert(term >= 0);
     if (!term) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
+        assert(signal(SIGCHLD, SIG_IGN) != SIG_ERR);
         /* OSC 52 is denied before focus. The later mouse copy must still work. */
         setenv("PS1", "\033]52;c;Y2xpcA==\007READY", 1);
         unsetenv("ENV");
+        assert(!setenv("N2T_TERM_SELECTION", "123456/000000", 1));
         if (env) setenv("N2T_TERM_COPY_ON_SELECT", env, 1);
         else unsetenv("N2T_TERM_COPY_ON_SELECT");
         execl(binary, binary, "--connect", uri, "--session", sid, "--shell", "/bin/sh",
@@ -2266,6 +2495,16 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
     do {
         decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
     } while (!contains(&s, "READY"));
+    char proc[64], line[256];
+    snprintf(proc, sizeof proc, "/proc/%d/status", term);
+    FILE *status_file = fopen(proc, "r");
+    assert(status_file);
+    unsigned long long ignored;
+    do {
+        assert(fgets(line, sizeof line, status_file));
+    } while (sscanf(line, "SigIgn: %llx", &ignored) != 1);
+    fclose(status_file);
+    assert(!(ignored & (1ULL << (SIGCHLD - 1))));
     const char *mime = "text/plain;charset=utf-8";
     assert(!n2t_client_send_focus(v, id, true));
     assert(!n2t_client_clipboard_set(v, id, mime, (n2t_bytes){(uint8_t *)"old", 3}));
@@ -2274,7 +2513,10 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
     n2t_clipboard_data clip;
     if (!automatic) {
         /* The highlighted frame follows any automatic clipboard publication. */
-        decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
+        do {
+            decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
+        } while (s.foot_cells < 5);
+        assert(s.foot_cells == 5);
         assert(!n2t_client_clipboard_get(v, id, mime));
         b = next_message(v, N2T_OP_CLIPBOARD_DATA, &id);
         assert(n2t_decode_clipboard_data(&clip, b.data, b.len) > 0);
@@ -2294,17 +2536,33 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
         /* No history or PTY output. Shift+Home still needs to clear the highlight. */
         n2t_key_event home = {.hid_usage = 0x4a, .modifiers = N2T_MODIFIER_SHIFT, .action = N2T_KEY_ACTION_PRESS};
         assert(!n2t_client_send_key(v, id, &home));
+        s = (screen){0};
         decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
-        assert(contains(&s, "READY"));
+        assert(contains(&s, "READY") && !s.foot_cells);
     }
-    if (!env && !flag) {
-        assert(!n2t_client_event_subscribe(v, session.session_id, N2T_ACTIVITY_TOPIC));
-        const char *input[] = {"printf '\\033]7501;failed;build\\007'\n", "\n"};
+    if (!env) {
+        n2t_client *watch = n2t_client_connect_unix(path);
+        assert(watch && !n2t_client_handshake(watch, N2T_CLIENT_ROLE_SPECTATOR,
+                                               N2T_CAP_DRAW_LIST | N2T_CAP_PUBSUB, "term-watch"));
+        assert(!n2t_client_session_attach(watch, session.session_id, true));
+        assert(!n2t_client_event_subscribe(watch, session.session_id, "cwd.changed"));
+        assert(!n2t_client_event_subscribe(watch, session.session_id, N2T_ACTIVITY_TOPIC));
+        assert(!n2t_client_ping(watch, 1));
+        uint32_t target;
+        next_message(watch, N2T_OP_PONG, &target);
+        const char *input[] = {"printf '\\033]7;file://localhost/tmp\\007\\033]7501;failed;build\\007'\n", "\n"};
         for (int i = 0; i < 2; i++) {
             assert(!n2t_client_send_text(v, id, input[i]));
-            uint32_t target;
-            b = next_message(v, N2T_OP_EVENT_PUBLISH, &target);
+            assert(!n2t_client_flush(v, 1000));
             n2t_event_publish event;
+            if (!i && flag) {
+                b = next_message(watch, N2T_OP_EVENT_PUBLISH, &target);
+                assert(target == session.session_id);
+                assert(n2t_decode_event_publish(&event, b.data, b.len) == (int)b.len);
+                assert(event.topic.len == 11 && !memcmp(event.topic.data, "cwd.changed", 11));
+                assert(event.payload.len == 4 && !memcmp(event.payload.data, "/tmp", 4));
+            }
+            b = next_message(watch, N2T_OP_EVENT_PUBLISH, &target);
             assert(target == session.session_id);
             assert(n2t_decode_event_publish(&event, b.data, b.len) == (int)b.len);
             assert(event.topic.len == sizeof N2T_ACTIVITY_TOPIC - 1 &&
@@ -2312,6 +2570,7 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
             assert(event.payload.len == 1 &&
                    event.payload.data[0] == (i ? N2T_ACTIVITY_IDLE : N2T_ACTIVITY_ERROR));
         }
+        n2t_client_destroy(watch);
     }
     assert(!n2t_client_send_text(v, id, "exit\n") && !n2t_client_flush(v, 1000));
     int status;
@@ -2345,6 +2604,7 @@ static void help_test(const char *binary)
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(strstr(buf, "--copy-on-select") && strstr(buf, "--no-copy-on-select"));
+    assert(strstr(buf, "--publish-cwd"));
     assert(strstr(buf, "--connect") && strstr(buf, "--shell") && strstr(buf, "--cell-h"));
 }
 
@@ -2383,6 +2643,7 @@ int main(int argc, char **argv)
     scroll_report_test();
     capture_test();
     interrupt_test();
+    pointer_owner_test();
     repeat_test();
     keyboard_test();
     mode_test();
@@ -2395,8 +2656,11 @@ int main(int argc, char **argv)
     held_slave_test();
 #ifdef __linux__
     foreground_test();
+    group_cleanup_test(true);
+    group_cleanup_test(false);
     const char *binary = argc > 1 ? argv[1] : "build/n2t-term";
     clipboard_test(binary, NULL, NULL, true);
+    clipboard_test(binary, NULL, "--publish-cwd", true);
     clipboard_test(binary, "false", NULL, false);
     clipboard_test(binary, "0", NULL, false);
     clipboard_test(binary, "0", "--copy-on-select", true);

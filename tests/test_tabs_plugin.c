@@ -983,9 +983,8 @@ static n2t_desktop_scene overview_input(n2t_client *output, const char *actions)
     return scene;
 }
 
-static void overview(n2t_client *output, const char *actions)
+static void close_overview(n2t_client *output, n2t_desktop_scene scene)
 {
-    n2t_desktop_scene scene = overview_input(output, actions);
     key(output, scene, 41);
     expect("cancel");
     do {
@@ -1263,7 +1262,7 @@ static void live(char *path, char *picker)
     if (picker) {
         start_plugin(picker, manager[5], ui[5], state, "overview");
         /* No prompt frame is acknowledged before y. The writer must survive. */
-        overview(output, "xyNhL5Hd");
+        close_overview(output, overview_input(output, "xyNhL5Hd"));
         tabs_checkpoint saved;
         assert(pread(state, &saved, sizeof saved, 0) == sizeof saved);
         assert(saved.count == 2 && tabs_same(saved.active, a));
@@ -1281,7 +1280,18 @@ static void live(char *path, char *picker)
         assert(pwrite(state, &saved, sizeof saved, 0) == sizeof saved);
         start_plugin(picker, manager[6], ui[6], state, "overview");
         /* Move b through group 7 into this window, then reorder across F5. */
-        overview(output, "jjKKJKL5p");
+        n2t_desktop_scene scene = overview_input(output, "jjKKJKL5py");
+        /* Even with a writer, unpin must ignore Yes until the prompt frame is acknowledged. */
+        wait_label(output, "Unpin session");
+        verify(b, "test.foo", true, 1, 1);
+        /* A snapshot for another session must preserve the attached writer's prompt. */
+        assert(!n2t_client_session_rename(admin, &(n2t_session_rename){
+            ++request, c.session, {c.launch, 16}, {"other", 5}}));
+        next(admin, N2T_OP_SESSION_RESULT);
+        wait_label(output, "Unpin session");
+        key(output, scene, 28);
+        wait_label(output, "This window");
+        close_overview(output, scene);
         assert(pread(state, &saved, sizeof saved, 0) == sizeof saved);
         assert(saved.count == 3 && tabs_same(saved.active, a));
         assert(tabs_same(saved.members[0].id, a) && tabs_same(saved.members[1].id, b));
@@ -1289,6 +1299,9 @@ static void live(char *path, char *picker)
         assert(tabs_same(saved.members[2].id, c) && saved.members[2].group == 7);
         verify(b, "test.foo", false, 1, 1);
         /* Restore the loose guest used by the tab movement tests below. */
+        assert(!n2t_client_session_rename(admin, &(n2t_session_rename){
+            ++request, c.session, {c.launch, 16}, {"guest", 5}}));
+        next(admin, N2T_OP_SESSION_RESULT);
         saved.members[2].group = TABS_LOOSE;
         assert(pwrite(state, &saved, sizeof saved, 0) == sizeof saved);
     }
@@ -1415,7 +1428,11 @@ static void live(char *path, char *picker)
         finish(false);
         assert(!unsetenv("N2T_TABS_RESTORING"));
         start(path, manager[12], ui[12], state);
+        tab_command("open", stale, false);
+        tab_command("spectate", stale, false);
         tab_command("switch", stale, false);
+        tab_command("open", a, true);
+        cmd("desktop.tab.detach", true);
         expect("empty");
         finish(false);
         assert(!unsetenv("N2T_TABS_EXIT_ON_EMPTY"));
@@ -1452,6 +1469,15 @@ static void live(char *path, char *picker)
         assert(pread(state, &original, sizeof original, 0) == sizeof original);
         assert(tabs_same(original.active, guest) && tabs_same(original.members[0].id, guest) &&
                tabs_same(original.members[1].id, a) && original.members[2].group == 3);
+        /* Closing the last spectator now ends its session, so rollback cannot reacquire it. */
+        assert(!n2t_client_session_set_persist(admin, &(n2t_session_set_persist){
+            ++request, guest.session, {guest.launch, 16}, N2T_PERSIST_ACTION_UNPIN}));
+        next(admin, N2T_OP_SESSION_RESULT);
+        tab_command("switch", target, false);
+        verify(guest, NULL, false, 0, 0);
+        assert(pread(state, &original, sizeof original, 0) == sizeof original);
+        assert(tabs_same(original.active, a) && tabs_same(original.members[0].id, a) &&
+               !original.members[0].group);
         cmd("close", true);
         finish(false);
     }

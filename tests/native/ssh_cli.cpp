@@ -184,6 +184,7 @@ void ssh_loss_test()
 #endif
 }
 
+#ifndef N2T_SMOKE_CONNECT
 void ssh_tests()
 {
     test("remote CLI", [] {
@@ -404,7 +405,6 @@ exec cat
             auto before = attempts();
             int bridge = std::stoi(read_file(f.remote / "bridge.pid"));
             CHECK(bridge > 1 && kill(bridge, SIGTERM) == 0);
-            // SDL may keep the last frame visible throughout recovery.
             wait_for([&] { return attempts() > before; }, "display reconnect");
         };
         focus(w);
@@ -422,7 +422,12 @@ exec cat
         wm_request(w);
         CHECK(writer.wait() == 0);
         auto [reader, other] = f.open({"attach", row["id"].asString(), "--read-only"});
+        wait_for([] { return pixels(orange) > 100; }, "initial reader frame");
+        write_file(f.cwd / "offline");
         drop();
+        wait_for([] { return pixels(orange) == 0 && pixels(0xd4be98) > 100; },
+                 "reader reconnect screen");
+        fs::remove(f.cwd / "offline");
         wait_for([&] { return f.sessions() == Rows{row} && pixels(orange) > 100; }, "reader replay");
         CHECK(only_window() == other && f.single() == row);
         focus(other);
@@ -587,4 +592,5 @@ exec cat
         CHECK(viewer.wait(10) == 0 && f.single() == changed(row, 0));
     });
 }
+#endif
 } // namespace smoke

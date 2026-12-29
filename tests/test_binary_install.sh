@@ -2,9 +2,10 @@
 # Offline Linux integration test for the self-extracting release launcher.
 # N2T_TEST_VIDEO=1 N2T_TEST_SSH=1 adds a private, pipe-connected OpenSSH server.
 set -euo pipefail
+tmp_root=$(CDPATH= cd -P -- "${TMPDIR:-$HOME}" && pwd -P)
 cd "$(dirname "$0")/.."
 umask 077
-root=$(mktemp -d "${TMPDIR:-$HOME}/n2t-binary.XXXXXXXX")
+root=$(mktemp -d "$tmp_root/n2t-binary.XXXXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 unset N2T_GHOSTTY_BUNDLE TAR_OPTIONS
@@ -375,8 +376,10 @@ shared=$root/shared/private
 [[ $("${host[@]}" XDG_CACHE_HOME="$shared" "$launcher" --help 2>"$root/error") == "v3 n2t 1 --help" ]]
 grep -Fq "bundled plugins reject writable ancestor $root/shared. Set XDG_CACHE_HOME" "$root/error"
 chmod -t "$root/shared"
-if "${host[@]}" XDG_CACHE_HOME="$shared" "$launcher" --help 2>"$root/error"; then exit 1; fi
-grep -Fq "writable cache directory: $root/shared" "$root/error"
+for source in 0 1; do
+    if "${host[@]}" XDG_CACHE_HOME="$shared" N2T_FROM_SOURCE="$source" "$launcher" --help 2>"$root/error"; then exit 1; fi
+    grep -Fq "writable cache directory: $root/shared" "$root/error"
+done
 echo 'PASS sticky cache warning and unsafe cache rejection'
 
 mkdir "$root/private"

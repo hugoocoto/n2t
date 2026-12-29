@@ -2,6 +2,8 @@ local p=dofile("tests/smoke_common.lua")
 local socket=require("socket")
 local path=tmp.."/test.sock"
 
+local function quote(s) return "'"..s:gsub("'", "'\\''").."'" end
+
 local function frame(v,expected)
     local found=false
     while true do
@@ -25,9 +27,10 @@ local function draws(data,fn)
 end
 
 -- Split draw lists accumulate until commit. Keep the last credit outstanding.
-local function cells(v)
+local function cells(v,deadline)
     local grid={}
     while true do
+        assert(socket.gettime()<deadline,"timed out waiting for frame commit")
         local kind,m,id=receive(v)
         if kind=="draw_list" then
             draws(m.commands,function(name,op)
@@ -52,9 +55,10 @@ local function row(grid,y,width)
 end
 
 local function editor(v,id)
+    local deadline=socket.gettime()+5
     v:send("text_input",id,"ihello")
     while true do
-        local target,seq,grid=cells(v)
+        local target,seq,grid=cells(v,deadline)
         assert(target==id)
         v:send("frame_ack",id,seq,1)
         if row(grid,0,5)=="hello" then
@@ -69,7 +73,7 @@ end
 local function screen(v,lines,replay)
     local deadline=socket.gettime()+5
     repeat
-        local target,seq,grid=cells(v)
+        local target,seq,grid=cells(v,deadline)
         local match=true
         for i,text in ipairs(lines) do
             local actual=row(grid,i-1,40)
@@ -295,14 +299,14 @@ while IFS= read -r line; do
     fi
 done
 ]=])
-assert(os.execute("chmod 700 "..shell))
+assert(os.execute("chmod 700 -- "..quote(shell)))
 exercise("term","draw_list","--shell",shell,"--cwd",tmp,"--width","400","--height","200","--cell-w","10","--cell-h","20")
 local pdf=tmp.."/paper.pdf"
 write(pdf,assert(read(build.."/docs/n2t-paper.pdf")))
 exercise("pdf","prompt",pdf)
 exercise("pdf","raster_tile",pdf)
 local folder=tmp.."/files"
-assert(os.execute("mkdir -p "..folder.."/empty "..folder.."/preview"))
+assert(os.execute("mkdir -p -- "..quote(folder.."/empty").." "..quote(folder.."/preview")))
 local image=folder.."/preview/sample.ppm"
 write(image,"P6\n1 1\n255\n\x11\x55\x77")
 exercise("image","prompt",image)
@@ -315,7 +319,7 @@ exercise("lua","draw_list")
 if os.execute("command -v nvim >/dev/null") then
     local clean=tmp.."/clean-editor"
     write(clean,'#!/bin/sh\nexec nvim --clean -i NONE "$@"\n')
-    assert(os.execute("chmod 700 "..clean))
+    assert(os.execute("chmod 700 -- "..quote(clean)))
     exercise("nvim","draw_list","--nvim",clean,"--width","400","--height","240")
 end
 finish(srv)

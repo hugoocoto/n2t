@@ -4,14 +4,15 @@ umask 077
 root=$(mktemp -d "$HOME/.n2t-video-XXXXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
-export HOME=$root XDG_CACHE_HOME=$root/cache
+export HOME=$root XDG_CACHE_HOME=$root/cache XDG_DATA_HOME=$root/data
 unset N2T_BINARY_DIR N2T_EMBED_BINARIES N2T_GHOSTTY_BUNDLE
 unset N2T_VIDEO_DECODER N2T_NVENC_RGB
-bash tools/dist.sh package "$root/pkg"
-launcher=$root/pkg/n2t
 cache=$XDG_CACHE_HOME/n2t
 user=$cache/video-v1/n2t-video
 release=$cache/bin/release
+export N2T_PLUGIN_PATH=$release/plugins
+bash tools/dist.sh package "$root/pkg"
+launcher=$root/pkg/n2t
 mkdir -p "$release/plugins"
 cp "$1" "$release/n2t-server"
 cp "$1" "$release/plugins/n2t-sdl"
@@ -20,8 +21,11 @@ cd "$root"
 
 # Discovery starts at /proc/self/exe, independently of the app catalog.
 probe() {
-    [[ $("$release/n2t-server" --check-video) == "$1" ]]
-    [[ $("$release/plugins/n2t-sdl" --check-video) == "$1" ]]
+    local output
+    output=$("$release/n2t-server" --check-video) || return
+    [[ $output == "$1" ]] || return
+    output=$("$release/plugins/n2t-sdl" --check-video) || return
+    [[ $output == "$1" ]] || return
     local expected=false
     if [[ $1 == working ]]; then expected=true; fi
     "$release/n2t-server" capabilities --json | jq -e --argjson ok "$expected" \

@@ -1,11 +1,12 @@
-#include "../examples/layout/layout_tree.h"
+#define main layout_main
+#include "../examples/layout/main.c"
+#undef main
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef n2t_layout_node Node;
-typedef n2t_layout_placement Placement;
 
 static Node *parse(const char *src)
 {
@@ -143,6 +144,90 @@ static void mutations(void)
     n2t_layout_free(n);
 }
 
+static n2t_bytes receive(n2t_client *c, uint16_t op, uint32_t target)
+{
+    n2t_header h;
+    const uint8_t *data;
+    size_t len;
+    int fd;
+    assert(n2t_client_step(c, 1000) == 1);
+    assert(n2t_client_poll_frame(c, &h, &data, &len, &fd) == 1 && fd == -1);
+    assert(h.opcode == op && h.target_id == target);
+    return (n2t_bytes){data, len};
+}
+
+static void deliver(App *a, int fd, uint16_t op, uint32_t target, uint8_t *data, int len)
+{
+    n2t_header h = {len, op, 0, target};
+    uint8_t header[N2T_HEADER_SIZE];
+    assert(len > 0 && n2t_encode_header(header, sizeof header, &h) == N2T_HEADER_SIZE);
+    assert(write(fd, header, sizeof header) == N2T_HEADER_SIZE && write(fd, data, len) == len);
+    n2t_bytes body = receive(a->client, op, target);
+    assert(!handle(a, h, body.data, body.len) && !n2t_client_flush(a->client, 1000));
+}
+
+static void expect_embed(n2t_client *peer, uint32_t child, int x, unsigned width)
+{
+    n2t_bytes b = receive(peer, N2T_OP_COMPOSE_EMBED, 10);
+    n2t_compose_embed e;
+    assert(n2t_decode_compose_embed(&e, b.data, b.len) == (int)b.len);
+    assert(e.child_id == child && e.x == x && !e.y && e.w == width && e.h == 300);
+}
+
+static void pong(App *a, n2t_client *peer, uint32_t nonce)
+{
+    n2t_bytes b = receive(peer, N2T_OP_PING, 0);
+    n2t_ping ping;
+    assert(n2t_decode_ping(&ping, b.data, b.len) == (int)b.len && ping.nonce == nonce);
+    uint8_t buf[8];
+    deliver(a, n2t_client_write_fd(peer), N2T_OP_PONG, 0, buf,
+            n2t_encode_pong(buf, sizeof buf, &(n2t_pong){nonce}));
+}
+
+static void split_rollback(void)
+{
+    int up[2], down[2];
+    assert(!pipe(up) && !pipe(down));
+    App a = {.client = n2t_client_from_transport(n2t_transport_stdio_open(down[0], up[1])),
+             .session = 1, .surface = 10, .w = 400, .h = 300, .root = parse("(leaf 1 0)")};
+    n2t_client *peer = n2t_client_from_transport(n2t_transport_stdio_open(up[0], down[1]));
+    assert(peer && a.client && !n2t_draw_builder_init(&a.draw));
+    assert(!refresh(&a) && !n2t_client_flush(a.client, 1000));
+    expect_embed(peer, 1, 0, 400);
+    receive(peer, N2T_OP_DRAW_LIST, 10);
+    receive(peer, N2T_OP_FRAME_COMMIT, 10);
+
+    uint8_t buf[64];
+    for (unsigned child = 2; child <= 3; child++) {
+        bool missing = child == 2;
+        n2t_bytes payload = {(const uint8_t *)(missing ? "h 2" : "h 3"), 3};
+        n2t_event_publish split = {{"layout.split", 12}, payload};
+        deliver(&a, down[1], N2T_OP_EVENT_PUBLISH, 1, buf,
+                n2t_encode_event_publish(buf, sizeof buf, &split));
+        pong(&a, peer, 0);
+        expect_embed(peer, child, 200, 200);
+        if (missing) {
+            n2t_error denied = {-EACCES, N2T_OP_COMPOSE_EMBED, {"", 0}};
+            deliver(&a, down[1], N2T_OP_ERROR, 0, buf, n2t_encode_error(buf, sizeof buf, &denied));
+        }
+        pong(&a, peer, child);
+        if (missing) {
+            assert(a.count == 1 && a.focus == 1);
+            check(a.previous[0], 1, 0, 0, 400, 300, 0, true);
+        } else {
+            expect_embed(peer, 1, 0, 200);
+            assert(a.count == 2);
+            check(a.previous[1], 3, 200, 0, 200, 300, 0, true);
+        }
+        receive(peer, N2T_OP_DRAW_LIST, 10);
+        receive(peer, N2T_OP_FRAME_COMMIT, 10);
+    }
+    n2t_client_destroy(peer);
+    n2t_client_destroy(a.client);
+    n2t_draw_builder_free(&a.draw);
+    n2t_layout_free(a.root);
+}
+
 static void chrome(void)
 {
     Node *n = parse("(hsplit .5 (leaf 1) (tabs (leaf 2 \"two words\") (leaf 3)))");
@@ -208,6 +293,7 @@ int main(void)
     parser();
     geometry();
     mutations();
+    split_rollback();
     assert(!setenv("N2T_TERM_CELL_W", "8", 1));
     assert(!setenv("N2T_TERM_CELL_H", "17", 1));
     chrome();

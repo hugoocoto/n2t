@@ -72,4 +72,5 @@ assert(vim.deep_equal(yanks, {{'s', ''}}), vim.inspect(yanks))
 assert(vim.fn.getreg('+') == 'first\n')
 LUA
 env -i HOME="$root" TMPDIR="${TMPDIR:-$HOME}" XDG_RUNTIME_DIR="$root" PATH="$root:/usr/bin:/bin" \
-    WAYLAND_DISPLAY=mock N2T_SURFACE_ID=1 "$(command -v nvim)" --headless -u NONE -i NONE -l "$root/test.lua"
+    APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN-1}" WAYLAND_DISPLAY=mock N2T_SURFACE_ID=1 \
+    "$(command -v nvim)" --headless -u NONE -i NONE -l "$root/test.lua"

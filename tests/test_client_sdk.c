@@ -523,6 +523,13 @@ static void input(n2t_client *plugin, n2t_client *viewer, uint32_t id)
     n2t_key_event key = {4, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS};
     n2t_pointer_event pointer = {4, 5, 1, N2T_POINTER_ACTION_PRESS, 0};
     n2t_scroll_event scroll = {1, -2, N2T_MODIFIER_SHIFT};
+    n2t_cursor_presence presence = {.client_id = n2t_client_get_info(viewer)->client_id,
+                                    .x = pointer.x, .y = pointer.y, .visible = 1};
+    CHECK(n2t_client_send_cursor_presence(viewer, id, &presence) == -ENOTSUP);
+    CHECK(n2t_client_send_cursor_presence(NULL, id, &presence) == -EINVAL);
+    CHECK(n2t_client_send_cursor_presence(viewer, 0, &presence) == -EINVAL);
+    CHECK(n2t_client_send_cursor_presence(viewer, id, NULL) == -EINVAL);
+    CHECK(!n2t_client_want_write(viewer));
     CHECK(n2t_client_send_focus(viewer, id, true) == 0);
     CHECK(n2t_client_send_key(viewer, id, &key) == 0);
     CHECK(n2t_client_send_text(viewer, id, "café") == 0);
@@ -778,8 +785,8 @@ static void test_draw_zstd(void)
     for (unsigned draws = 0; draws <= 3; ++draws)
         check_draw_frames(draws, DRAW_CAPS | N2T_CAP_ZSTD_PREFIX, packed, n + 4, raw, -EPROTO);
     check_draw_zstd(DRAW_CAPS ^ N2T_CAP_DRAW_ZSTD, packed, n + 4, raw, -EPROTO);
-    check_draw_zstd(DRAW_CAPS ^ N2T_CAP_DRAW_LIST, packed, n + 4, raw, -EPROTO);
-    check_draw_zstd(DRAW_CAPS ^ N2T_CAP_ZSTD, packed, n + 4, raw, -EPROTO);
+    check_draw_zstd(N2T_CAP_ZSTD, packed, n + 4, raw, -EPROTO);
+    check_draw_zstd(N2T_CAP_DRAW_LIST, packed, n + 4, raw, -EPROTO);
     check_draw_zstd(DRAW_CAPS, packed, n + 4, (n2t_bytes){NULL, 10}, -EMSGSIZE);
     check_draw_zstd(DRAW_CAPS, packed, 3, raw, -EPROTO);
     check_draw_zstd(DRAW_CAPS, packed, n + 3, raw, -EPROTO);
@@ -1052,8 +1059,8 @@ int __wrap_poll(struct pollfd *fds, nfds_t count, int ms)
     if (interruptions_left) {
         /* First interrupt immediately, then model a handler returning
          * after the original wait budget expires. */
-        CHECK(count == 2 && ms > 0);
-        if (!--interruptions_left) CHECK(__real_poll(fds, count, ms) == 0);
+        CHECK(interruptions_left > 1 && count == 2 && ms > 0);
+        if (--interruptions_left == 1) CHECK(__real_poll(fds, count, ms) == 0);
         errno = EINTR;
         return -1;
     }
@@ -1170,16 +1177,19 @@ static void test_step_blocked_output(void)
     CHECK(c && peer);
 
 #ifdef N2T_TEST_PARTIAL_IO
-    interruptions_left = 2;
+    /* Leave the wrapper armed after both interruptions to reject another wait. */
+    interruptions_left = 3;
     int step = n2t_client_step(c, 20);
-    CHECK(!interruptions_left);
+    CHECK(interruptions_left == 1);
+    interruptions_left = 0;
 #endif
     fill_pipe(a);
     CHECK(n2t_client_send_text(c, 1, "reply") == 0);
 #ifdef N2T_TEST_PARTIAL_IO
-    interruptions_left = 2;
+    interruptions_left = 3;
     int flush = n2t_client_flush(c, 20);
-    CHECK(!interruptions_left);
+    CHECK(interruptions_left == 1);
+    interruptions_left = 0;
     printf("interrupted deadline step=%d flush=%d\n", step, flush);
     CHECK(step == 0 && flush == -EAGAIN);
 #endif
@@ -1232,8 +1242,8 @@ static void test_step_half_close(bool blocked)
     CHECK(close(up[0]) == 0);
 }
 
-/* A final diagnostic can arrive while a request is still queued. Unix
- * streams need separate reads for its header and body. */
+/* A final diagnostic and reply can arrive while a request is still queued.
+ * Unix streams need separate reads for each header and body. */
 static void test_step_final_error(bool local, bool truncated)
 {
     n2t_transport *a, *b;
@@ -1255,6 +1265,13 @@ static void test_step_final_error(bool local, bool truncated)
     n2t_header h = {(uint32_t)n, N2T_OP_ERROR, 0, 0};
     CHECK(n2t_encode_header(bytes, sizeof bytes, &h) == N2T_HEADER_SIZE);
     size_t len = N2T_HEADER_SIZE + n - truncated;
+    if (!truncated) {
+        h = (n2t_header){8, N2T_OP_PONG, 0, 0};
+        CHECK(n2t_encode_header(bytes + len, sizeof bytes - len, &h) == N2T_HEADER_SIZE);
+        len += N2T_HEADER_SIZE;
+        CHECK(n2t_encode_pong(bytes + len, sizeof bytes - len, &(n2t_pong){42}) == 8);
+        len += 8;
+    }
     CHECK(n2t_transport_write(b, bytes, len) == (ssize_t)len);
     /* With the last byte missing, leave input open but never send more. */
     int hold = truncated ? dup(n2t_transport_get_write_fd(b)) : -1;
@@ -1273,8 +1290,10 @@ static void test_step_final_error(bool local, bool truncated)
         CHECK(n2t_decode_error(&msg, body, len) == (int)len);
         CHECK(msg.code == -EACCES && STRING_EQ(msg.message, "read only"));
         CHECK(n2t_client_want_write(c));
-        if (local) CHECK(n2t_client_step(c, 0) == -EPIPE);
-        else CHECK(n2t_client_flush(c, 0) == -EPIPE);
+        CHECK(n2t_client_flush(c, 0) == -EPIPE);
+        READ(c, PONG, 0, pong, pong);
+        CHECK(pong.nonce == 42);
+        CHECK(n2t_client_step(c, 0) == -EPIPE);
     }
     n2t_client_destroy(c);
 }
@@ -1530,8 +1549,10 @@ static void test_gpu_link(void)
     n2t_gpu_frame frame = {.base_sequence = 1, .sequence = 1, .width = 1, .height = 1, .stride = 4};
     CHECK(slot >= 0 && !n2t_gpu_send(src, &frame, slot));
     n2t_gpu_frame received = {0};
-    CHECK(n2t_gpu_receive(dst, &received, &fd) == 1 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
-    close(fd);
+    CHECK(n2t_gpu_receive(dst, &received, &fd) == 1);
+    int flags = fcntl(fd, F_GETFD);
+    CHECK(flags >= 0 && (flags & FD_CLOEXEC));
+    CHECK(close(fd) == 0);
     CHECK(!n2t_gpu_release(dst, frame.sequence) && n2t_gpu_released(src, 1) == 1);
     n2t_gpu_frame invalid[] = {frame, frame, frame, frame};
     invalid[1].sequence = 3;
@@ -1657,7 +1678,8 @@ static void test_shm_replay(void)
                 CHECK(d.buffer_id == a.buffer_id && d.sequence == seq &&
                       !d.x && !d.y && d.w == W && d.h == H);
                 buffers[seq] = a.buffer_id;
-                if (seq > 1) CHECK(a.buffer_id != buffers[1]);
+                if (seq == 2) CHECK(a.buffer_id != buffers[1]);
+                if (seq == 4) CHECK(a.buffer_id != buffers[2]);
             } else
 #endif
             {

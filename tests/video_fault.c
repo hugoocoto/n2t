@@ -23,6 +23,6 @@ int __wrap_avcodec_send_packet(AVCodecContext *ctx, const AVPacket *pkt)
         return AVERROR_EXTERNAL;
     }
     int rc = __real_avcodec_send_packet(ctx, pkt);
-    if (!rc) ++n;
+    if (!rc && ctx->hw_device_ctx) ++n;
     return rc;
 }

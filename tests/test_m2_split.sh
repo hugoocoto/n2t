@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-D=$HOME/.n2t-m23-test
-mkdir "$D"
+D=$(mktemp -d "$HOME/.n2t-m23-test.XXXXXXXX")
+export XDG_STATE_HOME=$D/state
 server=$D/server
 client=$D/client
 cleanup() {
@@ -34,6 +34,8 @@ cat >"$D/pkg-config" <<'EOF'
 #!/bin/bash
 echo "$*" >>"$TMPDIR/queries"
 case "${*,,}" in
+    # Make probes optional desktop features even for core builds.
+    "--exists x11 "*) exit 1 ;;
     *sdl3*|*x11*|*xtst*|*cairo*|*poppler-glib*|*libpng*|*fontconfig*)
         echo "$*" >>"$TMPDIR/denied"
         exit 1 ;;

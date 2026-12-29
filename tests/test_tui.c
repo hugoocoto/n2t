@@ -94,6 +94,56 @@ static char *capture(viewer *v, unsigned seq)
     return text;
 }
 
+static void check_session_attach(viewer *v, n2t_bytes rows, uint32_t expected)
+{
+    assert(!select_session(v, rows) && v->session == expected);
+    assert(!n2t_client_flush(v->client, 0) && n2t_client_step(v->client, 1000) == 1);
+    n2t_header h;
+    const uint8_t *p;
+    size_t len;
+    int fd;
+    assert(n2t_client_poll_frame(v->client, &h, &p, &len, &fd) == 1 && fd == -1);
+    assert(h.opcode == N2T_OP_SESSION_ATTACH && h.target_id == expected);
+}
+
+static void test_session_id(void)
+{
+    assert(!unsetenv("N2T_VIEW_SESSION_ID"));
+    int loop[2];
+    assert(!pipe(loop));
+    viewer v = {.client = n2t_client_from_transport(n2t_transport_stdio_open(loop[0], loop[1])),
+                .name = "7"};
+    n2t_session_info sessions[] = {{9, {"7", 1}, 0}, {7, {"work", 4}, 0}};
+    uint8_t bytes[64];
+    for (int i = 0; i < 2; i++) {
+        int n = n2t_encode_session_info(bytes, sizeof bytes, &sessions[i]);
+        assert(n > 0);
+        if (!i) check_session_attach(&v, (n2t_bytes){bytes, n}, 9);
+        int m = n2t_encode_session_info(bytes + n, sizeof bytes - n, &sessions[1 - i]);
+        assert(m > 0);
+        check_session_attach(&v, (n2t_bytes){bytes, n + m}, 7);
+    }
+    v.name = "missing";
+    assert(select_session(&v, (n2t_bytes){0}) == -ENOENT);
+    v.name = "work";
+    sessions[0].name = sessions[1].name;
+    for (int i = 0; i < 2; ++i) {
+        int n = n2t_encode_session_info(bytes, sizeof bytes, &sessions[i]);
+        assert(n > 0);
+        int m = n2t_encode_session_info(bytes + n, sizeof bytes - n, &sessions[1 - i]);
+        assert(m > 0);
+        check_session_attach(&v, (n2t_bytes){bytes, n}, sessions[i].session_id);
+        assert(select_session(&v, (n2t_bytes){bytes, n + m}) == -EINVAL);
+        assert(!setenv("N2T_VIEW_SESSION_ID", "7", 1));
+        check_session_attach(&v, (n2t_bytes){bytes, n + m}, 7);
+        assert(!setenv("N2T_VIEW_SESSION_ID", "8", 1));
+        assert(select_session(&v, (n2t_bytes){bytes, n}) == -ENOENT);
+        assert(!n2t_client_flush(v.client, 0) && !n2t_client_step(v.client, 0));
+        assert(!unsetenv("N2T_VIEW_SESSION_ID"));
+    }
+    n2t_client_destroy(v.client);
+}
+
 static void test_draw(void)
 {
     int loop[2];
@@ -112,15 +162,19 @@ static void test_draw(void)
     char *text = capture(&v, 1);
     assert(writable(&v) && strstr(text, "\033[1;1H\033[?25h"));
     free(text);
-    assert(!forward(&v, (input){.text = "a"}));
-    assert(!n2t_client_flush(v.client, 3000));
+    char keys[] = "a\033[\035b";
+    size_t used = sizeof keys - 1;
+    assert(forward_input(&v, keys, &used, false) == 1 && !n2t_client_want_write(v.client));
     receive(v.client, N2T_OP_FOCUS_EVENT);
     n2t_bytes data = receive(v.client, N2T_OP_RESIZE_EVENT);
     n2t_resize_event r;
     assert(n2t_decode_resize_event(&r, data.data, data.len) == (int)data.len);
     assert(r.width == 80u * metrics.cw && r.height == 24u * metrics.ch);
     receive(v.client, N2T_OP_FRAME_ACK);
-    receive(v.client, N2T_OP_TEXT_INPUT);
+    data = receive(v.client, N2T_OP_TEXT_INPUT);
+    n2t_text_input t;
+    assert(n2t_decode_text_input(&t, data.data, data.len) == (int)data.len);
+    assert(t.text.len == 1 && t.text.data[0] == 'a' && !n2t_client_step(v.client, 0));
     uint8_t bytes[128];
     n2t_cell c = {2, 1, 0x112233ff, 0x445566ff,
                   N2T_CELL_STYLE_BOLD | N2T_CELL_STYLE_ITALIC | N2T_CELL_STYLE_UNDERLINE,
@@ -200,6 +254,23 @@ static void test_draw(void)
     text = capture(&v, 7);
     assert(!writable(&v) && strstr(text, "Graphical surface"));
     free(text);
+    const struct {
+        uint32_t color;
+        bool raster, supported;
+    } clears[] = {{0, false, false}, {0x01020380, false, false},
+                  {0x010203ff, false, true}, {0x010203ff, true, false}};
+    for (size_t i = 0; i < sizeof clears / sizeof *clears; i++) {
+        if (clears[i].raster)
+            assert(!dispatch(&v, (n2t_header){.opcode = N2T_OP_RASTER_TILE, .target_id = v.surface},
+                             NULL, 0, NULL));
+        assert(!n2t_draw_builder_line(&b, &(n2t_draw_line){10, 10, 100, 10, 2, 0xffffffff}));
+        assert(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){clears[i].color}));
+        assert(!n2t_draw_builder_cell_grid_delta(&b, &delta));
+        stage(&v, &b);
+        text = capture(&v, 8 + i);
+        assert(writable(&v) == clears[i].supported && !!strstr(text, "é") == clears[i].supported);
+        free(text);
+    }
     /* Single byte invalid UTF-8 and raw 8 bit C1 controls must sanitize to '?'. */
     const n2t_string unsafe[] = {
         {"\x9b", 1}, {"\x9d", 1}, {"\x80", 1}, {"\xff", 1}, {"\xc2\x9b", 2},
@@ -256,10 +327,6 @@ static void test_graphics(void)
     assert(!dispatch(&v, h, data.data, data.len, NULL) && !writable(&v));
     assert(!n2t_client_want_write(v.client));
     receive(v.client, N2T_OP_SURFACE_TITLE);
-    char *text = NULL;
-    size_t size;
-    FILE *out = open_memstream(&text, &size);
-    assert(out);
     h.opcode = N2T_OP_FRAME_COMMIT;
     /* Both snapshot and live replay must omit pixels but keep credit flowing. */
     for (int seq = 1; seq <= 2; ++seq) {
@@ -269,16 +336,27 @@ static void test_graphics(void)
             assert(!n2t_client_flush(owner, 3000));
         }
         data = receive(v.client, h.opcode);
+        n2t_frame_commit commit;
+        assert(n2t_decode_frame_commit(&commit, data.data, data.len) == (int)data.len);
+        assert(commit.sequence == (uint64_t)seq);
+        char *text = NULL;
+        size_t size;
+        FILE *out = open_memstream(&text, &size);
+        assert(out);
         assert(!dispatch(&v, h, data.data, data.len, out));
-        assert(!v.screen.supported && strstr(text, "\033[12;18H\033[1;7mGraphical surface"));
+        assert(!fclose(out));
+        if (seq == 1)
+            assert(size && strstr(text, "\033[12;18H\033[1;7mGraphical surface"));
+        else
+            assert(!size);
+        assert(!v.screen.supported);
+        free(text);
         assert(!n2t_client_session_list(v.client));
         receive(v.client, N2T_OP_SESSION_LIST_REPLY);
         assert(!resize(&v) && !focus(&v) && !n2t_client_want_write(v.client));
     }
     assert(!n2t_client_session_list(owner));
     receive(owner, N2T_OP_SESSION_LIST_REPLY);
-    assert(!fclose(out));
-    free(text);
     free(v.screen.cells);
     n2t_server_stop(server);
     assert(!pthread_join(thread, NULL));
@@ -290,6 +368,7 @@ static void test_graphics(void)
 int main(void)
 {
     test_input();
+    test_session_id();
     test_draw();
     test_graphics();
     puts("PASS TUI input, truecolor grid, cursor, graphical placeholder and draw-only replay");

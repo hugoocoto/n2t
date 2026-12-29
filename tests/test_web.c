@@ -11,6 +11,8 @@ static void test_initial_url(void)
         {"example.com", "https://example.com"},
         {"localhost:8443/a?next=http://host#b", "https://localhost:8443/a?next=http://host#b"},
         {"[::1]:443/", "https://[::1]:443/"},
+        {"https://me:pw@[::1]:8443/", "https://me:pw@[::1]:8443/"},
+        {"http://me@host/a?x=@:80", "http://me@host/a?x=@:80"},
         {"http://example.com/", "http://example.com/"},
         {"https://example.com/a", "https://example.com/a"},
         {"HTTP://Example.com", "HTTP://Example.com"},
@@ -22,11 +24,44 @@ static void test_initial_url(void)
     }
     const char *invalid[] = {
         "", "--unknown", "/path", "bad host", "https://", "http:///path",
+        "https://:443", "http://:80/host", "http://user@/host", "https://user:pw@:443",
+        "http://@?host", "http://[]:80", "https://[::1/path]", "https://user@#host",
         "ftp://example.com", "file:///tmp", "javascript:alert(1)", "host:bad",
     };
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++)
         assert(!initial_url(invalid[i]));
     assert(!web_http_url("example.com"));
+}
+
+static void test_prompt_size(void)
+{
+    n2t_draw_builder draw, expected;
+    assert(!n2t_draw_builder_init(&draw) && !n2t_draw_builder_init(&expected));
+    web.frame.width = 960;
+    web.frame.height = 640;
+    const char *value = "https://example.com/é猫a";
+    strcpy(web.prompt.value, value);
+    assert(!draw_prompt(&draw, N2T_MAX_PAYLOAD_LEN));
+    size_t full = draw.buf.len;
+    assert(!draw_prompt(&draw, full) && draw.buf.len == full);
+
+    for (int i = 0; i < 2; i++) {
+        web.prompt_error = i ? "Invalid URL" : NULL;
+        n2t_prompt tail = {.value = "猫a"};
+        assert(!n2t_prompt_draw(&tail, &expected, web.frame.width, web.frame.height,
+                                NULL, web.prompt_error));
+        size_t limit = expected.buf.len;
+        assert(!draw_prompt(&draw, limit + 1) && draw.buf.len == limit);
+        assert(!memcmp(draw.buf.data, expected.buf.data, limit));
+        assert(!draw_prompt(&draw, limit - 3) && draw.buf.len == limit - 3);
+        assert(draw_prompt(&draw, limit - 4) == -EMSGSIZE);
+        assert(!strcmp(web.prompt.value, value));
+        web.frame.width = 800;
+    }
+    web.prompt_error = NULL;
+    web.prompt.value[0] = 0;
+    n2t_draw_builder_free(&expected);
+    n2t_draw_builder_free(&draw);
 }
 
 static void expect_regions(const web_frame *frame, const web_rect *expected, size_t count)
@@ -282,6 +317,20 @@ static void test_input(void)
     web.surface = 42;
     web.frame.width = 800;
     web.frame.height = 600;
+    FEED(TEXT_INPUT, text_input, {"a", 1});
+    for (int hide = 0; hide < 2; ++hide) {
+        if (hide) FEED(VISIBILITY_EVENT, visibility_event, 0);
+        else FEED(FOCUS_EVENT, focus_event, 0);
+        FEED(TEXT_INPUT, text_input, {"x", 1});
+        FEED(KEY_EVENT, key_event, 40, 0, N2T_KEY_ACTION_PRESS);
+        FEED(KEY_EVENT, key_event, 41, 0, N2T_KEY_ACTION_PRESS);
+        assert(!web.url && !stopping && !web.prompt_error && !strcmp(web.prompt.value, hide ? "ab" : "a"));
+        if (hide) FEED(VISIBILITY_EVENT, visibility_event, 1);
+        else FEED(FOCUS_EVENT, focus_event, 1);
+        FEED(TEXT_INPUT, text_input, {"b", 1});
+    }
+    assert(!strcmp(web.prompt.value, "abb"));
+    web.prompt.value[0] = 0;
     FEED(FOCUS_EVENT, focus_event, 1);
     assert(web.focused && !input.focus_count);
     web.host = &host;
@@ -305,8 +354,9 @@ static void test_input(void)
     assert(input.mouse_count == 1);
 
     int64_t start = monotonic_ms();
+    web.active_until = start + 125;
     FEED(SCROLL_EVENT, scroll_event, 150, -0.5f, N2T_MODIFIER_ALT);
-    assert(web.active_until > start);
+    assert(web.active_until >= start + 250);
     assert(input.wheel_count == 2 && input.wheel.x == 12.5f && input.wheel.y == 4.25f);
     assert(input.wheel.delta_x == 4000 && input.wheel.delta_y == -20);
     assert(input.wheel.wheel_ticks_x == 100 && input.wheel.wheel_ticks_y == -0.5f);
@@ -351,7 +401,7 @@ static void test_input(void)
     assert(input.wheel_count == 3 && input.wheel.x == 12.5f && input.wheel.y == 4.25f);
 
     FEED(VISIBILITY_EVENT, visibility_event, 0);
-    assert(input.hidden && !input.focused && !present());
+    assert(input.hidden && !input.focused && web.paused);
     FEED(VISIBILITY_EVENT, visibility_event, 1);
     assert(!input.hidden && input.frame_rate == 2 && input.invalidations == 1);
     web.sequence = 1;
@@ -360,12 +410,72 @@ static void test_input(void)
     assert(input.hidden);
     FEED(FOCUS_EVENT, focus_event, 1);
     assert(input.focused && !input.hidden && input.frame_rate == 60);
+
+    const uint16_t usages[] = {0x06, 0x19, 0x1b, 0x49, 0x49, 0x4c};
+    const uint16_t blocked[] = {N2T_MODIFIER_CTRL, N2T_MODIFIER_SUPER, N2T_MODIFIER_CTRL,
+                                N2T_MODIFIER_CTRL, N2T_MODIFIER_SHIFT, N2T_MODIFIER_SHIFT};
+    for (size_t i = 0; i < sizeof usages / sizeof usages[0]; i++) {
+        input.key_count = 0;
+        FEED(KEY_EVENT, key_event, usages[i], blocked[i], N2T_KEY_ACTION_PRESS);
+        FEED(KEY_EVENT, key_event, usages[i], 0, N2T_KEY_ACTION_REPEAT);
+        FEED(KEY_EVENT, key_event, usages[i], 0, N2T_KEY_ACTION_RELEASE);
+        assert(!input.key_count);
+        FEED(KEY_EVENT, key_event, 0x70000u | usages[i], 0, N2T_KEY_ACTION_PRESS);
+        FEED(KEY_EVENT, key_event, usages[i], 0, N2T_KEY_ACTION_REPEAT);
+        FEED(KEY_EVENT, key_event, usages[i], blocked[i], N2T_KEY_ACTION_REPEAT);
+        FEED(KEY_EVENT, key_event, usages[i], blocked[i], N2T_KEY_ACTION_RELEASE);
+        assert(input.key_count == 3 && input.keys[0].type == CEF_KEY_EVENT_RAWKEYDOWN);
+        assert(input.keys[1].modifiers & CEF_EVENTFLAG_IS_REPEAT);
+        assert(input.keys[2].type == CEF_KEY_EVENT_KEYUP &&
+               input.keys[2].dom_code == input.keys[0].dom_code);
+    }
+
+    FEED(POINTER_EVENT, pointer_event, 12, 4, 1, N2T_POINTER_ACTION_PRESS, 0);
+    assert(web.buttons);
+    unsigned captures = input.capture_count, moves = input.mouse_count;
+    FEED(VISIBILITY_EVENT, visibility_event, 0);
+    assert(!web.buttons && input.capture_count == captures + 1);
+    FEED(POINTER_EVENT, pointer_event, 12, 4, 1, N2T_POINTER_ACTION_PRESS, 0);
+    FEED(SCROLL_EVENT, scroll_event, 1, 1, 0);
+    assert(!web.buttons && input.mouse_count == moves && input.wheel_count == 3);
+    FEED(VISIBILITY_EVENT, visibility_event, 1);
+    FEED(POINTER_EVENT, pointer_event, 15, 5, 0, N2T_POINTER_ACTION_MOVE, 0);
+    assert(input.mouse_count == moves + 1 && !input.mouse.modifiers);
+
+    web.bg_fps = 2; /* Blur without pausing, then pause without blurring. */
+    for (int hide = 0; hide < 2; hide++) {
+        input.key_count = 0;
+        FEED(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+        FEED(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_PRESS);
+        if (hide)
+            FEED(VISIBILITY_EVENT, visibility_event, 0);
+        else
+            FEED(FOCUS_EVENT, focus_event, 0);
+        assert(web.paused == hide && web.blurred == !hide);
+        assert(input.key_count == 3 && input.keys[2].type == CEF_KEY_EVENT_KEYUP &&
+               input.keys[2].dom_code == 0x70006);
+        FEED(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_PRESS);
+        FEED(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_REPEAT);
+        FEED(TEXT_INPUT, text_input, {"\xc3\xa9\xf0\x9f\x99\x82", 6});
+        assert(input.key_count == 3 && input.text_count == 1);
+        FEED(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_RELEASE);
+        assert(input.key_count == 4 && input.keys[3].type == CEF_KEY_EVENT_KEYUP &&
+               input.keys[3].dom_code == 0x70004);
+        if (hide)
+            FEED(VISIBILITY_EVENT, visibility_event, 1);
+        else
+            FEED(FOCUS_EVENT, focus_event, 1);
+        assert(input.focused && !input.hidden);
+        FEED(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_RELEASE);
+        assert(input.key_count == 4);
+    }
     web.host = NULL;
 }
 
 int main(void)
 {
     test_initial_url();
+    test_prompt_size();
     test_damage();
     test_scroll_damage();
     test_popup();

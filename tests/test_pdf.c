@@ -3,6 +3,7 @@
 #undef main
 #include "../gui/n2t_theme.h"
 #include "../plugins/pdf/pdf_core.h"
+#include "n2t_frame.h"
 #include <assert.h>
 #include <cairo-pdf.h>
 #include <errno.h>
@@ -11,6 +12,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 enum { VIEW_SIZE = 130, FULL_FRAME = 0x1ff };
 
@@ -258,6 +260,76 @@ static void test_payload_limit(const char *path)
     }
 }
 
+static size_t prompt_size(viewer *a, n2t_client *peer)
+{
+    assert(!draw_prompt(a) && !n2t_client_flush(a->client, 1000));
+    n2t_header h;
+    const uint8_t *data;
+    size_t len;
+    int fd;
+    assert(n2t_client_step(peer, 1000) == 1);
+    assert(n2t_client_poll_frame(peer, &h, &data, &len, &fd) == 1 && fd == -1);
+    assert(h.opcode == N2T_OP_DRAW_LIST && h.target_id == a->surface && len <= a->max_payload_len);
+    return len;
+}
+
+static void test_prompt_limit(void)
+{
+    n2t_transport *client, *peer;
+    assert(!n2t_transport_socketpair(&client, &peer));
+    viewer a = {.client = n2t_client_from_transport(client), .surface = 7,
+                .max_payload_len = N2T_MAX_PAYLOAD_LEN};
+    n2t_client *receiver = n2t_client_from_transport(peer);
+    assert(a.client && receiver && !n2t_pdf_resize(&a.view, 960, 640));
+    strcpy(a.prompt.value, "résumé.pdf");
+    for (int error = 0; error < 2; error++) {
+        a.error = error ? "Cannot open PDF. Check the path and file format." : NULL;
+        a.max_payload_len = N2T_MAX_PAYLOAD_LEN;
+        size_t full = prompt_size(&a, receiver);
+        a.max_payload_len = full;
+        assert(prompt_size(&a, receiver) == full);
+        a.max_payload_len--;
+        assert(prompt_size(&a, receiver) > 4);
+        a.max_payload_len = 30;
+        assert(prompt_size(&a, receiver) == 4 && !strcmp(a.prompt.value, "résumé.pdf"));
+    }
+    n2t_pdf_free(&a.view);
+    n2t_client_destroy(receiver);
+    n2t_client_destroy(a.client);
+}
+
+static void test_disconnect(const char *path, bool with_surface)
+{
+    n2t_transport *client, *peer;
+    assert(!n2t_transport_socketpair(&client, &peer));
+    viewer a = {.client = n2t_client_from_transport(client), .path = path, .session = 1};
+    assert(a.client && !n2t_pdf_resize(&a.view, 16, 16));
+    assert(!n2t_pdf_open(&a.view, path, NULL));
+
+    n2t_frame_writer reply;
+    assert(!n2t_frame_writer_init(&reply, 128));
+    uint8_t bytes[32];
+    n2t_hello_ack ack = {N2T_MAGIC_U32, N2T_VERSION_MAJOR, N2T_VERSION_MINOR,
+                         N2T_CAP_RASTER_TILE, N2T_CLIENT_ROLE_PLUGIN, 1};
+    int n = n2t_encode_hello_ack(bytes, sizeof bytes, &ack);
+    assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_HELLO_ACK, 0, 0, bytes, n));
+    n = n2t_encode_capabilities(bytes, sizeof bytes, &(n2t_capabilities){ack.caps, 4096});
+    assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_CAPABILITIES, 0, 0, bytes, n));
+    if (with_surface) {
+        n = n2t_encode_surface_create(bytes, sizeof bytes, &(n2t_surface_create){7, 16, 16, 1});
+        assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_SURFACE_CREATE, 0, a.session,
+                                                bytes, n));
+    }
+    assert(n2t_transport_write(peer, reply.buf.data, reply.buf.len) == (ssize_t)reply.buf.len);
+    n2t_frame_writer_free(&reply);
+    assert(!shutdown(n2t_transport_get_fd(peer), SHUT_WR));
+    assert(run(&a) == (with_surface ? 0 : -ECONNRESET));
+    assert(n2t_client_get_info(a.client) && a.surface == (with_surface ? 7u : 0u));
+    n2t_pdf_free(&a.view);
+    n2t_client_destroy(a.client);
+    n2t_transport_destroy(peer);
+}
+
 static void test_watched_reload(const char *path)
 {
     char *replacement = g_strconcat(path, ".replacement", NULL);
@@ -327,6 +399,9 @@ int main(void)
     write_pdf(path, false);
     test_view(path);
     test_payload_limit(path);
+    test_prompt_limit();
+    test_disconnect(path, false);
+    test_disconnect(path, true);
     test_reopen(path);
     write_pdf(path, false);
     test_watched_reload(path);
