@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,24 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static int retry_delay(const struct timespec *delay, struct timespec *remaining);
-/* Observe the logger's delay after a failed lock attempt. */
-#define nanosleep retry_delay
 #include "../libn2t/n2t_log.c"
-#undef nanosleep
-
-static int retry_notify = -1, retry_resume = -1;
-
-static int retry_delay(const struct timespec *delay, struct timespec *remaining)
-{
-    if (retry_notify < 0)
-        return nanosleep(delay, remaining);
-    char byte;
-    assert(write(retry_notify, "!", 1) == 1);
-    assert(read(retry_resume, &byte, 1) == 1);
-    retry_notify = -1;
-    return 0;
-}
 
 #define LOG "state/n2t/n2t.log"
 #define CRASH "state/n2t/crash.log"
@@ -264,13 +248,12 @@ static void test_lock_contention(void)
         check_path(LOG);
         assert(n2t_log_crash_init() == 0);
         assert(check_mode(CRASH, 0600).st_size == LIMIT + 1);
-        n2t_log_msg(N2T_LOG_ERROR, "locked");
-        assert(check_mode(LOG, 0600).st_size == 0);
-        /* Release the parent lock only after this write reaches the retry delay. */
-        retry_notify = ready[1];
-        retry_resume = resume[0];
+        alarm(5);
+        assert(write(ready[1], "!", 1) == 1);
         n2t_log_msg(N2T_LOG_INFO, "retried");
-        assert(retry_notify == -1);
+        close(ready[1]);
+        char byte;
+        assert(read(resume[0], &byte, 1) == 1);
         assert(write(crash_fd, "busy\n", 5) == 5);
         _exit(0);
     }
@@ -278,6 +261,10 @@ static void test_lock_contention(void)
     close(resume[0]);
     char line[256];
     assert(read(ready[0], line, 1) == 1);
+    /* The append must stay pending past the old retry window, then rotate. */
+    assert(poll(&(struct pollfd){ready[0], POLLIN, 0}, 1, 600) == 0);
+    assert(check_mode(LOG, 0600).st_size == 0);
+    assert(truncate(LOG, LIMIT) == 0);
     close(ready[0]);
     assert(close(fd) == 0);
     /* The child must protect crash.log even though its startup append lock timed out. */
@@ -287,8 +274,10 @@ static void test_lock_contention(void)
     close(resume[1]);
     assert(wait_child(pid) == 0);
     assert(check_mode(CRASH, 0600).st_size == LIMIT + 1 + 5);
+    assert(check_mode(LOG ".1", 0600).st_size == LIMIT);
     FILE *f = fopen(LOG, "r");
     assert(f && fgets(line, sizeof line, f) && strstr(line, " busy INFO retried\n"));
+    assert(fgetc(f) == EOF && feof(f));
     fclose(f);
 }
 
@@ -296,16 +285,27 @@ static void test_rotation(void)
 {
     enum { WRITERS = 4, COUNT = 100 };
     pid_t children[WRITERS];
+    int start[2];
+    assert(pipe(start) == 0);
     assert(truncate(LOG, 0) == 0);
     for (int i = 0; i < WRITERS; i++) {
         children[i] = fork();
         assert(children[i] >= 0);
         if (!children[i]) {
+            /* Mix inherited and independently opened lock and log descriptors. */
+            if (i % 2)
+                assert(n2t_log_init("test") == 0);
+            close(start[1]);
+            char byte;
+            assert(read(start[0], &byte, 1) == 0);
+            close(start[0]);
             for (int j = 0; j < COUNT; j++)
                 n2t_log_msg(N2T_LOG_INFO, "%d %d %03000d", i, j, 0);
             _exit(0);
         }
     }
+    close(start[0]);
+    close(start[1]);
     for (int i = 0; i < WRITERS; i++)
         assert(wait_child(children[i]) == 0);
 

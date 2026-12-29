@@ -2051,6 +2051,8 @@ static void input_pressure_test(void)
         if (dirty) render(t, &s);
     }
     assert(!n2t_term_want_write(t) && !n2t_term_input_paused(t));
+    /* Wait for the first head to exit so its buffered reads can't consume "end". */
+    until(t, &s, "9437184");
     assert(!n2t_term_handle_text(t, "end", 3));
     until(t, &s, NULL);
     assert(contains(&s, "9437184") && contains(&s, "endDONE"));

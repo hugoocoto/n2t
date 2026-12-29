@@ -84,11 +84,18 @@ static void unlock_append(void)
         continue;
 }
 
-static int lock_append(void)
+static int lock_append(int cmd)
 {
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    for (int retries = 20; fcntl(lock_fd, F_SETLK, &lock) < 0; retries--) {
-        if (!retries || (errno != EAGAIN && errno != EACCES && errno != EINTR))
+    int retries = 20;
+    while (fcntl(lock_fd, cmd, &lock) < 0) {
+        if (cmd == F_SETLKW) {
+            if (errno != EINTR)
+                return -1;
+            continue;
+        }
+        /* Only startup may give up and skip crash log rotation. */
+        if (!retries-- || (errno != EAGAIN && errno != EACCES && errno != EINTR))
             return -1;
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
@@ -182,7 +189,7 @@ static int try_dir(const char *base, const char *suffix)
     if (lock_fd >= 0)
         fallback_fd = open_file(LOG_FILE, O_WRONLY, &st);
     if (fallback_fd >= 0) {
-        int locked = lock_append() == 0;
+        int locked = lock_append(F_SETLK) == 0;
         int fd = open_file("crash.log", O_RDWR, &st);
         if (fd >= 0) {
             /* Keep the shared lock through fork until the last close so crash() only writes. */
@@ -236,7 +243,7 @@ static void append(const char *line, size_t len)
 {
     /* POSIX record locks serialize processes only. Keep the lock inode across rotations. */
     pthread_mutex_lock(&mutex);
-    if (lock_append() == 0) {
+    if (lock_append(F_SETLKW) == 0) {
         struct stat st;
         int fd = open_file(LOG_FILE, O_RDWR, &st);
         off_t limit = LOG_LIMIT - len;
