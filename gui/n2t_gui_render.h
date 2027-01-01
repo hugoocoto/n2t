@@ -17,6 +17,8 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *font_path, flo
                                  const n2t_theme *theme);
 /* Drop all session-owned surfaces, retaining the font and glyph cache. */
 void n2t_gui_renderer_reset(n2t_gui_renderer *r);
+/* Repaint targets after an SDL reset. Device resets also replay committed CPU rasters. */
+void n2t_gui_renderer_invalidate_targets(n2t_gui_renderer *r, bool device_reset);
 #ifndef __EMSCRIPTEN__
 bool n2t_gui_measure_font(const char *path, float size, int *w, int *h);
 /* Use the startup environment or a live snapshot for fields without CLI flags. */

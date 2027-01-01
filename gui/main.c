@@ -427,6 +427,18 @@ static void stop_decoder(app *a)
     a->video_commit = false;
 }
 
+static int upload_video(app *a, uint32_t id)
+{
+    if (!a->video_pixels ||
+        !n2t_gui_renderer_video_target(a->renderer, id, a->video.width, a->video.height))
+        return -EINVAL;
+    unsigned format = n2t_video_upload_format(a->decoder);
+    const char *backend = n2t_video_backend_name(a->decoder);
+    return format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format,
+                    n2t_video_upload_colorspace(a->decoder), a->video_pixels, a->video_bytes, backend)
+                  : n2t_gui_renderer_commit_video(a->renderer, id, a->video_pixels, backend);
+}
+
 static int finish_video(app *a)
 {
     n2t_h264_failed m = a->video;
@@ -442,20 +454,12 @@ static int finish_video(app *a)
     }
     if (!a->video_commit) return 0;
     uint32_t id = a->video_stream;
-    const void *pixels = a->video_pixels;
-    unsigned format = pixels ? n2t_video_upload_format(a->decoder) : 0;
-    unsigned colorspace = pixels ? n2t_video_upload_colorspace(a->decoder) : 0;
-    a->video_pixels = NULL;
     a->video_stream = 0;
     a->video_commit = false;
     int w, h;
     a->exact_stream = 0;
-    if (pixels) n2t_video_stage("upload", id, m.sequence);
-    if (pixels && n2t_gui_renderer_video_target(a->renderer, id, m.width, m.height) &&
-        SDL_GetRenderOutputSize(a->sdl, &w, &h) &&
-        !(format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format, colorspace, pixels, a->video_bytes,
-                                                  n2t_video_backend_name(a->decoder))
-                 : n2t_gui_renderer_commit_video(a->renderer, id, pixels, n2t_video_backend_name(a->decoder)))) {
+    if (a->video_pixels) n2t_video_stage("upload", id, m.sequence);
+    if (SDL_GetRenderOutputSize(a->sdl, &w, &h) && !upload_video(a, id)) {
         n2t_video_stage("uploaded", id, m.sequence);
         bool visible = w > 0 && h > n2t_gui_origin_height(&a->origin) &&
                        !(SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED);
@@ -478,6 +482,13 @@ static int finish_video(app *a)
     n2t_video_trace("failed", id, m.sequence, a->video_base, NULL);
     return n2t_client_h264_failed(a->client, id, m.sequence, m.width, m.height);
 }
+/* Decoded pixels stay valid until the decoder starts its next frame. */
+static void restore_video(app *a)
+{
+    if (a->decoder_stream) upload_video(a, a->decoder_stream);
+}
+#else
+static void restore_video(app *a) { (void)a; }
 #endif
 
 static int leave(app *a)
@@ -636,6 +647,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             (m.base_sequence && (m.base_sequence != a->video.sequence || m.sequence <= m.base_sequence)))
             stop_decoder(a);
         if (!m.base_sequence && !a->decoder) a->decoder = n2t_video_start();
+        a->video_pixels = NULL;
         if (a->decoder) n2t_video_stage("decode", id, m.sequence);
         if (a->decoder && n2t_video_decode_upload(a->decoder, m.width, m.height, n2t_gui_video_formats(a->sdl),
                                                  m.packet.data, m.packet.len, m.base_sequence != 0))
@@ -1315,6 +1327,14 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
             if (event->type == SDL_EVENT_KEY_UP) a->stats_key = false;
             return SDL_APP_CONTINUE;
         }
+    }
+    if (event->type == SDL_EVENT_RENDER_TARGETS_RESET ||
+        event->type == SDL_EVENT_RENDER_DEVICE_RESET) {
+        bool device_reset = event->type == SDL_EVENT_RENDER_DEVICE_RESET;
+        n2t_gui_renderer_invalidate_targets(a->renderer, device_reset);
+        if (device_reset) restore_video(a);
+        a->dirty = true;
+        return SDL_APP_CONTINUE;
     }
     if (event->type == SDL_EVENT_WINDOW_EXPOSED || event->type == SDL_EVENT_WINDOW_RESTORED) a->dirty = true;
 #ifndef __EMSCRIPTEN__

@@ -64,7 +64,7 @@ typedef struct cursor {
 enum { FROM_TILE = 1, FROM_SHM = 2, FROM_GPU = 4 };
 
 typedef struct {
-    n2t_bytes cells; /* Borrowed from the committed list. */
+    n2t_bytes cells; /* Borrowed from the committed or painted list. */
     bool dirty;
 } terminal_row;
 
@@ -82,8 +82,8 @@ typedef struct n2t_gui_surface {
     uint32_t id, tree;
     uint64_t generation;
     uint32_t width, height;
-    n2t_buf list, pending_list, retry_list;
-    terminal *term;
+    n2t_buf list, pending_list, retry_list, painted_list;
+    terminal *term, *painted;
     SDL_Texture *texture, *scaled;
     SDL_Colorspace texture_colorspace;
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
@@ -153,6 +153,7 @@ static surface *lookup(n2t_gui_renderer *r, uint32_t id, bool create)
 #endif
         n2t_buf_init(&s->pending_list, N2T_MAX_PAYLOAD_LEN - sizeof(uint32_t));
         n2t_buf_init(&s->retry_list, s->pending_list.limit);
+        n2t_buf_init(&s->painted_list, s->pending_list.limit);
         n2t_buf_init(&s->list, s->pending_list.limit);
         s->next = r->surfaces;
         r->surfaces = s;
@@ -285,8 +286,18 @@ static void clear_raster(surface *s)
     s->raster_dirty = (SDL_Rect){0};
 }
 
-static void clear_terminal_targets(terminal *t)
+static void drop_painted(surface *s)
 {
+    free(s->painted);
+    s->painted = NULL;
+    n2t_buf_clear(&s->painted_list);
+}
+
+static void clear_terminal_targets(surface *s)
+{
+    drop_painted(s);
+    terminal *t = s->term;
+    if (!t) return;
     if (t->target) SDL_DestroyTexture(t->target);
     if (t->spare) SDL_DestroyTexture(t->spare);
     t->target = t->spare = NULL;
@@ -295,8 +306,7 @@ static void clear_terminal_targets(terminal *t)
 
 static void drop_terminal(surface *s)
 {
-    if (!s->term) return;
-    clear_terminal_targets(s->term);
+    clear_terminal_targets(s);
     free(s->term);
     s->term = NULL;
 }
@@ -336,6 +346,7 @@ static void destroy_surface(surface *s)
     }
     clear_staging(s);
     SDL_DestroyTexture(s->texture);
+    n2t_buf_free(&s->painted_list);
     n2t_buf_free(&s->retry_list);
     n2t_buf_free(&s->list);
     n2t_buf_free(&s->pending_list);
@@ -378,9 +389,15 @@ void n2t_gui_renderer_reset(n2t_gui_renderer *r)
     }
 }
 
-static void close_fonts(n2t_gui_renderer *r)
+static void clear_glyphs(n2t_gui_renderer *r)
 {
     for (int i = 0; i < GLYPHS; i++) drop_glyph(&r->cache[i]);
+    memset(r->cache, 0, sizeof r->cache);
+}
+
+static void close_fonts(n2t_gui_renderer *r)
+{
+    clear_glyphs(r);
 #ifdef N2T_HAVE_FONTCONFIG
     for (size_t i = 0; i < r->nfallback; i++) TTF_CloseFont(r->fallback[i]);
     r->nfallback = 0;
@@ -509,7 +526,7 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float si
         "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"};
     if (!r || !theme) return -EINVAL;
     for (surface *s = r->surfaces; s; s = s->next)
-        if (s->term) clear_terminal_targets(s->term);
+        clear_terminal_targets(s);
     r->theme = *theme;
     if (!r->ttf || !n2t_gui_valid_font_size(size)) return -EINVAL;
     if (!path) path = "";
@@ -561,7 +578,6 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float si
         return -ENOMEM;
     }
     close_fonts(r);
-    memset(r->cache, 0, sizeof r->cache);
     r->font_path = name;
     r->font_stat = st;
     r->font = font;
@@ -855,17 +871,24 @@ static terminal *terminal_frame(surface *s)
     t->target = old->target;
     t->spare = old->spare;
     old->target = old->spare = NULL;
-    /* A pending shift hasn't touched the target yet. If superseded, repaint
-     * all rows. Ordinary coalesced commits just accumulate damage. */
+    return t;
+}
+
+/* Compare only once, when we know which of the coalesced commits will be painted. */
+static void terminal_damage(terminal *t, const terminal *old)
+{
+    int rows = t->count;
+    n2t_draw_cell_grid_delta d = t->grid;
+    n2t_draw_fill_rect cursor = t->cursor;
     int aligned = 0, changed = 0;
     for (int i = 0; i < rows; ++i) {
         n2t_bytes a = old->rows[i].cells, b = t->rows[i].cells;
-        if (old->shift || old->rows[i].dirty || a.len != b.len || (a.len && memcmp(a.data, b.data, a.len))) {
+        if (a.len != b.len || (a.len && memcmp(a.data, b.data, a.len))) {
             t->rows[i].dirty = true;
             changed++;
         } else if (b.len) aligned++;
     }
-    if (!old->dirty && changed >= 2) t->shift = terminal_shift(old, t, aligned);
+    if (changed >= 2) t->shift = terminal_shift(old, t, aligned);
     if (t->shift) {
         for (int i = 0; i < rows; ++i) {
             int src = i + t->shift;
@@ -882,14 +905,20 @@ static terminal *terminal_frame(surface *s)
         if (cursor.w) t->rows[(cursor.y - d.y) / d.cell_h].dirty = true;
         t->dirty = true;
     }
-    return t;
 }
 
 static void commit_draw_lists(surface *s)
 {
     if (!s->has_pending_list) return;
     terminal *next = terminal_frame(s);
-    drop_terminal(s);
+    if (!next || !next->target) {
+        drop_terminal(s);
+    } else if (s->painted) {
+        free(s->term);
+    } else {
+        s->painted = s->term;
+        replace_list(&s->painted_list, &s->list);
+    }
     s->term = next;
     replace_list(&s->list, &s->pending_list);
     s->has_list = true;
@@ -1258,6 +1287,41 @@ bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r)
     for (surface *s = r->surfaces; s; s = s->next)
         if (s->retry_pixels && upload_raster(r->sdl, s, (SDL_Rect){0}, false)) changed = true;
     return changed;
+}
+
+void n2t_gui_renderer_invalidate_targets(n2t_gui_renderer *r, bool device_reset)
+{
+    if (!r) return;
+    SDL_DestroyTexture(r->canvas);
+    r->canvas = NULL;
+    if (device_reset) clear_glyphs(r);
+#ifdef N2T_GUI_GPU_LINK
+    if (device_reset) r->trace_present = false;
+#endif
+    for (surface *s = r->surfaces; s; s = s->next) {
+        clear_terminal_targets(s);
+        SDL_DestroyTexture(s->scaled);
+        s->scaled = NULL;
+        if (!device_reset) continue;
+#ifdef N2T_GUI_GPU_LINK
+        /* Closing the link requests raster repair from the bridge. */
+        close_gpu(s);
+        s->cpu_sequence = 0;
+        s->gpu_visible = false;
+#endif
+        SDL_DestroyTexture(s->texture);
+        s->texture = NULL;
+        s->texture_path = 0;
+        s->backend[0] = 0;
+        /* Video resumes with the next decoded frame or the server's exact repair. */
+        s->video_visible = false;
+        /* Staging writes in place. Only a clean CPU base is safe to replay. */
+        if (!s->retry_pixels && !s->raster_dirty.w) {
+            s->retry_pixels = s->pixels;
+            s->pixels = NULL;
+        }
+    }
+    if (device_reset) n2t_gui_renderer_retry_uploads(r);
 }
 
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
@@ -1913,6 +1977,10 @@ static bool render_list(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect b
         bounds.x + bounds.w > ox + s->width || bounds.y + bounds.h > oy + s->height)
         return commands(f, s, ox, oy, bounds, depth);
 
+    if (s->painted) {
+        terminal_damage(t, s->painted);
+        drop_painted(s);
+    }
     bool full = !t->target;
     if (t->shift) {
         SDL_Texture *previous = t->target;

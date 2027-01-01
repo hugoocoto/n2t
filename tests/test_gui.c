@@ -59,9 +59,11 @@ static bool benchmark, paired;
 #define HAVE_VIDEO_TESTS 1
 static bool automatic, production, lossless, matched, missed;
 static bool fail_present, fail_scaled;
+static unsigned target_creations;
 SDL_Texture *__real_SDL_CreateTexture(SDL_Renderer *, SDL_PixelFormat, SDL_TextureAccess, int, int);
 SDL_Texture *__wrap_SDL_CreateTexture(SDL_Renderer *r, SDL_PixelFormat fmt, SDL_TextureAccess access, int w, int h)
 {
+    if (access == SDL_TEXTUREACCESS_TARGET) ++target_creations;
     if (fail_scaled && access == SDL_TEXTUREACCESS_TARGET) {
         fail_scaled = false;
         SDL_SetError("Injected scaled texture failure");
@@ -2328,6 +2330,12 @@ static SDL_Surface *snapshot(n2t_gui_renderer *r, SDL_Renderer *out)
     return s;
 }
 
+static void reset_event(n2t_gui_renderer *r, SDL_EventType type)
+{
+    app a = {.renderer = r};
+    CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = type}) == SDL_APP_CONTINUE && a.dirty);
+}
+
 static void check_picture_path(n2t_gui_renderer *r, const char *path)
 {
     n2t_gui_stats stats = {.fps = "FPS"};
@@ -2358,6 +2366,7 @@ static void test_partial_shm_damage(n2t_gui_renderer *r, SDL_Renderer *out)
     n2t_shm_damage d = {.buffer_id = 1, .x = 62, .w = WIDTH - 62, .h = HEIGHT, .sequence = 1};
     CHECK(!n2t_gui_renderer_apply_shm_damage(r, ROOT, &d));
     CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
     SDL_Surface *s = snapshot(r, out);
     for (int y = 0; y < HEIGHT; ++y)
         for (int x = 0; x < WIDTH; ++x)
@@ -2523,6 +2532,7 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     n2t_gui_renderer_gpu_base(r, ROOT, 2);
     CHECK(n2t_gui_renderer_gpu_poll_with_copy(r, software_copy));
     CHECK(gpu_copies == 1 && n2t_gpu_released(pair[1], 1) == 1);
+    reset_event(r, SDL_EVENT_RENDER_TARGETS_RESET);
     check_picture_path(r, "GPU link");
     SDL_Surface *s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0xaabbccff);
@@ -2582,7 +2592,6 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_gpu_poll(r));
     CHECK(n2t_gpu_released(pair[1], 1) == -EPIPE);
     close(pair[1]);
-    close(fd);
     CHECK(SDL_SetNumberProperty(props, key, 1));
     tile.x = tile.w = 1;
     tile.stride = tile.pixels.len = 4;
@@ -2600,6 +2609,20 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     expect_pixel(s, 1, 0, 0xeebbccff);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_retry_uploads(r));
+    check_picture_path(r, "Raster tiles");
+
+    /* A device reset closes the active link and restores its committed CPU base. */
+    n2t_gui_renderer_gpu_base(r, ROOT, 3);
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    CHECK(n2t_gui_renderer_gpu_link(r, ROOT, pair[0]));
+    f.base_sequence = 3;
+    CHECK(!n2t_gpu_send(pair[1], &f, fd));
+    close(fd);
+    CHECK(n2t_gui_renderer_gpu_poll_with_copy(r, software_copy));
+    CHECK(n2t_gpu_released(pair[1], 1) == 1);
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+    check_closed(pair[0]);
+    close(pair[1]);
     check_picture_path(r, "Raster tiles");
     s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0x102030ff);
@@ -2720,6 +2743,10 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_draw_builder_finish(&empty, &clear));
     CHECK(!n2t_gui_renderer_stage_draw_list(r, ROOT, clear.data, clear.len));
     n2t_draw_builder_free(&empty);
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+    CHECK(n2t_gui_renderer_upload_pending(r, ROOT));
+    CHECK(SDL_SetNumberProperty(props, key, limit));
     CHECK(n2t_gui_renderer_retry_uploads(r));
     CHECK(!n2t_gui_renderer_retry_uploads(r));
     s = snapshot(r, out);
@@ -2728,6 +2755,11 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     expect_pixel(s, 2, 0, 0x402030ff);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+    CHECK(n2t_gui_renderer_upload_pending(r, ROOT));
+    CHECK(SDL_SetNumberProperty(props, key, limit));
+    CHECK(n2t_gui_renderer_retry_uploads(r));
     s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0x402030ff);
     expect_pixel(s, 1, 0, N2T_GOGH_BASE00);
@@ -2762,6 +2794,51 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     expect_pixel(s, 1, 0, N2T_GOGH_BASE09);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_remove_surface(r, ROOT) == 0);
+}
+
+static void test_video_reset(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    uint8_t rgba[] = {0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff};
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, 2, 1));
+    CHECK(!n2t_gui_renderer_commit_video(r, ROOT, rgba, "software"));
+    n2t_raster_tile tile = {.w = 2, .h = 1, .stride = 8, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {rgba, sizeof rgba}};
+    rgba[0] = 0xaa;
+    CHECK(!n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile));
+    reset_event(r, SDL_EVENT_RENDER_TARGETS_RESET);
+    SDL_Surface *s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x102030ff);
+    SDL_DestroySurface(s);
+
+    /* A lost video texture cannot be replaced with uncommitted repair pixels. */
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+    CHECK(!n2t_gui_renderer_retry_uploads(r));
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    check_picture_path(r, "Raster tiles");
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0xaa2030ff);
+    expect_pixel(s, 1, 0, 0x405060ff);
+    SDL_DestroySurface(s);
+
+    /* A partial tile overwrites the CPU base in place. Wait for its commit. */
+    rgba[0] = 0xbb;
+    tile.w = 1;
+    tile.stride = tile.pixels.len = 4;
+    CHECK(!n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile));
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+    CHECK(!n2t_gui_renderer_retry_uploads(r));
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0xbb2030ff);
+    expect_pixel(s, 1, 0, 0x405060ff);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
 }
 
 static void test_retained_draw_lists(n2t_gui_renderer *r, SDL_Renderer *out)
@@ -4022,6 +4099,16 @@ static void test_video(SDL_Renderer *gpu)
             SDL_DestroySurface(frame);
             continue;
         }
+        if (!i) {
+            SDL_Surface *before = snapshot(a.renderer, a.sdl);
+            CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_RENDER_DEVICE_RESET}) == SDL_APP_CONTINUE);
+            SDL_Surface *after = snapshot(a.renderer, a.sdl);
+            expect_pixel(after, WIDTH / 2, HEIGHT / 2, pixel(before, WIDTH / 2, HEIGHT / 2));
+            SDL_DestroySurface(after);
+            SDL_DestroySurface(before);
+            a.dirty = false;
+            CHECK(read(fd, buf, sizeof buf) < 0 && errno == EAGAIN);
+        }
         if (!i && !gpu) {
             /* Reuse the half-size desktop scene after the native frame was ACKed. */
             a.desktop = true;
@@ -4213,7 +4300,8 @@ static void test_video(SDL_Renderer *gpu)
 static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out)
 {
     enum { W = 92, H = 88, X = 3, Y = 4, CW = 12, CH = 10, ROWS = 8 };
-    const int top[] = {20, 21, 20, 19, 21, 19, 20, 21, 22, 22, 23};
+    const int top[] = {20, 21, 20, 19, 21, 19, 20, 21, 22, 22, 23,
+                       24, 25, 26, 25, 24, 23, 24, 23, 24, 25};
     const uint32_t bg = 0x223344ff, fg = 0xaaffeeff;
     n2t_draw_builder b;
     CHECK(!n2t_draw_builder_init(&b));
@@ -4251,11 +4339,15 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
             CHECK(!n2t_gui_renderer_stage_draw_list(r[ref], ROOT, list.data, list.len));
             CHECK(!n2t_gui_renderer_commit_frame(r[ref], ROOT));
         }
-        if (frame == 6) continue;
+        if (frame == 6 || frame == 11 || frame == 12 || frame == 14 || frame == 15 ||
+            frame == 17) continue;
+        if (frame == 19) reset_event(r[0], SDL_EVENT_RENDER_TARGETS_RESET);
+        if (frame == 20) reset_event(r[0], SDL_EVENT_RENDER_DEVICE_RESET);
         SDL_Surface *images[2];
         for (int ref = 0; ref < 2; ref++) {
 #ifdef __linux__
             if (!ref && frame == 1) fail_scaled = true;
+            unsigned before = target_creations;
 #endif
             if (frame >= 3 && frame % 2)
                 CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, W, H));
@@ -4263,6 +4355,10 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
                 CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, W, H));
 #ifdef __linux__
             CHECK(!fail_scaled);
+            /* Frame 10 has one target. The net +3 shift needs a second for the copy. */
+            if (!ref && frame == 13) CHECK(target_creations == before + 1);
+            if (!ref && frame == 19) CHECK(target_creations == before + 2); /* Canvas and grid. */
+            if (!ref && frame == 20) CHECK(target_creations == before + 1);
 #endif
             images[ref] = SDL_RenderReadPixels(out, NULL);
             CHECK(images[ref]);
@@ -4274,6 +4370,48 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
         SDL_DestroySurface(images[1]);
     }
     n2t_draw_builder_free(&b);
+}
+
+static void test_terminal_cache_eviction(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    enum { COLS = 257, ROWS = 5, CW = 7, CH = 14, W = COLS * CW, H = ROWS * CH };
+    uint8_t bytes[COLS * ROWS * 20];
+    unsigned len = 0;
+    /* Revisit the first row after more distinct keys than the 1024 glyph slots. */
+    for (int i = 0; i < COLS * ROWS; ++i) {
+        int key = i % (4 * COLS);
+        char text[] = {'A' + key / 64, '!' + key % 64};
+        n2t_cell cell = {.row = i / COLS, .col = i % COLS, .fg = 0xffeeddff,
+                         .bg = key % 2 ? 0x123456ff : 0x334455ff, .grapheme = {text, 2}};
+        if (key == COLS - 1) cell.grapheme = (n2t_string){" ", 1};
+        int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cell);
+        CHECK(n > 0);
+        len += n;
+    }
+    n2t_gui_renderer_reset(r);
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, W, H));
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0x102030ff}));
+    CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){0, 0, CW, CH, {bytes, len}}));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+
+    SDL_Texture *target = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, W, H);
+    CHECK(target && SDL_SetRenderTarget(out, target));
+    CHECK(!n2t_gui_renderer_render_only(r, ROOT, W, H));
+    SDL_Surface *image = SDL_RenderReadPixels(out, NULL);
+    CHECK(image && SDL_SetRenderTarget(out, NULL));
+    SDL_DestroyTexture(target);
+    bool ink = false;
+    for (int y = 0; y < CH; ++y)
+        for (int x = 0; x < W; ++x) {
+            expect_pixel(image, x, H - CH + y, pixel(image, x, y));
+            ink |= pixel(image, x, y) != (x / CW % 2 ? 0x123456ff : 0x334455ff);
+        }
+    CHECK(ink);
+    expect_pixel(image, W - 1, 0, 0x334455ff);
+    SDL_DestroySurface(image);
 }
 
 static void test_terminal_damage_replay(SDL_Renderer *out)
@@ -4357,6 +4495,7 @@ static void test_terminal_damage_replay(SDL_Renderer *out)
         }
     }
     test_terminal_shift_replay(r, out);
+    test_terminal_cache_eviction(r[0], out);
     n2t_draw_builder_free(&b);
     n2t_gui_renderer_destroy(r[0]);
     n2t_gui_renderer_destroy(r[1]);
@@ -4481,6 +4620,7 @@ static void test_render(void)
     test_first_upload(r, out);
     test_empty_draw_list(r, out);
     test_retained_raster(r, out);
+    test_video_reset(r, out);
     if (HAVE_SNAPSHOTS) test_partial_shm_damage(r, out);
     test_raster_limits(r, out);
     test_zstd_replay(r, out);
