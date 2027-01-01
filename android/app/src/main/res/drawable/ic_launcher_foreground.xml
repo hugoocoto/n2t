@@ -4,8 +4,8 @@
     android:height="108dp"
     android:viewportWidth="198"
     android:viewportHeight="198">
-    <!-- Center the 128-unit SVG so the mark and reflection fit the 66dp safe circle. -->
-    <group android:translateX="35" android:translateY="35">
+    <!-- Center the n2t letters at y=99 (57.24 + 41.76), keeping the effects aligned below. -->
+    <group android:translateX="35" android:translateY="41.76">
         <group android:pivotY="75.5" android:scaleY="0.351852">
             <path android:pathData="M10 21.5H118V129.5H10Z">
                 <aapt:attr name="android:fillColor">
