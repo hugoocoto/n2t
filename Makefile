@@ -326,31 +326,32 @@ $(BUILD_DIR)/n2t-wl: $(WL_DIR)/wl_dmabuf.o
 $(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/linux-dmabuf-v1-protocol.o
 $(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_DMABUF_PKGS))
 endif
+$(WL_DIR)/text-input-protocol.h $(WL_DIR)/text-input-protocol.c $(WL_DIR)/text-input-client.h: $(WL_STABLE)/../unstable/text-input/text-input-unstable-v3.xml
 $(WL_DIR)/gestures-protocol.h $(WL_DIR)/gestures-protocol.c $(WL_DIR)/gestures-client.h: $(WL_STABLE)/../unstable/pointer-gestures/pointer-gestures-unstable-v1.xml
 $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/xdg-shell-protocol.c: $(WL_XML)
 $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/viewporter-protocol.c: $(WL_STABLE)/viewporter/viewporter.xml
-$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.h $(WL_DIR)/gestures-protocol.h:
+$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.h $(WL_DIR)/text-input-protocol.h $(WL_DIR)/gestures-protocol.h:
 	@mkdir -p $(@D)
 	wayland-scanner server-header $< $@
 $(WL_DIR)/xdg-shell-client.h: $(WL_XML)
-$(WL_DIR)/xdg-shell-client.h $(WL_DIR)/linux-dmabuf-v1-client.h $(WL_DIR)/gestures-client.h:
+$(WL_DIR)/xdg-shell-client.h $(WL_DIR)/linux-dmabuf-v1-client.h $(WL_DIR)/text-input-client.h $(WL_DIR)/gestures-client.h:
 	@mkdir -p $(@D)
 	wayland-scanner client-header $< $@
-$(WL_DIR)/xdg-shell-protocol.c $(WL_DIR)/viewporter-protocol.c $(WL_DIR)/linux-dmabuf-v1-protocol.c $(WL_DIR)/gestures-protocol.c:
+$(WL_DIR)/xdg-shell-protocol.c $(WL_DIR)/viewporter-protocol.c $(WL_DIR)/linux-dmabuf-v1-protocol.c $(WL_DIR)/text-input-protocol.c $(WL_DIR)/gestures-protocol.c:
 	@mkdir -p $(@D)
 	wayland-scanner private-code $< $@
 $(WL_DIR)/%-protocol.o: $(WL_DIR)/%-protocol.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags wayland-server) -std=c11 -c $< -o $@
 $(BUILD_DIR)/n2t-wl: $(WL_DIR)/viewporter-protocol.o
-$(WL_DIR)/main.o: $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/gestures-protocol.h
+$(WL_DIR)/main.o: $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/text-input-protocol.h $(WL_DIR)/gestures-protocol.h
 $(WL_DIR)/main.o $(WL_DIR)/wl_dmabuf.o: private DEP_CFLAGS += -I$(WL_DIR) $(shell $(PKG_CONFIG) --cflags $(WL_PKGS))
 $(BUILD_DIR)/n2t-wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_PKGS))
-$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/xdg-shell-protocol.o $(WL_DIR)/gestures-protocol.o
-$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/xdg-shell-client.h $(WL_DIR)/gestures-client.h
+$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/xdg-shell-protocol.o $(WL_DIR)/text-input-protocol.o $(WL_DIR)/gestures-protocol.o
+$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/xdg-shell-client.h $(WL_DIR)/text-input-client.h $(WL_DIR)/gestures-client.h
 $(OBJ_DIR)/tests/test_wl.o: private DEP_CFLAGS += -I$(WL_DIR) -DBIN_DIR='"$(BUILD_DIR)"' $(shell $(PKG_CONFIG) --cflags wayland-client)
 $(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs wayland-client)
 $(BUILD_DIR)/probe-wl.so: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-server)
-$(TEST_DIR)/test_wl: | $(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/n2t-wl $(BUILD_DIR)/n2t-server
+$(TEST_DIR)/test_wl: $(SERVER_CORE) | $(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/n2t-wl $(BUILD_DIR)/n2t-server
 endif
 
 PDF_PKGS := poppler-glib cairo

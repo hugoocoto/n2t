@@ -9,11 +9,13 @@ static bool valid_pointer_source(uint64_t caps, uint32_t viewer, bool visible, u
 #ifndef N2T_WL_TEST_POINTER_SOURCE
 #include "n2t_log.h"
 #include "../../gui/n2t_paste.h"
+#include "../imgui/n2t_utf8.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
 #undef n2t_shm_attach
 #include "wl_dmabuf.h"
 #include "gestures-protocol.h"
+#include "text-input-protocol.h"
 #include "xdg-shell-protocol.h"
 #include "viewporter-protocol.h"
 #include <errno.h>
@@ -78,8 +80,25 @@ struct Surface {
     bool attached, sync, below, popup, grabbing, configured, mapped, has_input;
 };
 
+typedef struct {
+    uint32_t commits;
+    bool pending;
+} TextInput;
+
+typedef struct {
+    struct wl_list link;
+    bool compare;
+    unsigned request;
+    n2t_string text;
+} PendingText;
+
 static struct wl_display *display;
 static struct wl_list roots, keyboards, pointers, outputs, devices, ready;
+/* All wl_seat bindings refer to the same seat. Only one text input can be enabled. */
+static struct wl_list text_inputs, pending_text;
+static Resource *enabled_text;
+static uint32_t paired_char;
+static bool paired_paste, held_keys[sizeof hid_names / sizeof *hid_names];
 static struct wl_list pinches, active_pinches;
 static bool pinch_fallback;
 static double pinch_scale;
@@ -96,6 +115,8 @@ static int width = 960, height = 640, codec, failure, bg_fps = 2;
 static bool use_shm, busy, quit, software, focused = true, throttle = true, hidden;
 static bool input_pending, early_frame;
 static uint32_t last_mods, last_keys;
+enum { LAST_TEXT_HID = 100 }; /* Non-US backslash */
+static uint32_t level_mods[4], characters[4][LAST_TEXT_HID + 1];
 static n2t_wl_dmabuf *gpu;
 static uint64_t sequence;
 static pixman_image_t *canvas;
@@ -116,7 +137,8 @@ static struct {
 } raster;
 static const char mime[] = "text/plain;charset=utf-8";
 static int copy_fd = -1, paste_fd = -1;
-static bool paste_pending;
+static size_t pending_bytes;
+static unsigned clipboard_requests, clipboard_replies, paste_request;
 static uint8_t *copy_data, *paste_data;
 static size_t copied, remaining, written;
 
@@ -164,7 +186,6 @@ static void cancel_copy(void) {
 }
 
 static void cancel_paste(void) {
-    /* GET has no request ID. Drain its reply before accepting another offer. */
     if (paste_fd >= 0) close(paste_fd);
     paste_fd = -1;
     written = remaining = 0;
@@ -208,53 +229,140 @@ static void cancel_gestures(void) {
     finger_axes = 0;
 }
 
+static void reset_keyboard(void) {
+    paired_char = 0;
+    paired_paste = false;
+    memset(held_keys, 0, sizeof held_keys);
+}
+
+static void keyboard_focus(Surface *old, Surface *s) {
+    reset_keyboard();
+    enabled_text = NULL;
+    PendingText *p, *next;
+    wl_list_for_each_safe(p, next, &pending_text, link) {
+        wl_list_remove(&p->link);
+        free(p);
+    }
+    pending_bytes = 0;
+    Resource *r;
+    wl_resource_for_each(r, &text_inputs) {
+        TextInput *input = data(r);
+        input->pending = false;
+        if (owns(r, old)) zwp_text_input_v3_send_leave(r, old->wl);
+    }
+    wl_resource_for_each(r, &keyboards) {
+        if (owns(r, old)) wl_keyboard_send_leave(r, serial(), old->wl);
+        if (owns(r, s)) enter(r, s);
+    }
+    wl_resource_for_each(r, &text_inputs) if (owns(r, s)) zwp_text_input_v3_send_enter(r, s->wl);
+    wl_resource_for_each(r, &devices) if (owns(r, s)) offer_text(r);
+}
+
 static void activate(Surface *s) {
     if (focus == s) return;
     cancel_gestures();
     cancel_copy();
     cancel_paste();
-    Resource *r;
-    wl_resource_for_each(r, &keyboards) {
-        if (owns(r, focus)) wl_keyboard_send_leave(r, serial(), focus->wl);
-        if (owns(r, s)) enter(r, s);
-    }
+    if (focused) keyboard_focus(focus, s);
     focus = s;
-    wl_resource_for_each(r, &devices) if (owns(r, s)) offer_text(r);
+}
+
+static uint32_t mod_mask(const char *name) {
+    unsigned bit = xkb_keymap_mod_get_index(keymap, name);
+    return bit < 32 ? 1u << bit : 0;
 }
 
 static uint32_t xkb_mods(uint32_t n2t_mods) {
     static const char *const mods[] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO};
     uint32_t mask = 0;
     if (right_alt && altgr) {
-        unsigned bit = xkb_keymap_mod_get_index(keymap, "Mod5");
-        if (bit < 32) mask = 1u << bit;
+        mask = mod_mask("Mod5");
         n2t_mods &= ~N2T_MODIFIER_ALT;
     }
-    for (int i = 0; i < 4; i++) {
-        unsigned bit = xkb_keymap_mod_get_index(keymap, mods[i]);
-        if (bit < 32 && (n2t_mods & (1u << i))) mask |= 1u << bit;
-    }
+    for (int i = 0; i < 4; i++)
+        if (n2t_mods & (1u << i)) mask |= mod_mask(mods[i]);
     return mask;
 }
 
 static void key(n2t_key_event k) {
     unsigned id = k.hid_usage & 65535, page = k.hid_usage >> 16;
-    if ((page && page != 7) || id >= 232 || !hid_names[id] || k.action == N2T_KEY_ACTION_REPEAT) return;
+    if (!focused || (page && page != 7) || id >= sizeof held_keys / sizeof *held_keys || !hid_names[id]) return;
     xkb_keycode_t code = xkb_keymap_key_by_name(keymap, hid_names[id]);
     if (code == XKB_KEYCODE_INVALID || code < 8) return;
-    if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
-    last_keys = k.modifiers;
-    last_mods = xkb_mods(last_keys);
+    bool repeat = k.action == N2T_KEY_ACTION_REPEAT;
+    if (!repeat) {
+        if (id == 230) right_alt = k.action != N2T_KEY_ACTION_RELEASE;
+        last_keys = k.modifiers;
+        last_mods = xkb_mods(last_keys);
+        held_keys[id] = false;
+    }
     Resource *r;
     /* Viewer SET stays on the server. Refresh the selection before Ctrl+[Shift+]V. */
-    if (focused && id == 0x19 && k.action == N2T_KEY_ACTION_PRESS &&
-        (k.modifiers & ~N2T_MODIFIER_SHIFT) == N2T_MODIFIER_CTRL)
+    bool paste = id == 0x19 && k.action == N2T_KEY_ACTION_PRESS &&
+                 (k.modifiers & ~N2T_MODIFIER_SHIFT) == N2T_MODIFIER_CTRL;
+    if (paste)
         wl_resource_for_each(r, &devices) if (owns(r, focus)) offer_text(r);
-    wl_resource_for_each(r, &keyboards) if (owns(r, focus)) {
+    wl_resource_for_each(r, &keyboards) if (!repeat && owns(r, focus)) {
         wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
         queue_input();
         wl_keyboard_send_key(r, serial(), now(), code - 8, k.action);
-        if (focused) input_pending = true;
+        input_pending = true;
+        held_keys[id] = k.action == N2T_KEY_ACTION_PRESS;
+    }
+    /* Wayland clients repeat held keys locally. SDL still pairs each repeat with text. */
+    if (!held_keys[id]) return;
+    paired_paste = paste && (k.modifiers & N2T_MODIFIER_SHIFT);
+    bool third = altgr && right_alt;
+    unsigned level = !!(k.modifiers & N2T_MODIFIER_SHIFT) + 2 * third;
+    if (id <= LAST_TEXT_HID && xkb_mods(k.modifiers) == level_mods[level])
+        paired_char = characters[level][id];
+}
+
+static void type_character(uint32_t ch) {
+    if (ch == '\n') ch = '\r';
+    if (!n2t_layout_scalar(ch) && ch != '\r' && ch != '\t') return;
+    for (unsigned level = 0; level < 4; level++) {
+        for (unsigned id = 4; id <= LAST_TEXT_HID; id++) {
+            if (characters[level][id] != ch) continue;
+            uint32_t code = xkb_keymap_key_by_name(keymap, hid_names[id]) - 8;
+            Resource *r;
+            wl_resource_for_each(r, &keyboards) if (owns(r, focus)) {
+                if (level_mods[level] != last_mods)
+                    wl_keyboard_send_modifiers(r, serial(), level_mods[level], 0, 0, 0);
+                wl_keyboard_send_key(r, serial(), now(), code, WL_KEYBOARD_KEY_STATE_PRESSED);
+                wl_keyboard_send_key(r, serial(), now(), code, WL_KEYBOARD_KEY_STATE_RELEASED);
+                if (level_mods[level] != last_mods)
+                    wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
+            }
+            return;
+        }
+    }
+}
+
+static void deliver_text(n2t_string text) {
+    queue_input();
+    input_pending = true;
+    while (text.len) {
+        unsigned n;
+        if (enabled_text) {
+            /* Leave room for Wayland framing and never split a UTF-8 scalar. */
+            char chunk[4001];
+            n = text.len < sizeof chunk ? text.len : sizeof chunk - 1;
+            while (n < text.len && (text.data[n] & 0xc0) == 0x80) n--;
+            memcpy(chunk, text.data, n);
+            chunk[n] = 0;
+            TextInput *input = data(enabled_text);
+            zwp_text_input_v3_send_commit_string(enabled_text, chunk);
+            zwp_text_input_v3_send_done(enabled_text, input->commits);
+        } else {
+            int32_t ch;
+            int bytes = n2t_utf8_decode(text.data, text.len, &ch);
+            if (bytes <= 0) return;
+            n = bytes;
+            type_character(ch);
+        }
+        text.data += n;
+        text.len -= n;
     }
 }
 
@@ -1159,6 +1267,12 @@ static void destroy(Resource *r) {
     Surface *s = data(r);
     wl_list_remove(wl_resource_get_link(r));
     const char *type = wl_resource_get_class(r);
+    if (!strcmp(type, "wl_keyboard") && owns(r, focus)) {
+        Resource *other;
+        wl_resource_for_each(other, &keyboards) if (owns(other, focus)) return;
+        reset_keyboard();
+        return;
+    }
     if (!strcmp(type, "wl_pointer")) {
         Resource *g, *next;
         wl_resource_for_each_safe(g, next, &active_pinches) if (data(g) == r) {
@@ -1174,6 +1288,9 @@ static void destroy(Resource *r) {
     if (!strcmp(type, "wl_region")) {
         pixman_region32_fini(data(r));
         free(s);
+    } else if (!strcmp(type, "zwp_text_input_v3")) {
+        if (enabled_text == r) enabled_text = NULL;
+        free(s);
     } else if (!strcmp(type, "xdg_positioner")) free(s);
     else if (r == s->viewport) {
         s->viewport = NULL;
@@ -1186,6 +1303,8 @@ static void destroy(Resource *r) {
             cancel_gestures();
             cancel_copy();
             cancel_paste();
+            /* The destroyed wl_surface can no longer be named in leave events. */
+            keyboard_focus(NULL, NULL);
             focus = NULL;
         }
         if (s->viewport) wl_resource_set_user_data(s->viewport, NULL);
@@ -1266,6 +1385,58 @@ static bool optional_error(uint16_t op, int rc) {
         rc != -EACCES && rc != -ENOENT && rc != -EEXIST && rc != -ENOSPC && rc != -EINVAL)
         failure = rc;
     return true;
+}
+
+static int text_input(n2t_string text) {
+    if (!n2t_valid_text(text)) return -EPROTO;
+    if (!focused || !focus || !text.len) return 0;
+    int32_t ch;
+    if (paired_char && n2t_utf8_decode(text.data, text.len, &ch) == (int)text.len &&
+        (paired_char == (uint32_t)ch || (paired_char == '\r' && ch == '\n'))) return 0;
+
+    /* A managed paste is a key plus the clipboard contents. SET stays on the server. */
+    bool compare = paired_paste && !optional_error(N2T_OP_CLIPBOARD_GET,
+                                                   n2t_client_clipboard_get(client, target, mime));
+    if (!compare && wl_list_empty(&pending_text)) {
+        deliver_text(text);
+        return 0;
+    }
+    /* Preserve commit order while comparing against the asynchronous GET reply. */
+    size_t size = sizeof(PendingText) + text.len;
+    if (pending_bytes + size > N2T_MAX_PAYLOAD_LEN + sizeof(PendingText)) return -ENOBUFS;
+    PendingText *p = malloc(size);
+    if (!p) return -ENOMEM;
+    pending_bytes += size;
+    p->compare = compare;
+    if (compare) clipboard_requests++;
+    p->request = clipboard_requests;
+    p->text = (n2t_string){memcpy(p + 1, text.data, text.len), text.len};
+    wl_list_insert(pending_text.prev, &p->link);
+    return 0;
+}
+
+static void clipboard_reply(n2t_clipboard_data reply) {
+    /* GETs have ordered replies but no wire ID. Cancelled requests still consume one. */
+    if (clipboard_replies == clipboard_requests) return;
+    clipboard_replies++;
+    bool valid = n2t_paste_matches(reply, mime);
+    if (paste_fd >= 0 && paste_request == clipboard_replies) {
+        if (!valid || !(paste_data = malloc(reply.data.len))) cancel_paste();
+        else {
+            memcpy(paste_data, reply.data.data, reply.data.len);
+            remaining = reply.data.len;
+        }
+    }
+    PendingText *p, *next;
+    wl_list_for_each_safe(p, next, &pending_text, link) {
+        if (p->request != clipboard_replies) break;
+        if (!p->compare || !valid || p->text.len != reply.data.len ||
+            memcmp(p->text.data, reply.data.data, p->text.len))
+            deliver_text(p->text);
+        pending_bytes -= sizeof *p + p->text.len;
+        wl_list_remove(&p->link);
+        free(p);
+    }
 }
 
 static void copy(void) {
@@ -1500,23 +1671,41 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
                                   wl_fixed_from_double(pointer_y - hover->y));
             if (wl_resource_get_version(child) >= 5) wl_pointer_send_frame(child);
         }
+    } else if (REQ(get_text_input)) {
+        TextInput *input = calloc(1, sizeof *input);
+        if (!input) goto oom;
+        wl_resource_set_user_data(child, input);
+        wl_list_insert(&text_inputs, wl_resource_get_link(child));
+        if (focused && owns(child, focus)) zwp_text_input_v3_send_enter(child, focus->wl);
+    } else if (IS(zwp_text_input_v3)) {
+        TextInput *input = data(r);
+        if (REQ(commit)) input->commits++;
+        if (!focused || !owns(r, focus)) return 0;
+        if (REQ(enable)) input->pending = !enabled_text || enabled_text == r;
+        else if (REQ(disable)) input->pending = false;
+        else if (REQ(commit)) {
+            if (input->pending && !enabled_text) enabled_text = r;
+            if (!input->pending && enabled_text == r) enabled_text = NULL;
+            input->pending = enabled_text == r;
+        }
     } else if (REQ(get_keyboard)) {
         wl_keyboard_send_keymap(child, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
         if (v >= 4) wl_keyboard_send_repeat_info(child, 25, 400);
-        if (owns(child, focus)) enter(child, focus);
+        if (focused && owns(child, focus)) enter(child, focus);
     } else if (REQ(get_data_device)) {
-        if (owns(child, focus)) offer_text(child);
+        if (focused && owns(child, focus)) offer_text(child);
     } else if (IS(wl_data_source) && REQ(offer)) {
         if (!strcmp(a[0].s, mime)) wl_resource_set_user_data(r, (void *)mime);
         else if (!s && !strcmp(a[0].s, "text/plain")) wl_resource_set_user_data(r, "text/plain");
     } else if (REQ(set_selection)) selection(r, (Resource *)a[0].o);
     else if (REQ(receive)) {
-        if (paste_pending || paste_fd >= 0 || !focused || !owns(r, focus) ||
+        if (paste_fd >= 0 || !focused || !owns(r, focus) ||
             strcmp(a[0].s, mime) || fcntl(a[1].h, F_SETFL, O_NONBLOCK) < 0) close(a[1].h);
         else {
             paste_fd = a[1].h;
-            paste_pending = !optional_error(N2T_OP_CLIPBOARD_GET, n2t_client_clipboard_get(client, target, mime));
-            if (!paste_pending) cancel_paste();
+            if (optional_error(N2T_OP_CLIPBOARD_GET, n2t_client_clipboard_get(client, target, mime)))
+                cancel_paste();
+            else paste_request = ++clipboard_requests;
         }
     }
     return 0;
@@ -1540,9 +1729,11 @@ static int install_keymap(const char *source, bool third) {
     int rc = text ? n2t_shm_create(strlen(text) + 1, &file) : -ENOMEM;
     if (!rc && (rc = write_shm(file.fd, text, file.size, 0))) n2t_shm_destroy(&file);
     free(text);
-    if (rc) {
+    struct xkb_state *state = rc ? NULL : xkb_state_new(next);
+    if (!state) {
+        if (!rc) n2t_shm_destroy(&file);
         xkb_keymap_unref(next);
-        return rc;
+        return rc ? rc : -ENOMEM;
     }
     if (keymap) n2t_shm_destroy(&keys);
     xkb_keymap_unref(keymap);
@@ -1550,10 +1741,21 @@ static int install_keymap(const char *source, bool third) {
     keymap = next;
     altgr = third;
     last_mods = xkb_mods(last_keys);
+    for (unsigned level = 0; level < 4; level++) {
+        level_mods[level] = (level & 1 ? mod_mask(XKB_MOD_NAME_SHIFT) : 0) |
+                            (level & 2 ? mod_mask("Mod5") : 0);
+        xkb_state_update_mask(state, level_mods[level], 0, 0, 0, 0, 0);
+        for (unsigned id = 4; id <= LAST_TEXT_HID; id++) {
+            xkb_keycode_t code = xkb_keymap_key_by_name(keymap, hid_names[id]);
+            characters[level][id] = code >= 8 && code != XKB_KEYCODE_INVALID ?
+                                     xkb_state_key_get_utf32(state, code) : 0;
+        }
+    }
+    xkb_state_unref(state);
     Resource *r;
     wl_resource_for_each(r, &keyboards) {
         wl_keyboard_send_keymap(r, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
-        if (owns(r, focus)) wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
+        if (focused && owns(r, focus)) wl_keyboard_send_modifiers(r, serial(), last_mods, 0, 0, 0);
     }
     return 0;
 }
@@ -1597,10 +1799,7 @@ static int receive(int timeout) {
         if (m.code >= 0 || m.code == INT32_MIN) return -EPROTO;
         if (m.failed_opcode == N2T_OP_CLIPBOARD_GET || m.failed_opcode == N2T_OP_CLIPBOARD_SET ||
             m.failed_opcode == N2T_OP_SURFACE_TITLE) {
-            if (m.failed_opcode == N2T_OP_CLIPBOARD_GET && paste_pending) {
-                paste_pending = false;
-                cancel_paste();
-            }
+            if (m.failed_opcode == N2T_OP_CLIPBOARD_GET) clipboard_reply((n2t_clipboard_data){0});
             optional_error(m.failed_opcode, m.code);
             return 1;
         }
@@ -1620,6 +1819,17 @@ static int receive(int timeout) {
         DECODE(type);                                                                                             \
         action;                                                                                                   \
     }
+        EVENT(TEXT_INPUT, text_input, {
+            rc = text_input(m.text);
+            if (rc) return rc;
+        })
+        switch (h.opcode) {
+        case N2T_OP_KEY_EVENT: case N2T_OP_TEXT_INPUT: case N2T_OP_TEXT_EDITING:
+        case N2T_OP_KEYMAP: case N2T_OP_POINTER_EVENT: case N2T_OP_SCROLL_EVENT:
+        case N2T_OP_FOCUS_EVENT: case N2T_OP_CURSOR_PRESENCE: case N2T_OP_RESIZE_EVENT:
+            paired_char = 0;
+            paired_paste = false;
+        }
         EVENT(KEYMAP, keymap, {
             bool third;
             char *source = layout_source(m.levels, &third);
@@ -1627,7 +1837,6 @@ static int receive(int timeout) {
             free(source);
         })
         EVENT(KEY_EVENT, key_event, key(m))
-        EVENT(TEXT_INPUT, text_input, if (focused && m.text.len) input_pending = true)
         EVENT(CURSOR_PRESENCE, cursor_presence, {
             if (n2t_client_get_info(client)->caps & N2T_CAP_POINTER_SOURCE) {
                 if (!m.client_id || m.visible > 1) return -EPROTO;
@@ -1647,6 +1856,7 @@ static int receive(int timeout) {
         })
         EVENT(SCROLL_EVENT, scroll_event, pointer((n2t_pointer_event){0}, &m, 0))
         EVENT(FOCUS_EVENT, focus_event, {
+            if (focused != !!m.focused) keyboard_focus(focused ? focus : NULL, m.focused ? focus : NULL);
             focused = m.focused != 0;
             if (!focused) {
                 right_alt = false;
@@ -1675,20 +1885,7 @@ static int receive(int timeout) {
         EVENT(SURFACE_CONFIGURE, surface_configure, resize(m.width, m.height))
         EVENT(SHM_RELEASE, shm_release, if (m.buffer_id == 1) busy = false)
         if (h.opcode == N2T_OP_SURFACE_DESTROY) quit = true;
-        if (h.opcode == N2T_OP_CLIPBOARD_DATA) {
-            DECODE(clipboard_data);
-            if (!paste_pending) return 1;
-            paste_pending = false;
-            if (paste_fd < 0) return 1;
-            if (!n2t_paste_matches(m, mime)) {
-                cancel_paste();
-                return 1;
-            }
-            paste_data = malloc(m.data.len);
-            if (!paste_data) { cancel_paste(); return 1; }
-            memcpy(paste_data, m.data.data, m.data.len);
-            remaining = m.data.len;
-        }
+        EVENT(CLIPBOARD_DATA, clipboard_data, clipboard_reply(m))
     }
     return 1;
 }
@@ -1879,6 +2076,7 @@ static int run(char **cmd) {
     GLOBAL(xdg_wm_base, 2);
 #endif
     GLOBAL(wl_seat, 5);
+    GLOBAL(zwp_text_input_manager_v3, 1);
     if (n2t_client_get_info(client)->caps & N2T_CAP_SCROLL_GESTURES) GLOBAL(zwp_pointer_gestures_v1, 1);
     GLOBAL(wl_data_device_manager, 3);
     sigset_t mask, old;
@@ -2009,6 +2207,8 @@ int main(int argc, char **argv) {
     wl_list_init(&raster.callbacks);
     pixman_region32_init(&dirty);
     wl_list_init(&keyboards);
+    wl_list_init(&text_inputs);
+    wl_list_init(&pending_text);
     wl_list_init(&pointers);
     wl_list_init(&pinches);
     wl_list_init(&active_pinches);

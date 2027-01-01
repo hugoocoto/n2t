@@ -1,15 +1,18 @@
 #undef NDEBUG
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "n2t_server.h"
 #include "../gui/n2t_paste.h"
 #include "n2t_keymap.h"
 #include "capture_probe.h"
 #include "gestures-client.h"
+#include "text-input-client.h"
 #include "xdg-shell-client.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,12 +82,17 @@ static struct wl_surface *expected_hit;
 static bool malformed_copy;
 static struct xdg_wm_base *wm;
 static struct wl_seat *seat;
+static struct zwp_text_input_manager_v3 *text_manager;
+static struct zwp_text_input_v3 *editor;
+static bool typing;
+static uint32_t mods;
 static struct zwp_pointer_gestures_v1 *gestures;
 static const char *expected;
 static unsigned updates;
 
 static void expect_event(const char *event) {
     size_t n = strlen(event);
+    if (strncmp(expected, event, n)) fprintf(stderr, "got '%s', expected '%s'\n", event, expected);
     assert(!strncmp(expected, event, n));
     expected += n;
 }
@@ -130,6 +138,7 @@ static void global(void *data, struct wl_registry *r, uint32_t id, const char *n
     BIND(subs, wl_subcompositor, 1)
     BIND(wm, xdg_wm_base, version)
     BIND(seat, wl_seat, seat_version)
+    if (typing) BIND(text_manager, zwp_text_input_manager_v3, 1)
     BIND(gestures, zwp_pointer_gestures_v1, 1)
     BIND(manager, wl_data_device_manager, 3)
 }
@@ -178,7 +187,23 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
             configured = true;
         } else if ((a[0].i == 96 || a[0].i == 1028) && a[1].i == 80) resized = true;
     } else if (iface == &xdg_surface_interface) xdg_surface_ack_configure(proxy, a[0].u);
-    else if (iface == &wl_keyboard_interface) {
+    else if (iface == &zwp_text_input_v3_interface) {
+        if (!strcmp(name, "enter") || !strcmp(name, "leave")) {
+            assert((void *)a[0].o == surface);
+            expect_event(!strcmp(name, "enter") ? " enter" : " leave");
+        } else {
+            assert(proxy == editor);
+            if (!strcmp(name, "commit_string")) {
+                expect_event(" text=");
+                expect_event(a[0].s);
+            } else {
+                assert(!strcmp(name, "done"));
+                char serial[24];
+                snprintf(serial, sizeof serial, "#%u", a[0].u);
+                expect_event(serial);
+            }
+        }
+    } else if (iface == &wl_keyboard_interface) {
         if (!strcmp(name, "keymap")) {
             char prefix[10];
             assert(a[0].u == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && a[2].u > 100);
@@ -186,7 +211,14 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
             close(a[1].h);
             keymap++;
         } else if (!strcmp(name, "enter")) entered = (void *)a[1].o == surface;
-        else if (!strcmp(name, "key") && a[2].u == 47) {
+        else if (!strcmp(name, "leave")) entered = key = false;
+        else if (typing && !strcmp(name, "modifiers")) mods = a[1].u;
+        else if (typing && !strcmp(name, "key")) {
+            assert(entered);
+            char stroke[40];
+            snprintf(stroke, sizeof stroke, " %c%u/%u", a[3].u ? '+' : '-', a[2].u, mods);
+            expect_event(stroke);
+        } else if (!strcmp(name, "key") && a[2].u == 47) {
             if (a[3].u) {
                 ++pastes;
                 assert(selections == pastes);
@@ -205,6 +237,14 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
             expect_event(" update");
         } else expect_event(a[2].i ? " cancel" : " end");
     } else if (iface == &wl_pointer_interface) {
+        if (typing) {
+            if (!strcmp(name, "enter")) assert((void *)a[1].o == surface);
+            if (!strcmp(name, "button")) {
+                assert(a[2].u == 0x110);
+                expect_event(a[3].u ? " down" : " up");
+            }
+            return 0;
+        }
         if (handoff) {
             if (!strcmp(name, "button")) {
                 assert(a[2].u == 0x110);
@@ -402,7 +442,90 @@ static void check_depth(struct wl_display *d, bool bottom_up, bool cycle) {
     for (int i = 0; i < 130; i++) wl_proxy_destroy((struct wl_proxy *)nodes[i]);
 }
 
+static void await_input(struct wl_display *d, const char *events) {
+    expected = events;
+    while (*expected) assert(wl_display_dispatch(d) >= 0);
+    assert(wl_display_roundtrip(d) >= 0);
+}
+
+static void input_round(struct wl_display *d, const char *events) {
+    assert(wl_display_roundtrip(d) >= 0 && write(1, "R", 1) == 1);
+    await_input(d, events);
+}
+
+static void text_app(struct wl_display *d, struct wl_buffer *buffer, bool managed) {
+    assert(text_manager);
+    wl_surface_attach(surface, buffer, 0, 0);
+    wl_surface_commit(surface);
+    assert(wl_display_roundtrip(d) >= 0 && write(1, "R", 1) == 1);
+    while (!entered) assert(wl_display_dispatch(d) >= 0);
+    /* Each signed stroke records press/release, evdev code and depressed modifier mask. */
+    if (!managed) input_round(d, " +30/0 -30/0 +30/1 -30/1 +2/1 -2/1");
+    editor = zwp_text_input_manager_v3_get_text_input(text_manager, seat);
+    LISTEN(editor, zwp_text_input_v3);
+    await_input(d, " enter");
+    zwp_text_input_v3_enable(editor);
+    if (!managed) {
+        input_round(d, " +30/0 -30/0 +30/1 -30/1 +30/128 -30/128 +30/129 -30/129");
+        assert(!mods);
+    }
+    zwp_text_input_v3_commit(editor);
+    zwp_text_input_v3_commit(editor);
+    zwp_text_input_v3_disable(editor);
+    input_round(d, " text=á猫🙂#2 text=á猫🙂#2 down up");
+    if (managed) {
+        selections = 0;
+        input_round(d, " +47/5 text=paste🙂#2 text=end#2");
+        assert(selections == 1 && offer);
+        int fds[2];
+        assert(!pipe(fds));
+        wl_data_offer_receive(offer, mime, fds[1]);
+        close(fds[1]);
+        assert(wl_display_flush(d) >= 0);
+        char bytes[16];
+        assert(read(fds[0], bytes, sizeof bytes) == 9 && !memcmp(bytes, "paste🙂", 9));
+        close(fds[0]);
+        input_round(d, " -47/0 +47/5 text=other#2 text=end#2");
+        input_round(d, " -47/0 +47/5 -47/0 text=paste🙂#2");
+    } else {
+        char chunks[4040];
+        snprintf(chunks, sizeof chunks, " text=%03999d#2 text=🙂#2", 0);
+        input_round(d, chunks);
+        input_round(d, " +30/0 text=q#2 -30/0 text=q#2 +30/0 -30/0 text=q#2 +30/1 text=q#2 -30/0"
+                       " +30/0 down up text=q#2 -30/0 +30/0 text=qq#2 -30/0");
+        struct zwp_text_input_v3 *second = zwp_text_input_manager_v3_get_text_input(text_manager, seat);
+        LISTEN(second, zwp_text_input_v3);
+        await_input(d, " enter");
+        /* The first editor's disable is still pending. A competing enable must be ignored. */
+        zwp_text_input_v3_enable(second);
+        zwp_text_input_v3_commit(second);
+        input_round(d, " text=first#2");
+        zwp_text_input_v3_commit(editor);
+        input_round(d, " +30/0 -30/0");
+        zwp_text_input_v3_destroy(editor);
+        editor = second;
+        zwp_text_input_v3_enable(editor);
+        zwp_text_input_v3_commit(editor);
+        input_round(d, " text=second#2 +30/0 leave enter +30/0 -30/0");
+        zwp_text_input_v3_enable(editor);
+        zwp_text_input_v3_commit(editor);
+        input_round(d, " text=again#3 +30/0");
+        wl_surface_attach(surface, NULL, 0, 0);
+        wl_surface_commit(surface);
+        await_input(d, " leave");
+        wl_surface_attach(surface, buffer, 0, 0);
+        wl_surface_commit(surface);
+        await_input(d, " enter");
+        input_round(d, " +30/0 -30/0");
+        zwp_text_input_v3_enable(editor);
+        zwp_text_input_v3_commit(editor);
+    }
+    zwp_text_input_v3_destroy(editor);
+    input_round(d, " +30/0 -30/0");
+}
+
 static int app(const char *mode) {
+    typing = !strcmp(mode, "text") || !strcmp(mode, "managed");
     assert(!getenv("DISPLAY") && !getenv("WAYLAND_SOCKET"));
     assert(!strncmp(getenv("WAYLAND_DISPLAY"), "n2t-wl-", 7) && getpgrp() == getpid());
 #ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
@@ -492,6 +615,10 @@ static int app(const char *mode) {
         goto done;
     }
     struct wl_buffer *buffer = keep(wl_shm_pool_create_buffer(pool, 0, 64, 48, stride * 4, WL_SHM_FORMAT_XRGB8888));
+    if (typing) {
+        text_app(d, buffer, !strcmp(mode, "managed"));
+        goto done;
+    }
     if (!strcmp(mode, "small")) {
         for (int y = 0; y < 48; y++)
             for (int x = 0; x < 64; x++) pixels[y * stride + x] = y * 64 + x;
@@ -965,6 +1092,195 @@ static void expect_pixel(int x, int y, const char *rgba) {
     next_message(N2T_OP_FRAME_COMMIT, true);
 }
 
+static void ready_for_input(int fd) {
+    char ch;
+    assert(!n2t_client_flush(viewer, 1000));
+    assert(read(fd, &ch, 1) == 1 && ch == 'R');
+}
+
+static void standalone_text(int fd) {
+    ready_for_input(fd);
+    assert(!n2t_client_send_focus(viewer, id, true));
+    ready_for_input(fd);
+    assert(!n2t_client_send_text(viewer, id, "a🙂A!"));
+    ready_for_input(fd);
+    uint8_t levels[N2T_LAYOUT_BYTES] = {'q', [4] = 'Q', [8] = '@', [12] = 0xac, [13] = 0x20};
+    assert(!n2t_client_send_keymap(viewer, id, &(n2t_keymap){{levels, sizeof levels}}));
+    assert(!n2t_client_send_text(viewer, id, "qQ@€"));
+    ready_for_input(fd);
+    n2t_pointer_event down = {4, 5, 1, N2T_POINTER_ACTION_PRESS, 0}, up = down;
+    up.action = N2T_POINTER_ACTION_RELEASE;
+    for (int i = 0; i < 2; i++) assert(!n2t_client_send_text(viewer, id, "á猫🙂"));
+    assert(!n2t_client_send_pointer(viewer, id, &down));
+    assert(!n2t_client_send_pointer(viewer, id, &up));
+    ready_for_input(fd);
+    char boundary[4004];
+    snprintf(boundary, sizeof boundary, "%03999d🙂", 0);
+    assert(!n2t_client_send_text(viewer, id, boundary));
+    ready_for_input(fd);
+    n2t_key_event press = {4, 0, N2T_KEY_ACTION_PRESS}, release = {4, 0, N2T_KEY_ACTION_RELEASE};
+    assert(!n2t_client_send_key(viewer, id, &press));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_REPEAT}));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &release));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &press));
+    assert(!n2t_client_send_key(viewer, id, &release));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS}));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &release));
+    assert(!n2t_client_send_key(viewer, id, &press));
+    assert(!n2t_client_send_pointer(viewer, id, &down));
+    assert(!n2t_client_send_pointer(viewer, id, &up));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_key(viewer, id, &release));
+    assert(!n2t_client_send_key(viewer, id, &press));
+    assert(!n2t_client_send_text(viewer, id, "qq"));
+    assert(!n2t_client_send_key(viewer, id, &release));
+    ready_for_input(fd);
+    assert(!n2t_client_send_text(viewer, id, "first"));
+    ready_for_input(fd);
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    ready_for_input(fd);
+    assert(!n2t_client_send_text(viewer, id, "second"));
+    assert(!n2t_client_send_key(viewer, id, &press));
+    assert(!n2t_client_send_focus(viewer, id, false));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    assert(!n2t_client_send_focus(viewer, id, true));
+    assert(!n2t_client_send_text(viewer, id, "q"));
+    ready_for_input(fd);
+    assert(!n2t_client_send_text(viewer, id, "again"));
+    assert(!n2t_client_send_key(viewer, id, &press));
+    for (int i = 0; i < 2; i++) {
+        ready_for_input(fd);
+        assert(!n2t_client_send_text(viewer, id, "q"));
+    }
+    assert(!n2t_client_flush(viewer, 1000));
+}
+
+static void *serve(void *server) {
+    assert(!n2t_server_run(server));
+    return NULL;
+}
+
+static n2t_client *admit(n2t_server *server, n2t_grant grant) {
+    n2t_transport *a, *b;
+    assert(!n2t_transport_socketpair(&a, &b));
+    assert(!n2t_server_admit(server, a, &grant));
+    return n2t_client_from_transport(b);
+}
+
+static void managed_text(const char *self) {
+    char dir[] = "/tmp/n2t-wl-XXXXXX", path[128];
+    assert(mkdtemp(dir) && !setenv("XDG_RUNTIME_DIR", dir, 1));
+    snprintf(path, sizeof path, "%s/n2t.sock", dir);
+    n2t_server_config cfg;
+    assert(!n2t_server_config_defaults(&cfg));
+    n2t_server *server = n2t_server_create(&cfg);
+    assert(server && !n2t_server_listen_unix(server, path));
+    uint64_t render = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
+    uint64_t manage = N2T_CAP_DESKTOP_LAYOUT | N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_VIEW;
+    n2t_client *output = admit(server, (n2t_grant){.view_id = 1, .role = N2T_CLIENT_ROLE_VIEWER,
+                                                   .caps = render, .writer = true, .raw = true});
+    n2t_client *controller = admit(server, (n2t_grant){
+        .view_id = 2, .desktop_view_id = 1, .role = N2T_CLIENT_ROLE_PLUGIN,
+        .caps = manage, .writer = true, .raw = true});
+    int sync[2];
+    assert(!pipe(sync));
+    pid_t plugin = fork();
+    assert(plugin >= 0);
+    if (!plugin) {
+        assert(!prctl(PR_SET_PDEATHSIG, SIGTERM));
+        close(sync[0]);
+        assert(dup2(sync[1], 1) == 1);
+        close(sync[1]);
+        execl(BIN_DIR "/n2t-wl", "n2t-wl", "--width", "64", "--height", "48",
+              "--software", "--", self, "managed", NULL);
+        _exit(1);
+    }
+    close(sync[1]);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, serve, server));
+    assert(!n2t_client_handshake(output, N2T_CLIENT_ROLE_VIEWER, render, "output"));
+    assert(!n2t_client_desktop_output_size(output, &(n2t_desktop_output_size){64, 48, 1}));
+    uint8_t bytes[128] = {1};
+    assert(!n2t_client_desktop_input(output, &(n2t_desktop_input){1, 1, N2T_OP_FOCUS_EVENT, {bytes, 1}}));
+    viewer = output;
+    next(N2T_OP_DESKTOP_SCENE);
+    viewer = controller;
+    assert(!n2t_client_handshake(viewer, N2T_CLIENT_ROLE_PLUGIN, manage, "manager"));
+    ready_for_input(sync[0]);
+    assert(!n2t_client_session_list_managed(viewer, &(n2t_session_list_managed){1}));
+    n2t_bytes b = next(N2T_OP_SESSION_SNAPSHOT);
+    n2t_session_snapshot list;
+    n2t_managed_info row;
+    assert(n2t_decode_session_snapshot(&list, b.data, b.len) > 0);
+    assert(n2t_decode_managed_info(&row, list.sessions.data, list.sessions.len) > 0);
+    assert(!n2t_client_session_attach_managed(viewer, &(n2t_session_attach_managed){
+        2, row.session_id, row.launch_id, N2T_VIEW_MODE_WRITER}));
+    n2t_desktop_event layout;
+    do {
+        b = next(N2T_OP_DESKTOP_EVENT);
+        assert(n2t_decode_desktop_event(&layout, b.data, b.len) > 0);
+    } while (!layout.sources.len || !layout.width);
+    n2t_desktop_source src;
+    assert(n2t_decode_desktop_source(&src, layout.sources.data, layout.sources.len) > 0);
+    int n = n2t_encode_desktop_placement(bytes, sizeof bytes, &(n2t_desktop_placement){
+        1, src.session_id, src.launch_id, src.surface_id, src.generation, 0, 0, 64, 48, 0, 0, 64, 48,
+        N2T_VIEW_MODE_WRITER, 0, 0, 0});
+    assert(n > 0 && !n2t_client_desktop_set_layout(viewer, &(n2t_desktop_set_layout){
+        3, layout.revision, 1, 1, src.surface_id, src.generation, {bytes, n}}));
+    next(N2T_OP_DESKTOP_RESULT);
+    viewer = output;
+    n2t_desktop_scene scene;
+    do {
+        b = next(N2T_OP_DESKTOP_SCENE);
+        assert(n2t_decode_desktop_scene(&scene, b.data, b.len) > 0);
+    } while (!scene.layers.len);
+#define INPUT(op, type, ...) do { \
+    n = n2t_encode_##type(bytes, sizeof bytes, &(n2t_##type){__VA_ARGS__}); \
+    assert(n > 0 && !n2t_client_desktop_input(output, &(n2t_desktop_input){ \
+        scene.revision, scene.input_epoch, N2T_OP_##op, {bytes, n}})); \
+} while (0)
+    ready_for_input(sync[0]);
+    for (int i = 0; i < 2; i++) INPUT(TEXT_INPUT, text_input, {"á猫🙂", 9});
+    INPUT(POINTER_EVENT, pointer_event, 4, 5, 1, N2T_POINTER_ACTION_PRESS, 0);
+    INPUT(POINTER_EVENT, pointer_event, 4, 5, 1, N2T_POINTER_ACTION_RELEASE, 0);
+    ready_for_input(sync[0]);
+    INPUT(CLIPBOARD_SET, clipboard_set, {mime, sizeof mime - 1}, {(const uint8_t *)"paste🙂", 9});
+    unsigned paste = N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT;
+    INPUT(KEY_EVENT, key_event, 0x19, paste, N2T_KEY_ACTION_PRESS);
+    INPUT(TEXT_INPUT, text_input, {"paste🙂", 9});
+    INPUT(TEXT_INPUT, text_input, {"paste🙂", 9});
+    INPUT(TEXT_INPUT, text_input, {"end", 3});
+    ready_for_input(sync[0]);
+    INPUT(KEY_EVENT, key_event, 0x19, 0, N2T_KEY_ACTION_RELEASE);
+    INPUT(KEY_EVENT, key_event, 0x19, paste, N2T_KEY_ACTION_PRESS);
+    INPUT(TEXT_INPUT, text_input, {"other", 5});
+    INPUT(TEXT_INPUT, text_input, {"end", 3});
+    ready_for_input(sync[0]);
+    INPUT(KEY_EVENT, key_event, 0x19, 0, N2T_KEY_ACTION_RELEASE);
+    INPUT(KEY_EVENT, key_event, 0x19, paste, N2T_KEY_ACTION_PRESS);
+    INPUT(KEY_EVENT, key_event, 0x19, 0, N2T_KEY_ACTION_RELEASE);
+    INPUT(TEXT_INPUT, text_input, {"paste🙂", 9});
+    ready_for_input(sync[0]);
+    INPUT(TEXT_INPUT, text_input, {"a", 1});
+#undef INPUT
+    assert(!n2t_client_flush(output, 1000));
+    close(sync[0]);
+    int status;
+    assert(waitpid(plugin, &status, 0) == plugin && status == 0);
+    n2t_server_stop(server);
+    assert(!pthread_join(thread, NULL));
+    n2t_client_destroy(controller);
+    n2t_client_destroy(output);
+    n2t_server_destroy(server);
+    assert(!rmdir(dir));
+}
+
 static void exercise(const char *self, const char *codec, const char *mode, const char *fps) {
     bool grow = !strcmp(mode, "grow");
     stall = grow || !strcmp(mode, "stall");
@@ -1031,6 +1347,12 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     title("wl-test-title");
     n2t_raster_tile tile;
     int status;
+    if (!strcmp(mode, "text")) {
+        standalone_text(sync[0]);
+        close(sync[0]);
+        close(counter);
+        goto done;
+    }
     if (stall) {
         assert(!kill(server, SIGSTOP) && waitpid(server, &status, WUNTRACED) == server && WIFSTOPPED(status));
         assert(write(sync[0], "S", 1) == 1);
@@ -1313,6 +1635,9 @@ int main(int argc, char **argv) {
     test_plane_size();
 #endif
     assert(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+    assert(!setenv("XKB_DEFAULT_LAYOUT", "us", 1) && !unsetenv("XKB_DEFAULT_VARIANT"));
+    exercise(argv[0], NULL, "text", "off");
+    managed_text(argv[0]);
     exercise(argv[0], "raw", "small", "off");
     exercise(argv[0], NULL, "small", "0"); /* Negotiate SHM below the attach size. */
     exercise(argv[0], "raw", "stall", "off");
