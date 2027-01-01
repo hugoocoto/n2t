@@ -1,0 +1,178 @@
+name: Android Play internal
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - android/**
+      - iroh/**
+      - libn2t/**
+      - platform/**
+      - protocol/**
+      - .github/workflows/android-alpha.yml
+      - .github/publish-android.sh
+      - tests/test_android_play.sh
+  workflow_dispatch:
+
+concurrency:
+  group: android-alpha-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Compute Play version code
+        id: version
+        env:
+          ANDROID_VERSION_CODE_BASE: ${{ vars.ANDROID_VERSION_CODE_BASE }}
+        run: |
+          if [[ ! $ANDROID_VERSION_CODE_BASE =~ ^[0-9]{1,10}$ ]]; then
+            echo 'Set ANDROID_VERSION_CODE_BASE to the highest historical Play version code (0 for a new app).' >&2
+            exit 1
+          fi
+          code=$((10#$ANDROID_VERSION_CODE_BASE + GITHUB_RUN_NUMBER))
+          (( code >= 1 && code <= 2100000000 ))
+          echo "version_code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Test Play publishing offline
+        run: bash tests/test_android_play.sh
+
+      - name: Test JNI transport on the Linux host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsodium-dev libzstd-dev liblz4-dev
+          cc -O2 -g -Wall -Wextra -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -Ilibn2t -Iprotocol -Iplatform \
+            android/app/src/test/cpp/transport.c protocol/n2t_proto.c \
+            platform/posix/*.c platform/linux/*.c \
+            libn2t/n2t_{client,transport,crypto,frame,ring,compress,draw,ws}.c \
+            -lsodium -lzstd -llz4 -lm -pthread -o "$RUNNER_TEMP/android-transport"
+          "$RUNNER_TEMP/android-transport"
+
+      - name: Test Iroh on the host and install the Android ARM64 target
+        run: |
+          rustup default stable
+          cargo test --locked --manifest-path iroh/Cargo.toml --package n2t-iroh-android -- --test-threads=1
+          rustup target add aarch64-linux-android
+
+      - name: Install Android SDK and NDK, run unit tests and build unsigned bundle
+        working-directory: android
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}
+          for bin in "$ANDROID_HOME"/cmdline-tools/{latest,*}/bin; do
+            [[ -x "$bin/sdkmanager" ]] || continue
+            export PATH="$bin:$PATH"
+            break
+          done
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          ./gradlew --no-daemon -Pn2tIroh=true -Pn2tVersionCode="$VERSION_CODE" \
+            :app:testDebugUnitTest :app:testReleaseUnitTest :app:bundleRelease
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: google-play-internal
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require current main on reruns
+        if: github.run_attempt != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) ||
+             [[ ! $tip =~ ^[0-9a-f]{40}$ || $tip != "$GITHUB_SHA" ]]; then
+            echo 'Cannot confirm this rerun matches main. Dispatch a fresh run on main.' >&2
+            exit 1
+          fi
+
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-aab
+          path: ${{ runner.temp }}/bundle
+
+      - name: Sign and verify the bundle with the upload key
+        shell: bash
+        env:
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          keystore=$(mktemp "$RUNNER_TEMP/upload.XXXXXXXX")
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          jarsigner -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -keypass:env ANDROID_KEY_PASSWORD -signedjar "$RUNNER_TEMP/signed.aab" \
+            "$RUNNER_TEMP/bundle/app-release.aab" "$ANDROID_KEY_ALIAS"
+          # jarsigner can exit successfully for an unsigned archive.
+          jarsigner -verify -strict -keystore "$keystore" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            "$RUNNER_TEMP/signed.aab" "$ANDROID_KEY_ALIAS" | grep -Fx 'jar verified.'
+
+      - name: Check ARM64 libraries and 16 KiB LOAD alignment
+        run: |
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          unzip -q "$RUNNER_TEMP/signed.aab" 'base/lib/arm64-v8a/*.so' -d "$dir"
+          cd "$dir/base/lib/arm64-v8a"
+          test -s libn2t_android.so
+          test -s libn2t_iroh.so
+          for lib in ./*.so; do
+            echo "Checking $lib"
+            headers=$(readelf -Whl "$lib" 2>"$dir/errors") || { cat "$dir/errors" >&2; exit 1; }
+            if [[ -s $dir/errors ]]; then cat "$dir/errors" >&2; exit 1; fi
+            grep -Eq '^ *Machine: +AArch64$' <<< "$headers"
+            grep -Eq '^ *Type: +DYN ' <<< "$headers"
+            alignments=$(awk '$1 == "LOAD" {print $NF}' <<< "$headers")
+            test -n "$alignments"
+            while read -r align; do
+              [[ $align =~ ^0x[0-9a-fA-F]+$ ]]
+              (( align >= 16384 ))
+            done <<< "$alignments"
+          done
+
+      - name: Get Google Play access token
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Publish to Google Play internal
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PLAY_INTERNAL_TRACK: ${{ vars.PLAY_INTERNAL_TRACK }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: bash .github/publish-android.sh "$RUNNER_TEMP/signed.aab" "$VERSION_CODE"
+
+      - name: Remove signed bundle
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signed.aab"

@@ -1,3 +1,5 @@
+import com.android.build.api.variant.HostTestBuilder
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -19,7 +21,9 @@ android {
         manifestPlaceholders["appLabel"] = "n2t"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
+        versionCode = providers.gradleProperty("n2tVersionCode").getOrElse("1")
+            .toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
+            ?: throw GradleException("n2tVersionCode must be an integer in 1..2100000000")
         versionName = "0.1-alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val header = rootProject.file("../protocol/n2t_proto.h").readText()
@@ -51,6 +55,12 @@ android {
     }
 }
 
+androidComponents {
+    beforeVariants(selector().withBuildType("release")) {
+        it.hostTests.getValue(HostTestBuilder.UNIT_TEST_TYPE).enable = true
+    }
+}
+
 if (irohEnabled) {
     for (buildType in listOf("debug", "release")) {
         android.sourceSets.getByName(buildType).manifest.srcFile("src/iroh/AndroidManifest.xml")
@@ -68,7 +78,7 @@ if (irohEnabled) {
         environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
         environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
         workingDir(rootProject.file("../iroh"))
-        commandLine("cargo", "build", "--release", "--package", "n2t-iroh-android",
+        commandLine("cargo", "build", "--locked", "--release", "--package", "n2t-iroh-android",
             "--target", target, "--target-dir", targetDir.get().asFile)
     }
     val stageIroh = tasks.register<Sync>("stageIroh") {

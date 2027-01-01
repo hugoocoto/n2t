@@ -104,7 +104,8 @@ class SshTransportTest {
         probe.posted(80) { false }
         assertTrue(samples.isEmpty())
         probe.posted(90) { it == 7 }
-        assertEquals(listOf(10L to 30L), samples)
+        if (BuildConfig.BUILD_TYPE == "release") assertFalse(BuildConfig.DEBUG)
+        assertEquals(if (BuildConfig.BUILD_TYPE == "debug") listOf(10L to 30L) else emptyList(), samples)
     }
 
     @Test fun fastPrimarySkipsAlternateAndFastFailureStartsItImmediately() {

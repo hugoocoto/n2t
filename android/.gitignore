@@ -4,4 +4,11 @@
 .cxx/
 build/
 local.properties
+key.properties
+keystore.properties
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
 *.iml

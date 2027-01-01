@@ -766,6 +766,9 @@ For C plugins, [`n2t_ui.h`](../plugins/imgui/n2t_ui.h) exposes immediate-mode wi
 
 ## Packaging
 
+See [Android releases](android-releases.md) for Google Play internal testing,
+upload signing and local APKs.
+
 The [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) builds n2t on each push to `main` for the rolling `nightly` tag and reuses unchanged archives. It stages archives by SHA-256 before uploading the launcher and retains the previous launcher's archives until the next publication attempt. GitHub Actions keeps `nightly` marked as Latest. Release Please opens a version PR based on Conventional Commits. Squash-merging it creates a versioned release. The workflow repackages the launcher with that tag so its downloads stay pinned to the version.
 
 Review [the input list](../tools/dist.sh)
