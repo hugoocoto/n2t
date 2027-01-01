@@ -1,5 +1,8 @@
 use super::*;
+use std::{io::ErrorKind, net::UdpSocket};
 use tokio::net::{TcpListener, TcpSocket};
+
+const BANNER: &[u8] = b"SSH-2.0-n2t_test\r\n";
 
 #[test]
 fn dial_arguments() -> Result<()> {
@@ -105,6 +108,7 @@ fn persistent_private_key() -> Result<()> {
     let state = dir.path().join("n2t");
     let id = identity(&state)?.public();
     assert_eq!(identity(&state)?.public(), id);
+    assert!(!state.join("iroh.enabled").try_exists()?);
     assert_eq!(
         fs::read_to_string(state.join("iroh.id"))?,
         format!("{}\n", id.to_z32())
@@ -185,7 +189,7 @@ async fn control_and_forwarding() -> Result<()> {
                 let mut output = Vec::new();
                 dial.run(&b"request"[..], &mut output, transport::loopback())
                     .await?;
-                assert_eq!(output, b"response");
+                assert_eq!(output, [BANNER, b"\0\xffresponse"].concat());
                 Ok::<_, anyhow::Error>(())
             };
             let backend = async { respond(local.accept().await?.0).await };
@@ -253,9 +257,293 @@ async fn control_and_forwarding() -> Result<()> {
 async fn respond(
     mut socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> Result<()> {
+    // Include binary bytes in the banner write to exercise buffered read-ahead.
+    socket.write_all(&[BANNER, b"\0\xff"].concat()).await?;
     let mut data = Vec::new();
     socket.read_to_end(&mut data).await?;
     assert_eq!(data, b"request");
     socket.write_all(b"response").await?;
+    Ok(())
+}
+
+fn loopback_dial(server: &Endpoint) -> Result<Dial> {
+    let mut dial = Dial::parse(std::iter::once(server.id().to_z32()))?;
+    dial.remote = dial.remote.with_ip_addr(server.bound_sockets()[0]);
+    Ok(dial)
+}
+
+async fn accept_ssh(server: &Endpoint, backend: &TcpListener) -> Result<()> {
+    let routes = Routes {
+        id: server.id().to_z32(),
+        ssh: backend.local_addr()?,
+        enrollment: Mutex::new(None),
+    };
+    routes
+        .accept(server.accept().await.context("SSH listener closed")?)
+        .await
+}
+
+#[tokio::test]
+async fn ssh_rejects_non_ssh_before_forwarding() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let server = transport::loopback().await?;
+        let client = transport::loopback().await?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let oversized = [b"SSH-2.0-".as_slice(), &[b'x'; 247], b"\n"].concat();
+        for banner in [
+            b"220 SMTP ready\r\n".as_slice(),
+            b"SSH-invalid\r\n",
+            &oversized,
+            b"SSH-2.0-incomplete",
+            b"",
+        ] {
+            let peer = async {
+                let conn = client
+                    .connect(loopback_dial(&server)?.remote, transport::SSH)
+                    .await?;
+                let (mut send, mut recv) = conn.open_bi().await?;
+                send.write_all(b"private request").await?;
+                assert!(!matches!(recv.read(&mut [0]).await, Ok(Some(_))));
+                Ok::<_, anyhow::Error>(())
+            };
+            let exchange = async {
+                let (mut socket, _) = backend.accept().await?;
+                if !banner.is_empty() {
+                    socket.write_all(banner).await?;
+                    socket.shutdown().await?;
+                }
+                assert_eq!(socket.read(&mut [0]).await?, 0);
+                Ok::<_, anyhow::Error>(())
+            };
+            let (handler, peer, exchange) =
+                tokio::join!(accept_ssh(&server, &backend), peer, exchange);
+            let error = handler.unwrap_err();
+            assert_eq!(error.is::<tokio::time::error::Elapsed>(), banner.is_empty());
+            peer?;
+            exchange?;
+        }
+        client.close().await;
+        server.close().await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn half_close_timeout_releases_handler_slot() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let server = transport::loopback().await?;
+        let client = transport::loopback().await?;
+        let (peer, daemon) = tokio::join!(
+            client.connect(loopback_dial(&server)?.remote, transport::SSH),
+            async { server.accept().await.unwrap().await }
+        );
+        let (peer, daemon) = (peer?, daemon?);
+        let mut tasks = JoinSet::new();
+        for local_first in [true, false] {
+            let (mut tx, mut rx) = peer.open_bi().await?;
+            tx.write_all(b"?").await?;
+            let (send, recv) = daemon.accept_bi().await?;
+            let (mut local, proxy) = io::duplex(16);
+            tasks.spawn(transport::forward_with_timeout(
+                proxy,
+                send,
+                recv,
+                Duration::from_millis(150),
+            ));
+            assert_eq!(local.read_u8().await?, b'?');
+            if local_first {
+                local.shutdown().await?;
+                assert_eq!(rx.read(&mut [0]).await?, None);
+                tx.write_all(b"!").await?;
+                assert_eq!(local.read_u8().await?, b'!');
+            } else {
+                tx.finish()?;
+                assert_eq!(local.read(&mut [0]).await?, 0);
+                local.write_all(b"!").await?;
+                assert_eq!(rx.read_u8().await?, b'!');
+            }
+            // Hold the other write half open until the handler frees its slot.
+            let error = tasks.join_next().await.unwrap()?.unwrap_err();
+            assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+            assert!(tasks.is_empty());
+        }
+        client.close().await;
+        server.close().await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn iroh_abrupt_peer_disconnect() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let server = transport::loopback().await?;
+        let client = transport::loopback().await?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let peer = async {
+            let conn = client
+                .connect(loopback_dial(&server)?.remote, transport::SSH)
+                .await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(b"request").await?;
+            let mut banner = [0; BANNER.len()];
+            recv.read_exact(&mut banner).await?;
+            assert_eq!(banner, BANNER);
+            let mut reply = [0; 8];
+            recv.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"response");
+            conn.close(1u8.into(), b"test peer disconnected");
+            Ok::<_, anyhow::Error>(())
+        };
+        let exchange = async {
+            let (mut socket, _) = backend.accept().await?;
+            socket.write_all(BANNER).await?;
+            let mut request = [0; 7];
+            socket.read_exact(&mut request).await?;
+            assert_eq!(&request, b"request");
+            socket.write_all(b"response").await?;
+            assert_eq!(socket.read(&mut request).await?, 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        let handler = async {
+            let error = accept_ssh(&server, &backend)
+                .await
+                .expect_err("peer closed with both stream halves open");
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(ErrorKind::NotConnected),
+                "{error:#}"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(handler, peer, exchange)?;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    })
+    .await
+    .context("abrupt peer disconnect did not release the SSH handler and backend")?
+}
+
+#[tokio::test]
+async fn iroh_half_close_drains_reply() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let server = transport::loopback().await?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let client = transport::loopback().await?;
+        let (mut desktop, proxy) = io::duplex(64);
+        let (input, output) = io::split(proxy);
+        let exchange = async {
+            desktop.write_all(b"request").await?;
+            desktop.shutdown().await?;
+            let mut reply = Vec::new();
+            desktop.read_to_end(&mut reply).await?;
+            assert_eq!(reply, [BANNER, b"\0\xffresponse"].concat());
+            Ok::<_, anyhow::Error>(())
+        };
+        let backend_exchange = async { respond(backend.accept().await?.0).await };
+        tokio::try_join!(
+            accept_ssh(&server, &backend),
+            loopback_dial(&server)?.run(input, output, async { Ok(client) }),
+            exchange,
+            backend_exchange,
+        )?;
+        server.close().await;
+        Ok(())
+    })
+    .await
+    .context("SSH half-close did not drain the reply and release the handler")?
+}
+
+#[tokio::test]
+async fn iroh_repeated_dial_close_releases_listeners() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("iroh.sock");
+        let control = bind_control(&path)?;
+        let state = dir.path().join("state");
+        private_dir(&state)?;
+        let marker = state.join("iroh.enabled");
+        let target = dir.path().join("untouched");
+        fs::write(&target, b"untouched")?;
+        std::os::unix::fs::symlink(&target, &marker)?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let server = transport::loopback().await?;
+        let server_addr = server.bound_sockets()[0];
+        let cycles = async {
+            // Exceed the daemon's 128-task limit to catch unreaped handlers.
+            for cycle in 1..=129 {
+                let client = transport::loopback().await?;
+                let client_addr = client.bound_sockets()[0];
+                let closed = client.closed();
+                let (mut stdin, input) = io::duplex(16);
+                stdin.write_all(b"?").await?;
+                let mut reply = Vec::new();
+                let exchange = async {
+                    let (mut socket, _) = backend.accept().await?;
+                    socket.write_all(BANNER).await?;
+                    let mut request = [0; 1];
+                    socket.read_exact(&mut request).await?;
+                    assert_eq!(&request, b"?");
+                    socket.write_all(b"!").await?;
+                    socket.shutdown().await?;
+                    assert_eq!(socket.read(&mut request).await?, 0);
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(
+                    loopback_dial(&server)?.run(input, &mut reply, async { Ok(client) }),
+                    exchange,
+                )
+                .with_context(|| format!("SSH dial/close cycle {cycle}"))?;
+                assert_eq!(reply, [BANNER, b"!"].concat());
+                closed.await;
+                wait_for_udp_release(client_addr)
+                    .await
+                    .with_context(|| format!("rebind client UDP socket after cycle {cycle}"))?;
+            }
+            server.close().await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(
+            serve(&server, control, backend.local_addr()?, &state),
+            cycles
+        )?;
+        let meta = fs::symlink_metadata(marker)?;
+        assert!(meta.is_file());
+        assert_eq!(meta.uid(), uid());
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read(target)?, b"untouched");
+        drop(server);
+        wait_for_udp_release(server_addr)
+            .await
+            .context("rebind server UDP socket after shutdown")?;
+        assert_eq!(
+            UnixStream::connect(&path).await.unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        Ok(())
+    })
+    .await
+    .context("repeated SSH dials or listener shutdown stalled")?
+}
+
+async fn wait_for_udp_release(addr: SocketAddr) -> Result<()> {
+    // Iroh's socket tasks can relinquish the port after close completes.
+    timeout(Duration::from_secs(1), async {
+        loop {
+            match UdpSocket::bind(addr) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
     Ok(())
 }

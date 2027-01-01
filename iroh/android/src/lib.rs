@@ -17,7 +17,14 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, runtime::Runtime, sync::OnceCell, time::timeout};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    runtime::Runtime,
+    sync::OnceCell,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -37,8 +44,20 @@ async fn endpoint() -> Result<&'static Endpoint> {
     ENDPOINT.get_or_try_init(|| transport::endpoint(None)).await
 }
 
+async fn accept_authenticated(listener: TcpListener, token: [u8; 32]) -> Result<TcpStream> {
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let mut received = [0; 32];
+        let read = timeout(Duration::from_millis(500), socket.read_exact(&mut received)).await;
+        if matches!(read, Ok(Ok(_))) && bool::from(received.ct_eq(&token)) {
+            return Ok(socket);
+        }
+    }
+}
+
 async fn bridge(
     listener: TcpListener,
+    token: [u8; 32],
     remote: EndpointAddr,
     alpn: &'static [u8],
     preface: Option<[u8; 32]>,
@@ -46,8 +65,7 @@ async fn bridge(
     cancel: CancellationToken,
 ) -> Result<()> {
     let setup = async {
-        let (socket, _) = listener.accept().await?;
-        drop(listener);
+        let socket = accept_authenticated(listener, token).await?;
         socket.set_nodelay(true)?;
         let conn = endpoint().await?.connect(remote, alpn).await?;
         let (mut send, recv) = conn.open_bi().await?;
@@ -135,26 +153,33 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeInit(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDial(
+pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDialAuthenticated(
     env: JNIEnv,
     _: JObject,
     id: JString,
     alpn: JString,
     preface: JByteArray,
     timeout_ms: jint,
+    token: JByteArray,
 ) -> jlongArray {
     jni_call(env, |env| {
         let rt = RUNTIME.get().context("Iroh is not initialized")?;
         ensure!(timeout_ms > 0, "Invalid Iroh timeout");
         let remote = parse_id(&String::from(env.get_string(&id)?))?;
         let protocol: String = env.get_string(&alpn)?.into();
+        let read32 = |array: &JByteArray| -> Result<[u8; 32]> {
+            ensure!(
+                !array.is_null() && env.get_array_length(array)? == 32,
+                "Invalid Iroh field length"
+            );
+            let mut bytes = [0; 32];
+            env.get_byte_array_region(array, 0, &mut bytes)?;
+            Ok(bytes.map(|b| b as u8))
+        };
+        let token = read32(&token)?;
         let (alpn, preface) = match protocol.as_bytes() {
             transport::SSH if preface.is_null() => (transport::SSH, None),
-            transport::ENROLL if !preface.is_null() && env.get_array_length(&preface)? == 32 => {
-                let mut bytes = [0; 32];
-                env.get_byte_array_region(&preface, 0, &mut bytes)?;
-                (transport::ENROLL, Some(bytes.map(|b| b as u8)))
-            }
+            transport::ENROLL => (transport::ENROLL, Some(read32(&preface)?)),
             _ => bail!("Invalid Iroh protocol or preface"),
         };
         let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0)))?;
@@ -165,7 +190,7 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDial(
         HANDLES.lock().unwrap().insert(id, cancel.clone());
         rt.spawn(async move {
             let limit = Duration::from_millis(timeout_ms as u64);
-            let _ = bridge(listener, remote.into(), alpn, preface, limit, cancel).await;
+            let _ = bridge(listener, token, remote.into(), alpn, preface, limit, cancel).await;
             close(id);
         });
         Ok(result.into_raw())
@@ -187,10 +212,7 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeClose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
-    };
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn canonical_z32() -> Result<()> {
@@ -211,6 +233,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_wrong_and_stalled_clients_then_accepts_token() -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let token = [0xab; 32];
+            let task = tokio::spawn(accept_authenticated(listener, token));
+            let mut wrong = TcpStream::connect(addr).await?;
+            let mut invalid = token;
+            invalid[31] ^= 1;
+            wrong.write_all(&invalid).await?;
+            assert_eq!(wrong.read(&mut [0]).await?, 0);
+
+            let mut stalled = TcpStream::connect(addr).await?;
+            stalled.write_all(&token[..31]).await?;
+            let mut client = TcpStream::connect(addr).await?;
+            client.write_all(&token).await?;
+            client.write_all(b"ok").await?;
+            assert_eq!(stalled.read(&mut [0]).await?, 0);
+            let mut accepted = task.await??;
+            let mut payload = [0; 2];
+            accepted.read_exact(&mut payload).await?;
+            assert_eq!(&payload, b"ok");
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn bridge_preface_and_cancel() -> Result<()> {
         let limit = Duration::from_secs(5);
         timeout(limit, async {
@@ -221,9 +271,12 @@ mod tests {
                 .with_ip_addr(stalled.local_addr()?);
             let listen = TcpListener::bind("127.0.0.1:0").await?;
             let mut socket = TcpStream::connect(listen.local_addr()?).await?;
+            let token = [17; 32];
+            socket.write_all(&token).await?;
             let cancel = CancellationToken::new();
             let task = tokio::spawn(bridge(
                 listen,
+                token,
                 remote,
                 transport::SSH,
                 None,
@@ -243,6 +296,7 @@ mod tests {
             HANDLES.lock().unwrap().insert(1, cancel.clone());
             let task = tokio::spawn(bridge(
                 listen,
+                token,
                 addr,
                 transport::ENROLL,
                 Some([42; 32]),
@@ -250,6 +304,7 @@ mod tests {
                 cancel,
             ));
             let mut socket = TcpStream::connect(port).await?;
+            socket.write_all(&token).await?;
             let conn = server.accept().await.unwrap().await?;
             let (mut send, mut recv) = conn.accept_bi().await?;
             let mut bytes = [0; 32];

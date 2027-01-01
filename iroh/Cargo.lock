@@ -1739,6 +1739,7 @@ dependencies = [
  "iroh",
  "iroh-mdns-address-lookup",
  "jni 0.21.1",
+ "subtle",
  "tokio",
  "tokio-util",
 ]

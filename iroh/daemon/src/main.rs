@@ -189,11 +189,15 @@ impl Routes {
     async fn accept(&self, incoming: Incoming) -> Result<()> {
         let limit = Duration::from_secs(10);
         let conn = timeout(limit, incoming).await??;
-        let (send, mut recv) = timeout(limit, conn.accept_bi()).await??;
+        let (mut send, mut recv) = timeout(limit, conn.accept_bi()).await??;
         match conn.alpn() {
             transport::SSH => {
                 let tcp = timeout(limit, TcpStream::connect(self.ssh)).await??;
                 tcp.set_nodelay(true)?;
+                // A different service may have taken over the configured loopback port.
+                let mut tcp = BufReader::new(tcp);
+                let banner = timeout(Duration::from_secs(5), ssh_banner(&mut tcp)).await??;
+                timeout(limit, send.write_all(&banner)).await??;
                 transport::forward(tcp, send, recv).await
             }
             transport::ENROLL => {
@@ -216,7 +220,35 @@ impl Routes {
     }
 }
 
-async fn serve(endpoint: &Endpoint, control: UnixListener, ssh: SocketAddr) -> Result<()> {
+async fn ssh_banner(tcp: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
+    let mut banner = Vec::new();
+    tcp.take(255).read_until(b'\n', &mut banner).await?;
+    let (version, software) = std::str::from_utf8(&banner)?
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix("SSH-"))
+        .and_then(|id| id.split_once('-'))
+        .context("Expected an SSH identification line")?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    ensure!(
+        version
+            .split_once('.')
+            .is_some_and(|(a, b)| digits(a) && digits(b))
+            && software
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_graphic)
+            && !software.contains('\0'),
+        "Invalid SSH identification line"
+    );
+    Ok(banner)
+}
+
+async fn serve(
+    endpoint: &Endpoint,
+    control: UnixListener,
+    ssh: SocketAddr,
+    state: &Path,
+) -> Result<()> {
     let routes = Arc::new(Routes {
         id: endpoint.id().to_z32(),
         ssh,
@@ -224,6 +256,11 @@ async fn serve(endpoint: &Endpoint, control: UnixListener, ssh: SocketAddr) -> R
     });
     let mut term = signal(SignalKind::terminate())?;
     let mut tasks = JoinSet::new();
+    let marker = NamedTempFile::new_in(state)?;
+    marker
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    marker.persist(state.join("iroh.enabled"))?;
     loop {
         tokio::select! {
             _ = term.recv() => break,
@@ -448,7 +485,7 @@ async fn run_server(state: PathBuf, ssh: SocketAddr) -> Result<()> {
     let key = identity(&state)?;
     let endpoint = transport::endpoint(Some(key)).await?;
     let control = bind_control(&path)?;
-    let result = serve(&endpoint, control, ssh).await;
+    let result = serve(&endpoint, control, ssh, &state).await;
     fs::remove_file(path)?;
     endpoint.close().await;
     result

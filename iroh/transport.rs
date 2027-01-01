@@ -5,7 +5,7 @@ use iroh::{
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use std::time::Duration;
-use tokio::io::{self, AsyncRead, AsyncWrite};
+use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt};
 
 pub const SSH: &[u8] = b"n2t/ssh/1";
 pub const ENROLL: &[u8] = b"n2t/enroll/1";
@@ -31,15 +31,43 @@ pub async fn endpoint(key: Option<iroh::SecretKey>) -> Result<Endpoint> {
 }
 
 pub async fn forward(
-    mut local: impl AsyncRead + AsyncWrite + Unpin,
+    local: impl AsyncRead + AsyncWrite + Unpin,
     send: SendStream,
     recv: RecvStream,
 ) -> Result<()> {
-    let mut stream = io::join(recv, send);
-    io::copy_bidirectional(&mut local, &mut stream).await?;
-    // Keep the connection alive until the peer acknowledges the final bytes.
-    tokio::time::timeout(Duration::from_secs(10), stream.into_inner().1.stopped()).await??;
-    Ok(())
+    forward_with_timeout(local, send, recv, Duration::from_secs(5)).await
+}
+
+pub async fn forward_with_timeout(
+    local: impl AsyncRead + AsyncWrite + Unpin,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    drain: Duration,
+) -> Result<()> {
+    let (mut read, mut write) = io::split(local);
+    let eof = tokio::sync::Notify::new();
+    let transfer = async {
+        tokio::try_join!(
+            async {
+                io::copy(&mut read, &mut send).await?;
+                eof.notify_one();
+                send.shutdown().await
+            },
+            async {
+                io::copy(&mut recv, &mut write).await?;
+                eof.notify_one();
+                write.shutdown().await
+            },
+        )?;
+        send.stopped().await?;
+        Ok(())
+    };
+    tokio::pin!(transfer);
+    // Only the first EOF starts the deadline for draining and the final ACK.
+    tokio::select! {
+        result = &mut transfer => result,
+        _ = eof.notified() => tokio::time::timeout(drain, transfer).await?,
+    }
 }
 
 #[cfg(test)]
