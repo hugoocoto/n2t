@@ -548,7 +548,7 @@ class MainActivity : ComponentActivity() {
         if (profile.sshUser != null && !profile.canOpenWorkspace()) return editHost(profile)
         page {
             Column(Modifier.padding(16.dp)) {
-                PanelTitle("Standalone sessions") { showHosts() }
+                PanelTitle("Standalone sessions", dismiss = { showHosts() })
                 Text("Loading standalone sessions…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 TextButton({ showHosts() }) { Text("Cancel") }
             }
@@ -560,7 +560,7 @@ class MainActivity : ComponentActivity() {
         page {
             LazyColumn(contentPadding = PaddingValues(16.dp)) {
                 item {
-                    PanelTitle("Standalone sessions") { showHosts() }
+                    PanelTitle("Standalone sessions", dismiss = { showHosts() })
                     Text(profile.name, style = MaterialTheme.typography.titleMedium)
                     if (message.isNotBlank()) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     MenuAction(if (rows == null) "Retry" else "Refresh", R.drawable.ic_refresh) { discover(profile) }
@@ -635,9 +635,7 @@ class MainActivity : ComponentActivity() {
                 if (viewer === this && connection === client && resumed && !isFinishing && !isDestroyed)
                     dispatch(it, state.stamp)
             }
-            ViewerChrome(state, send, Modifier.background(MaterialTheme.colorScheme.background),
-                backDescription = if (fromStandalone) "Back to Standalone sessions" else "Back to Hosts"
-            ) { controlsOpen ->
+            ViewerChrome(state, send, Modifier.background(MaterialTheme.colorScheme.background)) { controlsOpen ->
                 AndroidView(factory = { surface },
                     modifier = Modifier.fillMaxSize().windowInsetsPadding(usableSystemAndCornerInsets())) {
                     it.importantForAccessibility = if (controlsOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -652,7 +650,8 @@ class MainActivity : ComponentActivity() {
                 FullScreenDialog(::dismissWorkspace) {
                     WorkspaceScreen(page, rows, send, groups = state.groups,
                         canCreate = state.ready && !state.readOnly, folders = state.folders,
-                        thumbnails = connection.thumbnails, hostName = profile.name)
+                        thumbnails = connection.thumbnails, hostName = profile.name,
+                        backDescription = if (fromStandalone) "Back to Standalone sessions" else "Back to Hosts")
                 }
             }
         }

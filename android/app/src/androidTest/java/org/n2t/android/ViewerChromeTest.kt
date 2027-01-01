@@ -55,37 +55,10 @@ class ViewerChromeTest {
     private fun SemanticsNodeInteraction.targetBounds() = assertIsDisplayed()
         .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInRoot
 
-    @Test fun backToHostsStaysAtTopLeftAboveTheKeyboardDock() {
-        val status = "Connecting to a remote terminal session"
-        state.value = state.value.copy(status = status)
-        show()
-        val back = compose.onNodeWithContentDescription("Back to Hosts")
-        val bounds = back.assertIsDisplayed().assertWidthIsEqualTo(48.dp).assertHeightIsEqualTo(48.dp)
-            .fetchSemanticsNode().boundsInRoot
-        val viewer = compose.onNodeWithTag("viewer").fetchSemanticsNode().boundsInRoot
-        assertTrue(bounds.right < viewer.center.x && bounds.bottom < viewer.center.y)
-        assertTrue(bounds.right < compose.onNodeWithText(status).fetchSemanticsNode().boundsInRoot.left)
-        compose.runOnIdle { state.value = state.value.copy(imeVisible = true) }
-        compose.onNodeWithContentDescription("Hide keyboard").assertIsDisplayed()
-        assertEquals(bounds, back.targetBounds())
-        back.performTouchInput { click() }
-        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Disconnect), actions) }
-    }
-
-    @Test fun standaloneBackButtonDisconnects() {
-        compose.setContent {
-            DarkMirrorTheme {
-                ViewerChrome(state.value.copy(workspace = false), { actions.add(it) },
-                    backDescription = "Back to Standalone sessions")
-            }
-        }
-        compose.onNodeWithContentDescription("Back to Hosts").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Back to Standalone sessions").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Disconnect), actions) }
-    }
-
     @Test fun showKeyboardBesideControlsRequiresAFocusedWritableTarget() {
         show()
+        compose.onNodeWithContentDescription("Back to Hosts").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back to Standalone sessions").assertDoesNotExist()
         val keyboard = compose.onNodeWithContentDescription("Show keyboard")
         val pill = compose.onNodeWithText("Controls").targetBounds()
         val button = keyboard.targetBounds()
@@ -197,7 +170,6 @@ class ViewerChromeTest {
         val handle = compose.onNodeWithText("Controls")
         val mode = compose.onNodeWithText("Input mode")
         handle.performClick()
-        compose.onNodeWithContentDescription("Back to Hosts").assertDoesNotExist()
         mode.performScrollTo().assertIsOff().assert(hasStateDescription("Touch")).targetBounds()
         mode.performClick()
         compose.runOnIdle { state.value = state.value.copy(trackpad = true) }

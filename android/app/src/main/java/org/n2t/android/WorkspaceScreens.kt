@@ -147,12 +147,20 @@ internal fun WorkspaceScreen(
     canCreate: Boolean = true,
     folders: Map<String, String> = emptyMap(),
     thumbnails: OverviewThumbnails<Bitmap>? = null,
-    hostName: String = ""
+    hostName: String = "",
+    backDescription: String = "Back to Hosts"
 ) {
     fun dismiss() = onAction(WorkspaceAction.Dismiss)
+    val header: @Composable () -> Unit = {
+        PanelTitle(page.title, ::dismiss) {
+            IconButton({ onAction(ViewerCommand.Disconnect) }, Modifier.size(48.dp)) {
+                Icon(painterResource(R.drawable.ic_left), backDescription, tint = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
     BackHandler { dismiss() }
     if (page == WorkspacePage.Hub) {
-        WorkspaceHub(modifier, hostName, rows.firstOrNull { it.active }, canCreate, onAction)
+        WorkspaceHub(modifier, hostName, rows.firstOrNull { it.active }, canCreate, onAction, header)
         return
     }
     var search by remember(page) { mutableStateOf("") }
@@ -172,7 +180,7 @@ internal fun WorkspaceScreen(
     Surface(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().usableScreenPadding().imePadding().clipToBounds()
             .then(entrance).padding(horizontal = 16.dp)) {
-            PanelTitle(page.title, ::dismiss)
+            header()
             WorkspaceSearch(search) { search = it }
             if (sections.isEmpty()) {
                 Text(if (query.isBlank()) "No sessions" else "No matching sessions",
@@ -267,7 +275,7 @@ private fun WorkspaceSearch(search: String, onChange: (String) -> Unit) {
 
 @Composable
 private fun WorkspaceHub(modifier: Modifier, hostName: String, active: WorkspaceRow?, canCreate: Boolean,
-                         onAction: (ViewerAction) -> Unit) {
+                         onAction: (ViewerAction) -> Unit, header: @Composable () -> Unit) {
     val send by rememberUpdatedState(onAction)
     fun dismiss() = send(WorkspaceAction.Dismiss)
     Surface(modifier.fillMaxSize().pointerInput(Unit) {
@@ -296,7 +304,7 @@ private fun WorkspaceHub(modifier: Modifier, hostName: String, active: Workspace
         Column(Modifier.fillMaxSize().usableScreenPadding().imePadding().verticalScroll(rememberScrollState())
             .padding(16.dp), verticalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.padding(bottom = 24.dp)) {
-                PanelTitle(WorkspacePage.Hub.title, ::dismiss)
+                header()
                 if (hostName.isNotBlank()) Text(hostName, style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(session ?: "No active tab", style = MaterialTheme.typography.bodyMedium,
@@ -590,8 +598,9 @@ internal fun SessionPrompt(row: WorkspaceRow, action: RowAction, dismiss: () -> 
 }
 
 @Composable
-internal fun PanelTitle(title: String, dismiss: () -> Unit) {
+internal fun PanelTitle(title: String, dismiss: () -> Unit, leading: @Composable (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        leading?.invoke()
         Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         IconButton(dismiss) { Icon(painterResource(R.drawable.ic_close), "Dismiss") }

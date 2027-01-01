@@ -110,7 +110,6 @@ internal fun ViewerChrome(
     state: ViewerChromeState,
     onAction: (ViewerAction) -> Unit,
     modifier: Modifier = Modifier,
-    backDescription: String = "Back to Hosts",
     content: @Composable (controlsOpen: Boolean) -> Unit = {}
 ) {
     var panel by remember(state.disconnected) { mutableStateOf<Panel?>(null) }
@@ -162,8 +161,6 @@ internal fun ViewerChrome(
                     }
                 }
                 if (panel == null) Box(Modifier.fillMaxSize().windowInsetsPadding(usable)) {
-                    FloatingCircleIconButton(R.drawable.ic_left, backDescription, { dispatch(ViewerCommand.Disconnect) },
-                        Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 8.dp))
                     ViewerStatus(state, dispatch)
                 }
             }
@@ -242,7 +239,7 @@ private fun BoxScope.ViewerStatus(state: ViewerChromeState, onAction: (ViewerAct
         state.status.takeIf { it.isNotBlank() }
     ).joinToString(" · ")
     if (message.isEmpty() && !state.retry && !state.disconnected) return
-    Surface(Modifier.align(Alignment.TopCenter).padding(horizontal = 68.dp, vertical = 12.dp),
+    Surface(Modifier.align(Alignment.TopCenter).padding(12.dp),
         shape = MaterialTheme.shapes.medium, tonalElevation = 4.dp) {
         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(message, Modifier.weight(1f, fill = false).padding(vertical = 8.dp)

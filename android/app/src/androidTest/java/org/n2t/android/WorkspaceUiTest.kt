@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
@@ -154,6 +155,39 @@ class WorkspaceUiTest {
     private val editor = WorkspaceRow("1:10", "Editor", group = "Work")
     private val shell = WorkspaceRow("2:20", "Shell", group = "Work")
     private val sessionPages = listOf(WorkspacePage.Overview, WorkspacePage.Tree, WorkspacePage.Tabs)
+
+    @Test fun workspaceHeadersSeparateExitFromDismiss() {
+        val page = mutableStateOf(WorkspacePage.Overview)
+        val destination = mutableStateOf("Back to Hosts")
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(page.value, listOf(editor), { actions.add(it) }, backDescription = destination.value)
+            }
+        }
+        val pages = sessionPages + WorkspacePage.Hub
+        val labels = listOf("Back to Hosts", "Back to Standalone sessions")
+        for (label in labels) {
+            for (current in pages) {
+                compose.runOnIdle {
+                    destination.value = label
+                    page.value = current
+                }
+                val back = compose.onNodeWithContentDescription(label).assertIsDisplayed()
+                    .assertWidthIsEqualTo(48.dp).assertHeightIsEqualTo(48.dp)
+                val title = compose.onNode(hasText(current.title) and
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).getUnclippedBoundsInRoot()
+                val close = compose.onNodeWithContentDescription("Dismiss").assertIsDisplayed()
+                assertTrue(back.getUnclippedBoundsInRoot().right <= title.left)
+                assertTrue(title.right <= close.getUnclippedBoundsInRoot().left)
+                back.performClick()
+                close.performClick()
+            }
+        }
+        compose.runOnIdle {
+            assertEquals(List(pages.size * labels.size) { listOf(ViewerCommand.Disconnect, WorkspaceAction.Dismiss) }
+                .flatten(), actions)
+        }
+    }
 
     private fun showWorkspace(page: WorkspacePage) {
         compose.setContent {
