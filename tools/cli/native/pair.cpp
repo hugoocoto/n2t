@@ -1,6 +1,7 @@
 #include "pair.hpp"
 extern "C" {
 #include "n2t_server.h"
+#include "n2t_io_internal.h"
 #include <qrcodegen/qrcodegen.h>
 }
 #include <arpa/inet.h>
@@ -12,6 +13,7 @@ extern "C" {
 #include <netinet/in.h>
 #include <pwd.h>
 #include <sodium.h>
+#include <sstream>
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -22,16 +24,25 @@ namespace cli
 namespace
 {
 constexpr char usage[] = R"(usage: n2t pair [--host HOST [--alt HOST] | --tailscale] [--port PORT] [--gui | --uri | --json]
+                [--iroh Z32 | --no-iroh]
                 [--user USER] [--hostkey SHA256:FINGERPRINT] [--no-enroll] [--authorized-keys PATH]
+       n2t pair 'n2t://pair?...' [--name NAME]
        n2t pair --tcp [--config FILE] [--pin HEX] [--psk-stdin] [--host HOST | --tailscale]
                 [--port PORT] [--gui | --uri | --json]
 
 Show a pairing QR in the terminal or use --gui to open a window.
 SSH defaults to LAN, port 22, current user and local Ed25519 host key.
-When both networks are detected, the default SSH QR includes LAN and Tailscale (v2).
-Press Tab to cycle through cards. Use --host or --tailscale for a single address (v1).
+When both networks are detected, the default SSH QR includes LAN and Tailscale.
+n2t starts n2t-iroh if available to add a P2P route (v3).
+Set N2T_IROH_AUTO=0 to skip startup and still use an existing relay.
+--iroh supplies a 52-character z-base-32 endpoint ID even when offline.
+If --host points to another machine, use --no-iroh or that machine's --iroh ID.
+Press Tab during enrollment or in the GUI for older cards, or use --no-iroh
+for one address (v1) or two (v2).
 --alt adds a second SSH host to --host. Dual enrollment requires two specific IPv4 addresses.
-SSH QR codes allow 120 seconds to add one phone's key. Keep the QR private.
+SSH pairing allows 120 seconds to add one device's key. Keep the QR and
+copyable command private, including shell history. On a second desktop
+run the command to verify the host key and save an SSH alias.
 --authorized-keys sets the local key file (default $HOME/.ssh/authorized_keys).
 --no-enroll, --uri and --json disable key enrollment.
 --tailscale selects the local Tailscale address. Use --host for a fixed address.
@@ -52,7 +63,7 @@ Env options(const Args &args)
         auto key = arg.substr(0, eq);
         string value;
         if (has({"--host", "--alt", "--port", "--user", "--hostkey", "--pin", "--config",
-                 "--authorized-keys"}, key)) {
+                 "--authorized-keys", "--iroh"}, key)) {
             if (eq == string::npos) {
                 if (++i == args.size() || args[i].rfind("--", 0) == 0)
                     throw runtime_error(key + " requires a value");
@@ -62,7 +73,7 @@ Env options(const Args &args)
             if (value.empty())
                 throw runtime_error(key + " requires a value");
         } else if (!has({"--tcp", "--tailscale", "--psk-stdin", "--gui", "--uri", "--json",
-                         "--no-enroll"}, arg))
+                         "--no-enroll", "--no-iroh"}, arg))
             throw runtime_error("invalid pairing argument (see n2t pair --help)");
         if (!flags.emplace(key, value).second)
             throw runtime_error("duplicate " + key);
@@ -73,9 +84,12 @@ Env options(const Args &args)
         throw runtime_error("choose either --host or --tailscale");
     if (flags.count("--alt") && (!flags.count("--host") || flags.count("--tcp")))
         throw runtime_error("--alt requires --host with SSH");
+    if (flags.count("--iroh") && flags.count("--no-iroh"))
+        throw runtime_error("choose either --iroh or --no-iroh");
     if (flags.count("--tcp")) {
-        if (flags.count("--user") || flags.count("--hostkey") || flags.count("--authorized-keys"))
-            throw runtime_error("--user, --hostkey and --authorized-keys are for SSH only");
+        if (flags.count("--user") || flags.count("--hostkey") || flags.count("--authorized-keys") ||
+            flags.count("--iroh") || flags.count("--no-iroh"))
+            throw runtime_error("--user, --hostkey, --authorized-keys and Iroh options are for SSH only");
     } else if (flags.count("--pin") || flags.count("--config") || flags.count("--psk-stdin"))
         throw runtime_error("--pin, --config and --psk-stdin require --tcp");
     return flags;
@@ -84,6 +98,89 @@ Env options(const Args &args)
 constexpr char alnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 constexpr char hex[] = "0123456789abcdefABCDEF";
 
+bool valid_iroh(const string &id)
+{
+    // Only one bit remains in the final z-base-32 digit of a 32-byte ID.
+    return id.size() == 52 && (id.back() == 'y' || id.back() == 'o') &&
+           id.find_first_not_of("ybndrfg8ejkmcpqxot1uwisza345h769") == string::npos;
+}
+
+bool same_user(int fd)
+{
+    uint64_t uid;
+    return !n2t_plat_peer_uid(fd, &uid) && uid == geteuid();
+}
+
+string iroh_request(const string &dir, const string &request, double end = 0)
+{
+    try {
+        auto fd = connect_to(dir + "/iroh.sock", SOCK_STREAM, 1);
+        if (!same_user(fd))
+            return {};
+        send_data(fd, request + "\n");
+        const double deadline = end ? std::min(end, now() + 0.5) : now() + 0.5;
+        string reply;
+        while (reply.size() < 60) {
+            int ms = int((deadline - now()) * 1000);
+            if (ms <= 0 || !readable(fd, ms))
+                break;
+            auto block = packet_data(fd, 60 - reply.size());
+            if (block.empty())
+                break;
+            reply += block;
+            if (reply.find('\n') != string::npos)
+                return reply;
+        }
+    } catch (const runtime_error &) {
+        // The helper is optional, including when its control socket is stale.
+    }
+    return {};
+}
+
+string iroh_program()
+{
+    fs::path sibling = binary.parent_path() / "n2t-iroh";
+    return sibling.is_absolute() && !access(sibling.c_str(), X_OK) ? sibling.string() : "n2t-iroh";
+}
+
+string local_id(const string &reply, int port)
+{
+    auto id = reply.substr(0, 52);
+    return valid_iroh(id) && reply == id + " " + to_string(port) + "\n" ? id : "";
+}
+} // namespace
+
+string ensure_iroh_daemon(int ssh_port)
+{
+    const string runtime = env("XDG_RUNTIME_DIR");
+    if (ssh_port < 1 || ssh_port > UINT16_MAX || !fs::path(runtime).is_absolute())
+        return {};
+    string dir = runtime + "/n2t";
+    const double end = now() + 3;
+    auto reply = iroh_request(dir, "ID", end);
+    if (!reply.empty() || env("N2T_IROH_AUTO") == "0")
+        return local_id(reply, ssh_port);
+    try {
+        Fd sink(check(open("/dev/null", O_WRONLY | O_CLOEXEC)));
+        Process daemon({iroh_program(), "serve", "--ssh-addr", "127.0.0.1:" + to_string(ssh_port)});
+        daemon.daemon = true;
+        daemon.dup_fds.emplace_back(sink, STDERR_FILENO);
+        auto pid = daemon.spawn();
+        while (now() < end) {
+            usleep(50000);
+            reply = iroh_request(dir, "ID", end);
+            bool done = waitpid(pid, nullptr, WNOHANG) == pid;
+            if (done || !reply.empty())
+                return local_id(reply, ssh_port);
+        }
+    } catch (const runtime_error &) {
+        // Direct SSH pairing also works without the optional executable.
+    }
+    return {};
+}
+
+namespace
+{
 bool valid_host(const string &host)
 {
     if (host.empty() || host.size() > 255)
@@ -202,6 +299,15 @@ bool decode_key(std::string_view encoded, Ed25519Blob &blob)
            size == sizeof blob && !memcmp(blob, ed25519_prefix, sizeof ed25519_prefix - 1);
 }
 
+string fingerprint_of(const Ed25519Blob &blob)
+{
+    unsigned char digest[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(digest, blob, sizeof blob);
+    char text[sodium_base64_ENCODED_LEN(sizeof digest, sodium_base64_VARIANT_ORIGINAL_NO_PADDING)];
+    return string("SHA256:") + sodium_bin2base64(text, sizeof text, digest, sizeof digest,
+                                                sodium_base64_VARIANT_ORIGINAL_NO_PADDING);
+}
+
 string ssh_fingerprint()
 {
     const string path = "/etc/ssh/ssh_host_ed25519_key.pub";
@@ -214,13 +320,9 @@ string ssh_fingerprint()
     input.width(69);
     input >> encoded;
     Ed25519Blob blob;
-    unsigned char digest[crypto_hash_sha256_BYTES];
     if (type != "ssh-ed25519" || !decode_key(encoded, blob))
         throw runtime_error("cannot read the SSH Ed25519 host public key (use --hostkey)");
-    crypto_hash_sha256(digest, blob, sizeof blob);
-    char text[sodium_base64_ENCODED_LEN(sizeof digest, sodium_base64_VARIANT_ORIGINAL_NO_PADDING)];
-    return string("SHA256:") + sodium_bin2base64(text, sizeof text, digest, sizeof digest,
-                                                sodium_base64_VARIANT_ORIGINAL_NO_PADDING);
+    return fingerprint_of(blob);
 }
 
 void ssh_defaults(PairCard &card, const Env &flags)
@@ -486,6 +588,40 @@ size_t select_hosts(vector<PairCard> &cards, PairCard card, const Env &flags, bo
     return tail ? cards.size() - 1 : 0;
 }
 
+// Only register enrollment with a daemon serving the advertised ID and SSH port.
+string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, bool live)
+{
+    if (flags.count("--no-iroh"))
+        return {};
+    string id, dir;
+    if (flags.count("--iroh")) {
+        id = flags.at("--iroh");
+        if (!valid_iroh(id))
+            throw runtime_error("expected a canonical 52-character z-base-32 Iroh endpoint ID");
+    }
+    const string runtime = env("XDG_RUNTIME_DIR");
+    const int port = cards.front().port;
+    if (id.empty()) {
+        id = ensure_iroh_daemon(port);
+        if (!id.empty())
+            dir = runtime + "/n2t";
+    } else if (live && fs::path(runtime).is_absolute() &&
+               local_id(iroh_request(runtime + "/n2t", "ID"), port) == id)
+        dir = runtime + "/n2t";
+    if (id.empty())
+        return {};
+    if (toggle) {
+        PairCard legacy = cards.front();
+        cards.insert(cards.begin() + 1, legacy);
+        if (flags.count("--alt")) {
+            legacy.alt.clear();
+            cards.push_back(legacy);
+        }
+    }
+    cards.front().iroh = id;
+    return dir;
+}
+
 string escape(const string &value)
 {
     static const string unreserved = string(alnum) + "._~-";
@@ -576,8 +712,24 @@ void authorize(const fs::path &path, const string &key, std::string_view blob)
     check(fclose(file.release()), "close authorized_keys");
 }
 
+string enroll_selector(const unsigned char *token)
+{
+    // Hash the lowercase token text from the QR, never send the token to the daemon.
+    constexpr char prefix[] = "n2t-iroh-enroll:";
+    char message[sizeof prefix + 64];
+    memcpy(message, prefix, sizeof prefix - 1);
+    sodium_bin2hex(message + sizeof prefix - 1, 65, token, crypto_auth_hmacsha256_KEYBYTES);
+    unsigned char hash[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(hash, reinterpret_cast<const unsigned char *>(message), sizeof message - 1);
+    sodium_memzero(message, sizeof message);
+    char selector[65];
+    sodium_bin2hex(selector, sizeof selector, hash, sizeof hash);
+    return selector;
+}
+
 struct PairEnrollServer {
-    Fd listener, client;
+    Fd listener, unix_listener, client;
+    string socket_path;
     in_addr primary{}, alternate{};
     fs::path path;
     unsigned char token[crypto_auth_hmacsha256_KEYBYTES]{};
@@ -585,7 +737,39 @@ struct PairEnrollServer {
     double deadline = 0, expires = 0;
     int failures = 0;
     string nonce, input, output;
-    ~PairEnrollServer() { sodium_memzero(token, sizeof token); }
+    ~PairEnrollServer()
+    {
+        sodium_memzero(token, sizeof token);
+        close_local();
+    }
+
+    void close_local()
+    {
+        unix_listener = Fd();
+        if (!socket_path.empty()) {
+            unlink(socket_path.c_str());
+            socket_path.clear();
+        }
+    }
+
+    void register_iroh(const string &dir)
+    {
+        try {
+            if (!is_private(dir) || dir.find_first_of(" \t\r\n\v\f") != string::npos)
+                throw runtime_error("invalid Iroh runtime directory");
+            string name = dir + "/enroll-" + to_string(randombytes_random()) + ".sock";
+            unix_listener = listen_on(name, SOCK_STREAM);
+            socket_path = std::move(name);
+            check(n2t_configure_fd(unix_listener, true));
+
+            if (iroh_request(dir, string("ENROLL ") + enroll_selector(token) + " " + socket_path + " 120") == "OK\n")
+                return;
+        } catch (const runtime_error &) {
+            // Keep direct enrollment available if the optional helper fails.
+        }
+        close_local();
+        warn("Iroh enrollment unavailable, use a direct address to enroll");
+    }
 
     void start(const Env &flags, const PairCard &card)
     {
@@ -659,13 +843,18 @@ struct PairEnrollServer {
         if (now() >= deadline)
             throw runtime_error("pairing timed out");
         if (client < 0) {
-            client = Fd(n2t_accept(listener, 1));
+            const bool via_iroh = unix_listener >= 0 && readable(unix_listener);
+            client = Fd(n2t_accept(via_iroh ? unix_listener : listener, 1));
             if (client < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
                     return false;
                 check(-1, "accept enrollment");
             }
-            if (alternate.s_addr) {
+            if (via_iroh && !same_user(client)) {
+                client = Fd();
+                return false;
+            }
+            if (!via_iroh && alternate.s_addr) {
                 sockaddr_in local{};
                 socklen_t len = sizeof local;
                 check(getsockname(client, reinterpret_cast<sockaddr *>(&local), &len));
@@ -708,8 +897,12 @@ struct PairEnrollServer {
             return failed();
         const string key = input.substr(65, lf - 65);
         constexpr std::string_view type = "ssh-ed25519 ", comment = " n2t-android";
+        constexpr std::string_view desktop = " n2t-desktop";
+        static_assert(comment.size() == desktop.size());
         if (key.size() != type.size() + 68 + comment.size() ||
-            key.compare(0, type.size(), type) || key.compare(type.size() + 68, comment.size(), comment))
+            key.compare(0, type.size(), type) ||
+            (key.compare(type.size() + 68, comment.size(), comment) &&
+             key.compare(type.size() + 68, desktop.size(), desktop)))
             return failed();
         auto encoded = std::string_view(key).substr(type.size(), 68);
         Ed25519Blob blob;
@@ -717,23 +910,421 @@ struct PairEnrollServer {
             return failed();
 
         listener = Fd();
+        close_local();
         sodium_memzero(token, sizeof token);
         authorize(path, key, encoded);
         try {
             send_data(client, "OK\n");
         } catch (const std::exception &) {
-            warn("key authorized but phone did not receive confirmation");
+            warn("key authorized but device did not receive confirmation");
         }
         client = Fd();
         return true;
     }
 };
 
+string decode_field(std::string_view field)
+{
+    static const string safe = string(alnum) + "._~-";
+    string out;
+    while (!field.empty()) {
+        char c = field.front();
+        if (c == '%' && field.size() >= 3) {
+            unsigned char byte;
+            if (sodium_hex2bin(&byte, 1, field.data() + 1, 2, nullptr, nullptr, nullptr) ||
+                byte < '!' || byte > '~')
+                throw runtime_error("invalid pairing escape");
+            c = char(byte);
+            field.remove_prefix(2);
+        } else if (safe.find(c) == string::npos)
+            throw runtime_error("invalid pairing character");
+        out += c;
+        field.remove_prefix(1);
+    }
+    return out;
+}
+
+struct Import {
+    PairCard card;
+    string name;
+    uint16_t port = 0;
+    unsigned char token[crypto_auth_hmacsha256_KEYBYTES]{};
+    ~Import() { sodium_memzero(token, sizeof token); }
+
+    void parse_uri(std::string_view uri)
+    {
+        constexpr std::string_view prefix = "n2t://pair?";
+        if (uri.size() > 2048 || uri.substr(0, prefix.size()) != prefix)
+            throw runtime_error("invalid pairing URI");
+        uri.remove_prefix(prefix.size());
+        Env fields;
+        for (;;) {
+            auto end = uri.find('&');
+            auto item = uri.substr(0, end);
+            auto eq = item.find('=');
+            if (eq == string::npos || fields.size() >= 10 ||
+                !fields.emplace(decode_field(item.substr(0, eq)), decode_field(item.substr(eq + 1))).second)
+                throw runtime_error("invalid or duplicate pairing field");
+            if (end == string::npos)
+                break;
+            uri.remove_prefix(end + 1);
+        }
+        auto take = [&](const char *key, bool optional = false) -> string {
+            auto field = fields.extract(key);
+            if (!field || field.mapped().empty()) {
+                if (optional)
+                    return {};
+                throw runtime_error("missing pairing field");
+            }
+            return std::move(field.mapped());
+        };
+        auto version = take("v");
+        if (take("transport") != "ssh" || !has({"1", "2", "3"}, version))
+            throw runtime_error("expected a v1, v2 or v3 SSH pairing URI");
+        card.host = take("host", version == "3");
+        card.port = port_number(take("port"));
+        card.user = take("user");
+        card.fingerprint = take("hostkey");
+        if (version != "1" && fields.count("alt"))
+            card.alt = take("alt");
+        if (version == "3")
+            card.iroh = take("iroh");
+        if (card.host.empty())
+            std::swap(card.host, card.alt);
+        if (fields.count("enroll_port")) {
+            port = port_number(take("enroll_port"));
+            auto value = take("enroll_token");
+            if (value.size() != 64 || sodium_hex2bin(token, sizeof token, value.data(), value.size(),
+                                                    nullptr, nullptr, nullptr))
+                throw runtime_error("invalid pairing token");
+            sodium_memzero(value.data(), value.size());
+        }
+        if (!fields.empty())
+            throw runtime_error("unexpected pairing field");
+        if (name.empty()) {
+            name = card.host.empty() ? card.iroh : card.host;
+            if (name.find(':') != string::npos)
+                name = "n2t-" + digest(name).substr(0, 12);
+        }
+        validate();
+    }
+
+    void validate() const
+    {
+        auto &c = card;
+        if (name.empty() || name.size() > 255 || name.front() == '-' ||
+            name.find_first_not_of(string(alnum) + "_.-") != string::npos)
+            throw runtime_error("invalid SSH pairing name");
+        if (!c.port || (c.host.empty() ? c.iroh.empty() : !valid_host(c.host)) ||
+            (!c.alt.empty() && (!valid_host(c.alt) || !strcasecmp(c.host.c_str(), c.alt.c_str()))) ||
+            (!c.iroh.empty() && !valid_iroh(c.iroh)) || c.user.empty() || c.user.size() > 255 ||
+            c.user.front() == '-' || c.user.find_first_not_of(string(alnum) + "_.-+@$") != string::npos)
+            throw runtime_error("invalid SSH pairing details");
+        unsigned char hash[crypto_hash_sha256_BYTES];
+        if (c.fingerprint.size() != 50 || c.fingerprint.compare(0, 7, "SHA256:") ||
+            sodium_base642bin(hash, sizeof hash, c.fingerprint.data() + 7, 43, nullptr, nullptr,
+                              nullptr, sodium_base64_VARIANT_ORIGINAL_NO_PADDING))
+            throw runtime_error("invalid SSH host fingerprint");
+    }
+
+    bool handshake(int fd, const string &key, int seconds) const
+    {
+        const double end = now() + seconds;
+        auto receive = [&](size_t size) {
+            string out;
+            while (out.size() < size) {
+                int ms = int((end - now()) * 1000);
+                if (ms <= 0 || !readable(fd, ms))
+                    break;
+                auto part = packet_data(fd, size - out.size());
+                if (part.empty())
+                    break;
+                out += part;
+            }
+            return out;
+        };
+        auto challenge = receive(65);
+        if (challenge.size() != 65 || challenge.back() != '\n' || !hex_id(challenge.substr(0, 64), 64))
+            return false;
+        string message = "n2t-enroll-v1\n" + challenge + key;
+        unsigned char mac[crypto_auth_hmacsha256_BYTES];
+        crypto_auth_hmacsha256(mac, reinterpret_cast<const unsigned char *>(message.data()),
+                               message.size(), token);
+        char proof[65];
+        sodium_bin2hex(proof, sizeof proof, mac, sizeof mac);
+        send_data(fd, string(proof) + " " + key + "\n");
+        return receive(3) == "OK\n";
+    }
+
+    bool enroll(const string &host, const string &key) const
+    {
+        if (!port)
+            return true;
+        if (!host.empty()) {
+            // Include blocking DNS in the per-route deadline.
+            auto pid = check(fork(), "start enrollment");
+            if (!pid) {
+                signal(SIGALRM, SIG_DFL);
+                alarm(5);
+                auto tcp = n2t_transport_tcp_dial(host.c_str(), port, 2000);
+                try {
+                    _exit(tcp && handshake(n2t_transport_get_fd(tcp), key, 3) ? 0 : 1);
+                } catch (...) {
+                    _exit(1);
+                }
+            }
+            return wait_child(pid) == 0;
+        }
+        int pair[2];
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        Fd client(pair[0]), remote(pair[1]);
+        check(n2t_configure_fd(client, true));
+        Process dial({iroh_program(), "dial", card.iroh, "--enroll-selector", enroll_selector(token)});
+        dial.supervised = true;
+        PendingViewer helper;
+        helper.pid = dial.spawn(remote);
+        remote = Fd();
+        return handshake(client, key, 12);
+    }
+};
+
+string iroh_proxy(const string &id)
+{
+    auto program = iroh_program();
+    if (!printable(program) || program.find_first_of("%'") != string::npos)
+        throw runtime_error("unsupported n2t-iroh path");
+    return "'" + program + "' dial " + id;
+}
+
+string scan_key(const string &host, int port, const string &iroh)
+{
+    if (host.empty()) {
+        // Iroh exposes the stream only after the client writes its SSH identification.
+        Process probe({"ssh", "-F", "/dev/null", "-T", "-o", "ProxyCommand=" + iroh_proxy(iroh),
+                       "-o", "ConnectTimeout=12", "-o", "HostKeyAlgorithms=ssh-ed25519",
+                       "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=none",
+                       "-o", "GlobalKnownHostsFile=none", "-o", "BatchMode=yes",
+                       "-o", "PreferredAuthentications=none", "-o", "IdentityAgent=none",
+                       "-o", R"(KnownHostsCommand=/bin/sh -c 'echo "$1 $2" >&2' sh %t %K)", iroh});
+        probe.capture_limit = 0;
+        string diagnostics;
+        try {
+            probe.capture("", 13, &diagnostics);
+        } catch (const ProcessExit &e) {
+            // The command reports the key on stderr and leaves the host unknown.
+            if (e.status != 255)
+                throw;
+            std::istringstream lines(diagnostics);
+            constexpr std::string_view prefix = "ssh-ed25519 ";
+            for (string line; std::getline(lines, line);)
+                if (line.rfind(prefix, 0) == 0)
+                    return line.substr(prefix.size());
+        }
+        throw runtime_error("missing SSH host key");
+    }
+    Fd sink(check(open("/dev/null", O_WRONLY | O_CLOEXEC)));
+    Process scan({"ssh-keyscan", "-T", "3", "-t", "ed25519", "-p", to_string(port), host});
+    scan.capture_limit = 16384;
+    scan.dup_fds.emplace_back(sink, STDERR_FILENO);
+    std::istringstream lines(scan.capture("", 4));
+    for (string line; std::getline(lines, line);) {
+        // OpenSSH may write the server identification banner to stdout.
+        std::istringstream input(line);
+        string target, type, encoded;
+        if (!(input >> target) || target.front() == '#')
+            continue;
+        if (input >> type >> encoded && type == "ssh-ed25519")
+            return encoded;
+    }
+    throw runtime_error("missing SSH host key");
+}
+
+bool private_file(const fs::path &path)
+{
+    struct stat st{};
+    if (lstat(path.c_str(), &st)) {
+        if (errno == ENOENT)
+            return false;
+        check(-1, path);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) || st.st_nlink != 1)
+        throw runtime_error("unsafe pairing file: " + path.string());
+    return true;
+}
+
+string desktop_key(const fs::path &dir)
+{
+    string path = dir / "id_ed25519";
+    bool has_public = private_file(path + ".pub");
+    if (!private_file(path)) {
+        if (has_public)
+            throw runtime_error("existing pairing public key without a private key");
+        Process create({"ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "n2t-desktop", "-f", path});
+        create.capture("", 5);
+        check(chmod((path + ".pub").c_str(), 0600));
+    }
+    Process derive({"ssh-keygen", "-y", "-P", "", "-f", path});
+    derive.capture_limit = 4096;
+    std::istringstream input(derive.capture("", 5));
+    string type, encoded;
+    Ed25519Blob blob;
+    if (!(input >> type >> encoded) || type != "ssh-ed25519" || !decode_key(encoded, blob))
+        throw runtime_error("invalid desktop SSH key");
+    return "ssh-ed25519 " + encoded + " n2t-desktop";
+}
+
+void write_private(const fs::path &path, const string &data)
+{
+    string temp = path.string() + ".XXXXXX";
+    Fd fd(check(mkstemp(temp.data()), path));
+    try {
+        for (size_t pos = 0; pos < data.size();) {
+            int n = check(write(fd, data.data() + pos, data.size() - pos), path);
+            if (!n)
+                throw runtime_error("short write to pairing file");
+            pos += n;
+        }
+        check(fsync(fd), path);
+        check(rename(temp.c_str(), path.c_str()), path);
+    } catch (...) {
+        unlink(temp.c_str());
+        throw;
+    }
+}
+
+void save_host(const fs::path &dir, const Import &pair, const string &encoded)
+{
+    const auto &c = pair.card;
+    auto file = dir / "hosts.json";
+    bool existing = private_file(file);
+    bool known_exists = private_file(dir / "known_hosts");
+    bool config_exists = private_file(dir / "ssh_config");
+    if (!existing && (known_exists || config_exists))
+        throw runtime_error("missing hosts.json for existing SSH pairing files");
+    J hosts = existing ? read_private(file, limit) : obj();
+    if (!hosts.isObject())
+        throw runtime_error("invalid pairing file");
+    for (auto &name : hosts.getMemberNames())
+        if (!strcasecmp(name.c_str(), pair.name.c_str()) &&
+            (name != pair.name || hosts[name]["hostkey"] != c.fingerprint))
+            throw runtime_error("pairing name already used, choose another --name");
+    hosts[pair.name] = obj({{"host", c.host}, {"alt", c.alt}, {"user", c.user}, {"port", c.port},
+                            {"iroh", c.iroh}, {"hostkey", c.fingerprint}, {"key", encoded}});
+    string config, known;
+    for (const auto &name : hosts.getMemberNames()) {
+        auto &record = hosts[name];
+        Import saved;
+        saved.name = name;
+        auto &card = saved.card;
+        card.host = str(record["host"]);
+        card.alt = str(record["alt"]);
+        card.user = str(record["user"]);
+        card.port = port_number(record["port"].asString());
+        card.iroh = str(record["iroh"]);
+        card.fingerprint = str(record["hostkey"]);
+        saved.validate();
+        string key = str(record["key"]);
+        Ed25519Blob blob;
+        if (!decode_key(key, blob) || fingerprint_of(blob) != card.fingerprint)
+            throw runtime_error("invalid saved SSH host key");
+        const string key_alias = "n2t-" + name;
+        known += key_alias + " ssh-ed25519 " + key + "\n";
+        string host = card.host;
+        if (auto pos = host.find('%'); pos != string::npos)
+            host.insert(pos, "%");
+        config += "Host " + name + "\n    HostName " + (host.empty() ? card.iroh : host) +
+                  "\n    Port " + to_string(card.port) + "\n    User " + card.user +
+                  "\n    HostKeyAlias " + key_alias +
+                  "\n    IdentityFile \"" + dir.string() + "/id_ed25519\"\n    IdentitiesOnly yes"
+                  "\n    UserKnownHostsFile \"" + dir.string() + "/known_hosts\""
+                  "\n    GlobalKnownHostsFile none\n    StrictHostKeyChecking yes\n    UpdateHostKeys no\n";
+        if (!card.iroh.empty()) {
+            config += "    ProxyCommand " + iroh_proxy(card.iroh);
+            if (!host.empty())
+                config += " --lan " + (host.find(':') == string::npos ? host : "'[" + host + "]'") +
+                          ":" + to_string(card.port);
+            config += "\n";
+        }
+    }
+    string json = dump(hosts) + "\n";
+    if (json.size() > limit)
+        throw runtime_error("pairing file too large");
+    write_private(file, json);
+    write_private(dir / "known_hosts", known);
+    write_private(dir / "ssh_config", config);
+}
+
+int import_pair(const Args &args)
+{
+    Import pair;
+    std::string_view uri;
+    for (size_t i = 0; i < args.size(); ++i) {
+        auto &arg = args[i];
+        if (arg.rfind("n2t://", 0) == 0 && uri.empty())
+            uri = arg;
+        else if (pair.name.empty() && arg == "--name" && i + 1 < args.size())
+            pair.name = args[++i];
+        else if (pair.name.empty() && arg.rfind("--name=", 0) == 0)
+            pair.name = arg.substr(7);
+        else
+            throw runtime_error("expected a pairing URI and optional --name NAME");
+        if (arg.rfind("--name", 0) == 0 && pair.name.empty())
+            throw runtime_error("missing pairing name");
+    }
+    pair.parse_uri(uri);
+    auto dir = fs::path(config_path()).parent_path();
+    if (!dir.is_absolute() || !printable(dir) || dir.string().find_first_of("%$\\\"'") != string::npos)
+        throw runtime_error("unsupported SSH pairing directory");
+    fs::create_directories(dir.parent_path());
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST)
+        check(-1, "create pairing directory");
+    struct stat st{};
+    check(lstat(dir.c_str(), &st));
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 022))
+        throw runtime_error("unsafe pairing directory");
+    // The daemon locks its runtime directory, which may coincide with the config directory.
+    private_file(dir / "pair.lock");
+    auto lock = lock_file(dir / "pair.lock");
+    string key = desktop_key(dir);
+    check(flock(lock, LOCK_UN));
+
+    auto &c = pair.card;
+    Args routes;
+    if (!c.host.empty())
+        routes.push_back(c.host);
+    if (!c.alt.empty())
+        routes.push_back(c.alt);
+    if (!c.iroh.empty())
+        routes.emplace_back();
+    bool matched = false;
+    for (const auto &host : routes) {
+        string encoded;
+        try {
+            encoded = scan_key(host, c.port, c.iroh);
+        } catch (const runtime_error &) {
+            continue;
+        }
+        Ed25519Blob blob;
+        if (!decode_key(encoded, blob) || fingerprint_of(blob) != c.fingerprint)
+            continue;
+        matched = true;
+        if (!pair.enroll(host, key))
+            continue;
+        if (!host.empty() && host == c.alt)
+            std::swap(c.host, c.alt);
+        check(flock(lock, LOCK_EX));
+        save_host(dir, pair, encoded);
+        std::cout << "Paired! Connect with n2t --host " << pair.name << "\n";
+        return 0;
+    }
+    throw runtime_error(matched ? "SSH key enrollment failed" : "cannot verify SSH host fingerprint");
+}
+
 struct PairUri {
     string text;
     explicit PairUri(const PairCard &card, const Psk &psk, const PairEnrollServer *enroll = nullptr)
     {
-        text = card.alt.empty() ? "n2t://pair?v=1" : "n2t://pair?v=2";
+        text = "n2t://pair?v=" + to_string(card.version());
         text += "&transport=" + card.transport + "&host=" + escape(card.host);
         if (!card.alt.empty())
             text += "&alt=" + escape(card.alt);
@@ -743,6 +1334,8 @@ struct PairUri {
             text.append(psk.value, 64);
         } else
             text += "&user=" + escape(card.user) + "&hostkey=" + escape(card.fingerprint);
+        if (!card.iroh.empty())
+            text += "&iroh=" + card.iroh;
         if (enroll) {
             text += "&enroll_port=" + to_string(enroll->port) + "&enroll_token=";
             size_t pos = text.size();
@@ -809,7 +1402,7 @@ struct KittySize {
 KittySize kitty_size(const PairCard &card)
 {
     // Leave room for the connection details, prompt and cursor.
-    constexpr int footer = 6;
+    constexpr int footer = 10;
     winsize ws{};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) || !ws.ws_col || ws.ws_row <= footer ||
         ws.ws_xpixel < ws.ws_col || ws.ws_ypixel < ws.ws_row)
@@ -877,7 +1470,8 @@ void print_kitty_qr(const PairCard &card, KittySize size, uint32_t id)
 void print_summary(const PairCard &card)
 {
     const bool tcp = card.transport == "tcp";
-    std::cout << (tcp ? "TCP " : "SSH ") << card.address() << "\n";
+    std::cout << (tcp ? "TCP " : "SSH ") << card.address()
+              << (card.iroh.empty() ? "" : " + Iroh (v3)") << "\n";
     if (tcp)
         std::cout << "Public pin: " << card.fingerprint << "\n"
                   << "Warning: This QR code contains a reusable secret. Keep it private.\n";
@@ -923,9 +1517,13 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
             } else
                 print_text_qr(card, color);
             print_summary(card);
+            if (enroll)
+                std::cout << "Keep the QR and desktop command private.\n";
+            if (card.transport == "ssh")
+                std::cout << "n2t pair '" << PairUri(card, Psk{}, enroll).text << "'\n";
             if (!enroll)
                 return (std::cout << std::flush) ? 0 : 1;
-            std::cout << "Private QR. One phone within 120s. "
+            std::cout << "One device within 120s. "
                       << (toggle ? "Tab: next card. " : "") << "Ctrl+C to cancel.\n" << std::flush;
             if (!std::cout)
                 return 1;
@@ -937,8 +1535,9 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
         }
         pollfd fds[] = {{enroll->client < 0 ? enroll->listener.fd : enroll->client.fd,
                          short(enroll->output.empty() ? POLLIN : POLLOUT), 0},
-                        {toggle ? STDIN_FILENO : -1, POLLIN, 0}};
-        if (!tab && poll(fds, 2, 100) < 0 && errno != EINTR)
+                        {toggle ? STDIN_FILENO : -1, POLLIN, 0},
+                        {enroll->client < 0 ? enroll->unix_listener.fd : -1, POLLIN, 0}};
+        if (!tab && poll(fds, std::size(fds), 100) < 0 && errno != EINTR)
             check(-1, "poll enrollment");
         if (fds[1].revents) {
             char key;
@@ -964,13 +1563,15 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
 
 int pair_command(const Args &args)
 {
-    if (args == Args{"--help"} || args == Args{"-h"}) {
+    if (args.size() == 1 && has({"--help", "-h"}, args.front())) {
         std::cout << usage;
         return 0;
     }
-    auto flags = options(args);
     if (sodium_init() < 0)
         throw runtime_error("cannot initialize libsodium");
+    if (std::any_of(args.begin(), args.end(), [](const string &s) { return s.rfind("n2t://", 0) == 0; }))
+        return import_pair(args);
+    auto flags = options(args);
     Cards cards;
     PairCard base;
     Psk psk;
@@ -984,6 +1585,9 @@ int pair_command(const Args &args)
                 !flags.count("--uri") && !flags.count("--json");
     bool toggle = flags.count("--gui") || (live && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO));
     auto selected = select_hosts(cards.items, base, flags, toggle);
+    string iroh_dir;
+    if (base.transport == "ssh")
+        iroh_dir = add_iroh(cards.items, flags, toggle, live);
     const auto &card = cards.items[selected];
     if (flags.count("--psk-stdin"))
         psk.read_line();
@@ -992,6 +1596,8 @@ int pair_command(const Args &args)
         if (card.transport == "ssh") {
             if (!card.alt.empty())
                 data["alt"] = card.alt;
+            if (!card.iroh.empty())
+                data["iroh"] = card.iroh;
             data["user"] = card.user;
             data["hostkey"] = card.fingerprint;
         } else
@@ -1006,6 +1612,8 @@ int pair_command(const Args &args)
         std::function<bool()> step;
         if (live) {
             enrollment.start(flags, card);
+            if (!iroh_dir.empty())
+                enrollment.register_iroh(iroh_dir);
             step = [&] { return enrollment.step(); };
         }
         for (auto &item : cards.items)

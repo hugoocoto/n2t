@@ -76,6 +76,11 @@ string output(Args args, int seconds, size_t max)
 
 void host_policy(Process &ssh, string host, string dir)
 {
+    char path[PATH_MAX];
+    if (n2t_ssh_config_for_destination(host.c_str(), path, sizeof path)) {
+        ssh.args.insert(ssh.args.end(), {"-F", path, "--", host});
+        return;
+    }
     // OpenSSH adds approved keys to the first file. Keep its configured trust sources.
     std::istringstream config(output({"ssh", "-G", "-T", "--", host}, 10, limit));
     string key = "userknownhostsfile ";

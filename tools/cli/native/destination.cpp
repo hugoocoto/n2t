@@ -5,6 +5,7 @@ extern "C" {
 #include "n2t_commands.h"
 }
 #include <array>
+#include <fstream>
 #include <memory>
 #include <sodium.h>
 #include <sstream>
@@ -212,6 +213,8 @@ struct Host {
         size_t sent = 0, received = 0;
         string launch_id, picker_mode, status, context, prefix;
         string command_context, next_picker;
+        string picker_hosts;
+        double check_hosts = 0;
         uint32_t timeout = 30;
         bool remote_persistent = true;
         std::set<uint32_t> app_keys;
@@ -1013,11 +1016,40 @@ struct Host {
         }
         return peer;
     }
+    static string picker_hosts(const J &cfg)
+    {
+        string hosts = cfg.get("picker.hosts", "").asString();
+        auto path = fs::path(config_path()).parent_path() / "ssh_config";
+        std::error_code ec;
+        if (!path.is_absolute() || !fs::is_regular_file(path, ec))
+            return hosts;
+        std::ifstream file(path);
+        constexpr std::string_view allowed =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+        // Keep configured hosts first within the picker's 32-host limit.
+        size_t count = hosts.empty() ? 0 : 1 + std::count(hosts.begin(), hosts.end(), ',');
+        for (string line; count < 32 && std::getline(file, line);) {
+            if (line.rfind("Host ", 0) != 0)
+                continue;
+            auto alias = line.substr(5);
+            if (!alias.empty() && alias.back() == '\r')
+                alias.pop_back();
+            if (alias.empty() || alias.size() > 255 || alias.front() == '-' || alias.front() == '.' ||
+                alias.find_first_not_of(allowed) != string::npos ||
+                ("," + hosts + ",").find("," + alias + ",") != string::npos)
+                continue;
+            if (!hosts.empty())
+                hosts += ',';
+            hosts += alias;
+            ++count;
+        }
+        return hosts;
+    }
     static Env launch_env(const J &cfg, const Window &w)
     {
         Env vars;
         if (w.context.empty() && has({"all", "running"}, w.picker_mode)) {
-            vars["N2T_PICKER_HOSTS"] = cfg.get("picker.hosts", "").asString();
+            vars["N2T_PICKER_HOSTS"] = picker_hosts(cfg);
             vars["N2T_CLI"] = binary;
         }
         vars["N2T_LAUNCH_TIMEOUT"] = cfg.get("timeout", w.timeout).asString();
@@ -1048,6 +1080,10 @@ struct Host {
             p.vars["N2T_PICKER_PAIR"] = "1";
         p.vars["N2T_DESKTOP_ORIGIN"] = w.context.find("://") == string::npos ? uri(w.context) : w.context;
         p.vars.merge(launch_env(cfg, w));
+        auto hosts = p.vars.find("N2T_PICKER_HOSTS");
+        w.check_hosts = hosts == p.vars.end() ? 0 : now() + 0.5;
+        if (w.check_hosts)
+            w.picker_hosts = hosts->second;
         if (w.picker_mode == "folders") {
             p.unset.push_back("N2T_FOLDER_ROOTS");
             if (cfg.isMember("folder_roots")) {
@@ -1308,6 +1344,14 @@ struct Host {
                     w.remote.reset();
                     send_data(w.io, "F");
                 }
+            } else if (w.check_hosts && !w.remote && !w.pairing && w.status.empty() &&
+                       pending.empty() && now() >= w.check_hosts) {
+                // The picker search helper can only refresh hosts inherited at launch.
+                w.check_hosts = now() + 0.5;
+                if (w.picker_hosts != picker_hosts(cfg)) {
+                    stop_plugin(s, w, false);
+                    start_plugin(s, w);
+                }
             }
             return true;
         }
@@ -1348,7 +1392,7 @@ struct Host {
                     std::istringstream input(line.substr(7));
                     string host, uuid, extra;
                     int64_t id;
-                    auto hosts = "," + cfg.get("picker.hosts", "").asString() + ",";
+                    auto hosts = "," + picker_hosts(cfg) + ",";
                     if (w.remote || !w.context.empty() || !has({"all", "running"}, w.picker_mode) ||
                         !(input >> host >> id >> uuid) || input >> extra || id <= 0 || id > UINT32_MAX ||
                         host.find(',') != string::npos || hosts.find("," + host + ",") == string::npos ||

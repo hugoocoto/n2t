@@ -1,5 +1,7 @@
 #include "managed.hpp"
 #include "n2t_client.h"
+#include "pair.hpp"
+#include <climits>
 #include <cmath>
 #include <regex.h>
 #include <cstdio>
@@ -7,6 +9,9 @@
 
 namespace cli
 {
+// The native CLI test programs link the manager without the pairing module.
+__attribute__((weak, noinline)) string ensure_iroh_daemon(int) { return {}; }
+
 namespace
 {
 const Args operations = {"start",   "status", "list",   "shutdown", "launch", "attach",
@@ -384,6 +389,13 @@ void stop_signal(int)
     stopping = 1;
 }
 
+void start_iroh()
+try {
+    ensure_iroh_daemon(22);
+} catch (const exception &) {
+    // The local server is ready even if the optional daemon failed.
+}
+
 // Compatibility only for a separately running 1.0 server.
 struct Legacy {
     std::map<unsigned, App> apps;
@@ -472,8 +484,10 @@ struct Legacy {
             double end = now() + 5;
             while (now() < end) {
                 control = connect_server();
-                if (control)
+                if (control) {
+                    start_iroh();
                     return;
+                }
                 if (exited(server))
                     break;
                 usleep(25000);
@@ -1149,6 +1163,7 @@ struct Manager : Legacy {
         if (!started && op != "catalog" && op != "list") {
             instruction(obj({{"start", true}}));
             started = true;
+            start_iroh();
         }
         if (op == "start")
             return obj({{"running", true}, {"_managed", true}});
@@ -1551,6 +1566,9 @@ string remote_binary(const string &host)
 static Process ssh_rpc(const string &host)
 {
     Args cmd{"ssh", "-T", "-o", "BatchMode=yes"};
+    char config[PATH_MAX];
+    if (n2t_ssh_config_for_destination(host.c_str(), config, sizeof config))
+        cmd.insert(cmd.end(), {"-F", config});
     auto path = env("N2T_SSH_CONTROL_PATH");
     if (!path.empty() && host == env("N2T_SSH_CONTROL_HOST"))
         cmd.insert(cmd.end(), {"-S", path, "-oControlMaster=no", "-oStrictHostKeyChecking=yes",

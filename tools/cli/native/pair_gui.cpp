@@ -123,8 +123,12 @@ void draw(n2t_draw_builder &b, const PairCard &card, bool toggle, int width, int
     if (int(address.size()) > columns)
         address = address.substr(0, columns - 12) + "..." + address.substr(address.size() - 9);
     text(x, base, 15, theme.tab_fg, address);
-    text(x, base + 23, 14, theme.accent,
-         string(tcp ? "TCP pin" : "SSH host key") + "   " + card.network);
+    string label = tcp ? "TCP pin" : "SSH host key   v" + to_string(card.version());
+    if (!card.iroh.empty())
+        label += " Iroh";
+    if (!card.network.empty() && int(label.size() + card.network.size() + 3) <= columns)
+        label += "   " + card.network;
+    text(x, base + 23, 14, theme.accent, label);
     if (card.fingerprint.size() * 8 <= size_t(w - 40))
         text(x, base + 45, 13, theme.fg, card.fingerprint);
     else {

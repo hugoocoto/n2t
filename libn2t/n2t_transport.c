@@ -689,6 +689,47 @@ fail:
     return -1;
 }
 
+int n2t_ssh_config_for_host(const char *host, char *path, size_t cap)
+{
+    if (!host || !*host || !path || !cap || strpbrk(host, " \t\r\n*?!"))
+        return 0;
+    const char *base = getenv("XDG_CONFIG_HOME");
+    const char *suffix = "/n2t/ssh_config";
+    if (!base || *base != '/') {
+        base = getenv("HOME");
+        suffix = "/.config/n2t/ssh_config";
+    }
+    if (!base || *base != '/')
+        return 0;
+    int n = snprintf(path, cap, "%s%s", base, suffix);
+    if (n < 0 || (size_t)n >= cap)
+        return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    FILE *file = !fstat(fd, &st) && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
+    if (!file) {
+        close(fd);
+        return 0;
+    }
+    char *line = NULL;
+    size_t size = 0, len = strlen(host);
+    int found = 0;
+    ssize_t count;
+    while ((count = getline(&line, &size, file)) >= 0) {
+        if (count && line[count - 1] == '\n') --count;
+        if (count && line[count - 1] == '\r') --count;
+        if ((size_t)count == 5 + len && !memcmp(line, "Host ", 5) && !memcmp(line + 5, host, len)) {
+            found = 1;
+            break;
+        }
+    }
+    free(line);
+    fclose(file);
+    return found;
+}
+
 static int ssh_control_dir(const char *base, char dir[N2T_SOCKET_PATH_CAP])
 {
     if (!base || *base != '/' || strpbrk(base, "%$\\'\" \t\r\n"))
@@ -767,18 +808,34 @@ static int ssh_run(char *const argv[], int quiet, int *configured)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -EINTR;
 }
 
-static int ssh_needs_control_path(char *host)
+static void ssh_target(char **args, char *config, const char *host, const char *remote_cmd)
 {
-    char *query[] = {"ssh", "-G", "--", host, NULL};
+    while (*args)
+        ++args;
+    if (config) {
+        *args++ = "-F";
+        *args++ = config;
+    }
+    *args++ = "--";
+    *args++ = (char *)host;
+    *args = (char *)remote_cmd;
+}
+
+static int ssh_needs_control_path(const char *host, char *config)
+{
+    char *query[7] = {"ssh", "-G"};
+    ssh_target(query, config, host, NULL);
     int configured = 0;
     return ssh_run(query, 1, &configured) == 0 && !configured;
 }
 
-static int ssh_master(char *host, char *option)
+static int ssh_master(const char *host, char *option, char *config)
 {
-    char *check[] = {"ssh", "-O", "check", "-o", option, "--", host, NULL};
-    char *master[] = {"ssh", "-MNf", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
-                      "-o", option, "-o", "ControlPersist=10m", "--", host, NULL};
+    char *check[10] = {"ssh", "-O", "check", "-o", option};
+    char *master[15] = {"ssh", "-MNf", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+                        "-o", option, "-o", "ControlPersist=10m"};
+    ssh_target(check, config, host, NULL);
+    ssh_target(master, config, host, NULL);
     int rc = ssh_run(check, 1, NULL);
     if (rc <= 0) return rc;
     rc = ssh_run(master, 1, NULL);
@@ -801,7 +858,9 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         errno = -rc;
         return NULL;
     }
-    char *argv[12] = { "ssh", "-T", "-o", "BatchMode=yes" };
+    char file[PATH_MAX];
+    char *config = n2t_ssh_config_for_destination(host, file, sizeof file) ? file : NULL;
+    char *argv[14] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
     char option[N2T_SOCKET_PATH_CAP];
     const char *auto_ssh = getenv("N2T_SSH_AUTO");
@@ -816,9 +875,9 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         argv[n++] = "-oUpdateHostKeys=no";
     } else if ((!auto_ssh || strcmp(auto_ssh, "0")) &&
                isatty(STDIN_FILENO) && isatty(STDERR_FILENO) &&
-               ssh_needs_control_path((char *)host) && ssh_control_option(host, option, sizeof option)) {
+               ssh_needs_control_path(host, config) && ssh_control_option(host, option, sizeof option)) {
         if (!batch || strcmp(batch, "1")) {
-            rc = ssh_master((char *)host, option);
+            rc = ssh_master(host, option, config);
             if (rc) {
                 errno = rc < 0 ? -rc : EACCES;
                 return NULL;
@@ -827,9 +886,7 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         argv[n++] = "-o";
         argv[n++] = option;
     }
-    argv[n++] = "--";
-    argv[n++] = (char *)host;
-    argv[n++] = (char *)remote_cmd;
+    ssh_target(argv, config, host, remote_cmd);
     int in[2], out[2];
     if (make_pipe(in) < 0)
         return NULL;

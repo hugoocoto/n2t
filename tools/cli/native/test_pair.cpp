@@ -92,7 +92,7 @@ Result run(const fs::path &binary, const fs::path &root, const Args &args, const
     for (auto &arg : command)
         argv.push_back(arg.data());
     argv.push_back(nullptr);
-    Args environment{"TERM=xterm-256color", "COLORTERM=truecolor"};
+    Args environment{"TERM=xterm-256color", "COLORTERM=truecolor", "N2T_IROH_AUTO=0"};
     for (string name : {"HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "PREFIX"})
         environment.push_back(name + "=" + root.string());
     std::vector<char *> envp;
@@ -187,11 +187,11 @@ string qr_text(const string &uri, int size)
     return text;
 }
 
-void qr_matches(const Result &result, const string &qr, const string &summary)
+void qr_matches(const Result &result, const string &qr, const string &summary, const string &uri = {})
 {
     REQUIRE(result.status == 0 && result.err.empty());
-    redacted(result.out, {"n2t://pair?", psk});
-    REQUIRE(result.out == qr + summary);
+    REQUIRE(result.out.find(psk) == string::npos);
+    REQUIRE(result.out == qr + summary + (uri.empty() ? "" : "n2t pair '" + uri + "'\n"));
 }
 
 string ssh_tests(const fs::path &binary, const fs::path &root)
@@ -214,7 +214,7 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
     args.back() = "--no-enroll";
     const string qr = qr_text(expected, 49);
     qr_matches(run(binary, root, args), qr,
-               string("SSH [fe80::1%eth0]:22\nUser: ") + ssh_user + "\nHost key fingerprint: " + fingerprint + "\n");
+               string("SSH [fe80::1%eth0]:22\nUser: ") + ssh_user + "\nHost key fingerprint: " + fingerprint + "\n", expected);
 
     args = {"--host", "192.0.2.1", "--alt", ssh_host, "--user", "alice", "--hostkey", fingerprint,
             "--port", "2222", "--uri"};
@@ -225,9 +225,27 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
     args.back() = "--no-enroll";
     qr_matches(run(binary, root, args), qr_text(dual, 45),
                string("SSH 192.0.2.1:2222 / [fe80::1%eth0]:2222\nUser: alice\nHost key fingerprint: ") +
-                   fingerprint + "\n");
+                   fingerprint + "\n", dual);
     args.pop_back();
     rejected(run(binary, root, args), {ssh_host, fingerprint});
+
+    const string id = string(51, 'y') + 'o';
+    args.insert(args.end(), {"--iroh", id, "--uri"});
+    string v3 = dual + "&iroh=" + id;
+    v3.replace(v3.find("v=2"), 3, "v=3");
+    uri = run(binary, root, args);
+    REQUIRE(uri.status == 0 && uri.out == v3 + "\n" && uri.err.empty());
+    args.back() = "--no-enroll";
+    qr_matches(run(binary, root, args), qr_text(v3, 53),
+               string("SSH 192.0.2.1:2222 / [fe80::1%eth0]:2222 + Iroh (v3)\nUser: alice\nHost key fingerprint: ") +
+                   fingerprint + "\n", v3);
+    for (const string &bad : {id.substr(1), id + "y", "Y" + id.substr(1), "0" + id.substr(1),
+                              "&" + id.substr(1), string(52, 'b')})
+        rejected(run(binary, root, {"--host", "desk", "--hostkey", fingerprint, "--iroh", bad, "--uri"}),
+                 {bad, fingerprint});
+    rejected(run(binary, root, {"--host", "desk", "--hostkey", fingerprint, "--iroh", id,
+                                "--no-iroh", "--uri"}));
+    rejected(run(binary, root, {"--tcp", "--host", "desk", "--pin", pin, "--iroh", id, "--json"}));
 
     // Match the Termux fallback without consulting or replacing a real system key.
     if (!fs::exists("/etc/ssh/ssh_host_ed25519_key.pub")) {
@@ -276,7 +294,7 @@ void terminal_and_enrollment_tests(const fs::path &binary, const fs::path &root,
 {
     // Independent phone implementation. Read the actual QR without a token export or test hook.
     constexpr char script[] = R"python(
-import base64, contextlib, errno, fcntl, hmac, json, os, pathlib, pty, re, select, shutil
+import base64, contextlib, errno, fcntl, hashlib, hmac, json, os, pathlib, pty, re, select, shutil
 import signal, socket, stat, struct, subprocess, sys, termios, time
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -286,7 +304,7 @@ keys = home / '.ssh/authorized_keys'
 key = public.split(' test')[0].encode() + b' n2t-android'
 address = '127.0.0.1'
 env = dict.fromkeys(('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'PREFIX'), str(home))
-env.update(TERM='xterm-256color', COLORTERM='truecolor')
+env.update(TERM='xterm-256color', COLORTERM='truecolor', N2T_IROH_AUTO='0')
 os.umask(0)
 
 def half_blocks(lines):
@@ -304,9 +322,9 @@ def unpad(rows, size):
     return [row[4:-4] for row in rows[4:-4]]
 
 def decode(qr):
-    # shortcut: versions 9-L and 10-L in byte mode, extend if the fixtures grow.
+    # shortcut: versions 9-L through 11-L in byte mode, extend if the fixtures grow.
     n = len(qr)
-    assert n in (53, 57) and all(len(row) == n for row in qr)
+    assert n in (53, 57, 61) and all(len(row) == n for row in qr)
     fmt = int(''.join(map(str, qr[8][:5])), 2) ^ (0x5412 >> 10)
     assert fmt >> 3 == 1
     mask = fmt & 7
@@ -326,15 +344,19 @@ def decode(qr):
                 pattern = [(x+y)%2, y%2, x%3, (x+y)%3, (x//3+y//2)%2,
                            product, product%2, ((x+y)%2+x*y%3)%2][mask]
                 bits += str(qr[y][x] ^ (pattern == 0))
-    assert len(bits) == (292 if n == 53 else 346)*8
+    assert len(bits) == {53: 292, 57: 346, 61: 404}[n]*8
     raw = [bits[i:i+8] for i in range(0, len(bits), 8)]
     if n == 53:
         data = ''.join(raw[:232:2] + raw[1:232:2])
         header = 12
-    else:
+    elif n == 57:
         # Version 10-L interleaves 68, 68, 69 and 69 data bytes.
         data = ''.join(raw[:272:4] + raw[1:272:4] + raw[2:272:4] + [raw[272]] +
                        raw[3:272:4] + [raw[273]])
+        header = 20
+    else:
+        # Version 11-L has four blocks of 81 data bytes.
+        data = ''.join(byte for block in range(4) for byte in raw[block:324:4])
         header = 20
     assert data[:4] == '0100'
     size = int(data[4:header], 2)
@@ -369,10 +391,14 @@ def pairing(*args, alt=None):
                 for _ in range(3):
                     with socket.create_connection(('127.0.0.3', port), timeout=2) as sock:
                         assert sock.recv(1) == b''
+            proc.uri = uri
             yield proc, phone(port, token)
             proc.wait(timeout=3)
             output, error = proc.stdout.read(), proc.stderr.read()
-            assert token not in output+error and 'n2t://pair?' not in output+error
+            command = f"n2t pair '{uri}'\n"
+            assert output.count(command) == 1
+            rest = output.replace(command, '') + error
+            assert token not in rest and 'n2t://pair?' not in rest
             if proc.returncode == 0:
                 assert 'Paired! Key added to ' in output and not error
             else:
@@ -381,7 +407,7 @@ def pairing(*args, alt=None):
             if proc.poll() is None:
                 proc.kill()
 
-def enrollment(text, host, alt=None):
+def enrollment(text, host, alt=None, iroh=None):
     uri = urlsplit(text)
     pairs = parse_qsl(uri.query, strict_parsing=True)
     fields = dict(pairs)
@@ -392,16 +418,21 @@ def enrollment(text, host, alt=None):
     expected = dict(v='1', transport='ssh', host=host, port='22', user='alice', hostkey=fingerprint)
     if alt:
         expected.update(v='2', alt=alt)
+    if iroh:
+        expected.update(v='3', iroh=iroh)
     assert fields == expected
     assert 0 < port <= 65535 and re.fullmatch('[a-f0-9]{64}', token)
-    assert len(text) == 221 + len(str(port)) - 5 + len(host) - len(address) + (5+len(alt) if alt else 0)
+    assert len(text) == (221 + len(str(port)) - 5 + len(host) - len(address) +
+                         (5+len(alt) if alt else 0) + (58 if iroh else 0))
     return port, token
 
 def phone(port, token):
     nonces = set()
 
-    def attempt(line=key, wrong=False, uppercase=False, host=address):
-        with socket.create_connection((host, port), timeout=2) as sock:
+    def attempt(line=key, wrong=False, uppercase=False, host=address, local=None):
+        with socket.socket(socket.AF_UNIX if local else socket.AF_INET) as sock:
+            sock.settimeout(2)
+            sock.connect(str(local) if local else (host, port))
             with sock.makefile('rb') as stream:
                 nonce = stream.readline(66)
                 assert re.fullmatch(b'[0-9a-f]{64}\n', nonce) and nonce not in nonces
@@ -445,7 +476,8 @@ class Terminal:
         self.read()
         _, error = self.proc.communicate(timeout=5)
         assert self.proc.returncode == status and not error.strip(), (self.proc.returncode, error)
-        assert b'n2t://pair?' not in self.out
+        rest = re.sub(rb"n2t pair 'n2t://pair\?[^'\n]+'\n", b'', self.out)
+        assert b'n2t://pair?' not in rest and b'enroll_token=' not in rest
         return bytes(self.out)
 
 @contextlib.contextmanager
@@ -532,6 +564,7 @@ def deleted(frame, image):
 
 offline = ['--host', ssh_host, '--user', ssh_user, '--hostkey', fingerprint, '--no-enroll']
 summary = f'SSH [{ssh_host}]:22\nUser: {ssh_user}\nHost key fingerprint: {fingerprint}\n'.encode()
+summary += b"n2t pair '" + subprocess.check_output([binary, 'pair', *offline, '--uri'], env=env).strip() + b"'\n"
 truecolor = '\x1b[38;2;0;0;0;48;2;255;255;255m'
 color256 = '\x1b[38;5;16;48;5;231m'
 
@@ -571,7 +604,8 @@ with terminal(live + ['--host', address, '--authorized-keys', str(kitty_keys)]) 
     port, token = enrollment(decode(raster), address)
     assert phone(port, token)() == b'OK\n'
     tail = tty.finish()[waiting.search(tty.out, end).end():]
-    assert b'Paired! Key added to ' in tail and token.encode() not in tty.out
+    assert b'Paired! Key added to ' in tail and token.encode() not in tail
+    assert f"n2t pair '{decode(raster)}'\n".encode() in tty.out
     [cleanup] = frames(tail)
     deleted(cleanup, image)
     assert kitty_keys.read_bytes() == key+b'\n'
@@ -667,11 +701,105 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
         output = tty.finish(status=130)
         [cleanup] = frames(output[end:])
         deleted(cleanup, image)
-        assert credentials[1].encode() not in output
+        assert output.count(credentials[1].encode()) == 4
 
 discovery_tests()
 
+def iroh_tests(control):
+    endpoint = 'ybndrfg8ejkmcpqxot1uwisza345h769' + 'y'*20
+    identity = f'{endpoint} 22\n'.encode()
+    control.bind(str(home / 'n2t/iroh.sock'))
+    os.chmod(control.getsockname(), 0o600)
+    control.listen()
+    control.settimeout(5)
+
+    def exchange(reply, pattern=b'ID\n'):
+        conn, _ = control.accept()
+        with conn, conn.makefile('rb') as stream:
+            conn.settimeout(2)
+            match = re.fullmatch(pattern, stream.readline(256))
+            assert match
+            conn.sendall(reply)
+            return match.groups()
+
+    args = [binary, 'pair', *live, '--host', address]
+    def output(mode, reply=identity, *extra):
+        with subprocess.Popen([*args, mode, *extra], stdout=subprocess.PIPE,
+                              env=env, text=True) as proc:
+            if reply:
+                exchange(reply)
+            out, _ = proc.communicate(timeout=3)
+            assert proc.returncode == 0
+            return out
+
+    expected = dict(transport='ssh', host=address, port=22, user='alice', hostkey=fingerprint)
+    assert json.loads(output('--json')) == dict(expected, iroh=endpoint)
+    assert json.loads(output('--json', None, '--no-iroh')) == expected
+    assert json.loads(output('--json', None, '--iroh', 'y'*52)) == dict(expected, iroh='y'*52)
+    for bad in (identity.replace(b'22', b'2222'), identity[:-1], identity.upper(),
+                identity.replace(b'y 22', b'b 22'), identity + b'junk'):
+        assert json.loads(output('--json', bad)) == expected
+    assert output('--uri') == (f'n2t://pair?v=3&transport=ssh&host={address}&port=22&user=alice'
+                               f'&hostkey={quote(fingerprint, safe="")}&iroh={endpoint}\n')
+
+    registration = rb'ENROLL ([0-9a-f]{64}) (\S+) 120\n'
+    direct = home / 'direct-keys'
+    with terminal([*args[2:], '--iroh', endpoint, '--authorized-keys', str(direct)]) as tty:
+        exchange(identity)
+        _, path = exchange(b'ERR\n', registration)
+        end = probe(tty, True)
+        tty.read(waiting, end)
+        assert not os.path.exists(path)
+        _, raster = image_raster(frames(tty.out[end:]), 61)
+        port, token = enrollment(decode(raster), address, iroh=endpoint)
+        assert phone(port, token)() == b'OK\n'
+        tty.read()
+        _, error = tty.proc.communicate(timeout=3)
+        assert tty.proc.returncode == 0 and b'Iroh enrollment unavailable' in error
+        assert direct.read_bytes() == key+b'\n' and token.encode() not in error
+
+    alt = '127.0.0.2'
+    target = home / 'iroh-keys'
+    for success in (False, True):
+        with terminal([*args[2:], '--alt', alt, '--authorized-keys', str(target)]) as tty:
+            exchange(identity)
+            selector, path = exchange(b'OK\n', registration)
+            local = pathlib.Path(os.fsdecode(path))
+            assert local.is_socket() and stat.S_IMODE(local.stat().st_mode) == 0o600
+            end = probe(tty, True)
+            credentials = None
+            for modules, second, route in [(61, alt, endpoint), (57, alt, None), (53, None, None)]:
+                if credentials:
+                    assert os.write(tty.master, b'\t') == 1
+                tty.read(waiting, end)
+                start, end = end, waiting.search(tty.out, end).end()
+                commands = frames(tty.out[start:end])
+                if credentials:
+                    deleted(commands.pop(0), image)
+                image, raster = image_raster(commands, modules)
+                current = enrollment(decode(raster), address, second, route)
+                assert credentials is None or credentials == current
+                credentials = current
+            port, token = credentials
+            assert selector.decode() == hashlib.sha256(b'n2t-iroh-enroll:' + token.encode()).hexdigest()
+            attempt = phone(port, token)
+            assert attempt(wrong=True, local=local) == b''
+            assert attempt(wrong=True) == b''
+            assert not target.exists()
+            if success:
+                assert attempt(local=local) == b'OK\n'
+                assert b'Paired!' in tty.finish() and target.read_bytes() == key+b'\n'
+            else:
+                assert attempt(wrong=True, local=local) == b''
+                _, error = tty.proc.communicate(timeout=3)
+                assert tty.proc.returncode == 1 and b'three failed attempts' in error
+                assert not target.exists()
+            assert tty.out.count(token.encode()) == 3 and selector not in tty.out
+            assert not local.exists()
+
 if sys.platform.startswith('linux'):
+    with socket.socket(socket.AF_UNIX) as control:
+        iroh_tests(control)
     dual_keys = home / 'dual-keys'
     with pairing('--authorized-keys', str(dual_keys), alt='127.0.0.2') as (proc, attempt):
         assert attempt(wrong=True) == b''
@@ -689,7 +817,7 @@ for invalid in ([b'restrict '+key, key+b'\r', key+b'\n'+key],
 with pairing() as (proc, attempt):
     assert attempt(uppercase=True) == b''
     assert attempt(b'x'*446) == b''  # Maximum sized frame.
-    assert attempt(key.replace(b'n2t-android', b'n2t-desktop')) == b''
+    assert attempt(key.replace(b'n2t-android', b'n2t-unknown')) == b''
 assert proc.returncode == 1 and not keys.exists()
 with pairing() as (proc, attempt):
     for _ in range(3):
@@ -728,6 +856,166 @@ assert proc.returncode == 1 and custom.read_bytes() == original+b'\n'+key+b'\n'
 with pairing() as (proc, attempt):
     proc.send_signal(signal.SIGINT)
 assert proc.returncode == 130
+def desktop_tests():
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlencode
+    tools = home / 'pair tools'
+    tools.mkdir(mode=0o700)
+    cli = shutil.copy(binary, tools / 'n2t')
+    config = home / 'n2t'
+    local = dict(env, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+    endpoint = 'y'*52
+    def script(name, code):
+        path = tools / name
+        path.write_text(f'#!{sys.executable}\nimport os, sys, socket\n' + code)
+        path.chmod(0o700)
+    script('n2t-iroh', '''
+if sys.argv[1] == 'serve':
+    assert sys.argv[2:] == ['--ssh-addr', '127.0.0.1:2222']
+    assert os.getsid(0) == os.getpid()
+    with socket.socket(socket.AF_UNIX) as control:
+        control.bind('n2t/iroh.sock')
+        control.listen()
+        control.settimeout(4)
+        peer, _ = control.accept()
+        assert peer.recv(64) == b'ID\\n'
+        peer.sendall(b'y'*52 + b' 2222\\n')
+        peer.close()
+    sys.exit(0)
+assert sys.argv[1:3] == ['dial', 'y'*52]
+if len(sys.argv) == 3:
+    assert sys.stdin.buffer.readline().startswith(b'SSH-2.0-')
+    print('iroh-ssh', flush=True)
+else:
+    import hmac, hashlib
+    assert sys.argv[3:] == ['--enroll-selector', hashlib.sha256(b'n2t-iroh-enroll:' + b'ab'*32).hexdigest()]
+    nonce = b'12'*32 + b'\\n'
+    os.write(1, nonce)
+    proof, line = sys.stdin.buffer.readline().rstrip(b'\\n').split(b' ', 1)
+    assert line.endswith(b' n2t-desktop')
+    assert proof == hmac.new(bytes.fromhex('ab'*32), b'n2t-enroll-v1\\n' + nonce + line, 'sha256').hexdigest().encode()
+    print('OK', flush=True)
+''')
+    socket_path = config / 'iroh.sock'
+    socket_path.unlink(missing_ok=True)
+    auto = [cli, 'pair', *live, '--host', address, '--port', '2222']
+    default = local.copy()
+    del default['N2T_IROH_AUTO']
+    for settings, flags, expected in [(local, [], None), (default, ['--no-iroh'], None),
+                                      (default, ['--iroh', endpoint], endpoint)]:
+        out = subprocess.check_output([*auto, '--json', *flags], env=settings, timeout=6)
+        assert json.loads(out).get('iroh') == expected and not socket_path.exists()
+    out = subprocess.check_output([*auto, '--uri'], env=default, timeout=6, text=True)
+    assert out.startswith('n2t://pair?v=3&') and out.endswith('&iroh=' + endpoint + '\n')
+    socket_path.unlink()
+    out = subprocess.check_output([*auto, '--json'], env=dict(local, N2T_IROH_AUTO='1'), timeout=6)
+    assert json.loads(out)['iroh'] == endpoint
+    script('ssh-keyscan', '''
+port = int(sys.argv[sys.argv.index('-p')+1])
+if port != 22:
+    sys.exit(1)
+print('# 127.0.0.1:22 SSH-2.0-OpenSSH_10.6')
+print('  # ssh-ed25519 ignored')
+print('test', ''' + repr(public.strip()) + ')')
+    def pair(*args, ok=True):
+        result = subprocess.run([cli, 'pair', *args], env=local, capture_output=True, timeout=15, text=True)
+        assert (result.returncode == 0) == ok, (result.returncode, result.stderr)
+        assert 'n2t://pair?' not in result.stdout+result.stderr
+        assert 'ab'*32 not in result.stdout+result.stderr
+    def uri(**fields):
+        params = dict(v=1, host=address, user='alice', port=22, transport='ssh', hostkey=fingerprint)
+        params.update(fields)
+        return 'n2t://pair?' + urlencode({k: v for k, v in params.items() if v is not None})
+    for bad in [uri(v=3), uri(iroh=endpoint), uri(alt='other'), uri(v=2, alt=address),
+                uri(host=None), uri(host=''), uri(v=2, host=None, alt=address),
+                uri(v=2, host='', alt=address), uri(v=3, host=None, iroh=''),
+                uri(v=3, iroh='b'*52), uri(transport='tcp'), uri(user='a\nHost *'), uri(port=0),
+                uri(enroll_port=22), uri(enroll_token='ab'*32), uri()+'&%76=1', uri()+'&extra=1',
+                uri()+'%', uri()+'#', uri(hostkey='SHA256:'+'A'*43)]:
+        pair(bad, ok=False)
+    pair(uri(), '--name', 'bad\nHost *', ok=False)
+    assert not (config / 'hosts.json').exists()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda name: pair(uri(), '--name', name), ['desk', 'lab', 'desk2']))
+    assert set(json.loads((config / 'hosts.json').read_text())) == {'desk', 'lab', 'desk2'}
+    script('ssh', r'''
+if sys.argv[1:4] != ['-F', '/dev/null', '-T']:
+    open('ssh-args', 'w').write('\n'.join(sys.argv[1:]))
+    sys.exit(1)
+import shlex, subprocess
+assert sys.argv[-1] == 'y'*52
+assert all(arg == '-o' for arg in sys.argv[4:-1:2])
+opts = dict(arg.split('=', 1) for arg in sys.argv[5:-1:2])
+assert opts['StrictHostKeyChecking'] == opts['BatchMode'] == 'yes'
+assert opts['UserKnownHostsFile'] == opts['GlobalKnownHostsFile'] == 'none'
+assert opts['PreferredAuthentications'] == opts['IdentityAgent'] == 'none'
+assert opts['HostKeyAlgorithms'] == 'ssh-ed25519' and 0 < int(opts['ConnectTimeout']) <= 12
+proxy = shlex.split(opts['ProxyCommand'])
+assert subprocess.check_output(proxy, input=b'SSH-2.0-test\r\n', timeout=2) == b'iroh-ssh\n'
+command = shlex.split(opts['KnownHostsCommand'])
+assert command[-2:] == ['%t', '%K']
+print('NONE NONE', file=sys.stderr)
+subprocess.run(command[:-2] + ''' + repr(public.split()[:2]) + r''', check=True)
+print('Host key verification failed.', file=sys.stderr)
+sys.exit(255)
+''')
+    # Exercise n2t_ssh_config_for_host through the real SSH RPC command.
+    for name in ['desk', 'des', 'Desk', 'desk3', '127.0.0.1']:
+        log = home / 'ssh-args'
+        log.unlink(missing_ok=True)
+        subprocess.run([cli, '--host', name, 'server', 'status'], env=local, capture_output=True, timeout=5)
+        args = log.read_text().splitlines()
+        assert ('-F' in args) == (name == 'desk')
+        if '-F' in args:
+            assert args[args.index('-F')+1] == str(config / 'ssh_config')
+    target = home / 'desktop-authorized'
+    with pairing('--authorized-keys', str(target)) as (proc, attempt):
+        # Only the alternate route reaches this enrollment listener.
+        pair('--name', 'alternate', proc.uri.replace('v=1', 'v=2').replace(
+            'host=127.0.0.1', 'host=127.0.0.2&alt=127.0.0.1'))
+    assert proc.returncode == 0
+    assert target.read_text() == (config / 'id_ed25519.pub').read_text()
+    assert target.read_text().endswith(' n2t-desktop\n')
+    info = dict(v=3, host='192.0.2.1', port=2222, iroh=endpoint, enroll_port=1, enroll_token='ab'*32)
+    pair(uri(**info, hostkey='SHA256:'+'A'*43), ok=False)
+    assert '192.0.2.1' not in (config / 'hosts.json').read_text()
+    pair(uri(**info))
+    pair(uri(**dict(info, host=None)))
+    pair(uri(v=3, host='', iroh=endpoint), '--name', 'remote')
+    pair(uri(v=3, host=None, alt=ssh_host, iroh=endpoint), '--name', 'scoped')
+    hosts = json.loads((config / 'hosts.json').read_text())
+    assert hosts[endpoint]['host'] == hosts['remote']['host'] == ''
+    assert hosts['scoped']['host'] == ssh_host and hosts['scoped']['alt'] == ''
+    for file in ('hosts.json', 'known_hosts', 'ssh_config', 'id_ed25519', 'id_ed25519.pub'):
+        path = config / file
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert 'ab'*32 not in path.read_text()
+    ssh = (config / 'ssh_config').read_text()
+    known = (config / 'known_hosts').read_text().splitlines()
+    assert len(known) == len(hosts)
+    for name in hosts:
+        block = ssh.split('Host ' + name + '\n')[1].split('\nHost ')[0]
+        assert 'StrictHostKeyChecking yes' in block and 'IdentitiesOnly yes' in block
+        assert f'UserKnownHostsFile "{config}/known_hosts"' in block
+        assert 'GlobalKnownHostsFile none' in block and 'UpdateHostKeys no' in block
+        assert f'HostKeyAlias n2t-{name}\n' in block
+        assert f'n2t-{name} ' + public.split(' test')[0] in known
+        if name in (endpoint, 'remote'):
+            assert 'dial ' + endpoint in block and '--lan' not in block
+    assert 'dial ' + endpoint + ' --lan 192.0.2.1:2222' in ssh
+    assert 'HostName fe80::1%%eth0\n' in ssh
+    assert "dial " + endpoint + " --lan '[fe80::1%%eth0]':22" in ssh
+
+    # Reject unsafe destinations without redirecting output or accepting a new host.
+    victim = home / 'victim'
+    victim.write_text('untouched')
+    known = config / 'known_hosts'
+    known.unlink()
+    known.symlink_to(victim)
+    pair(uri(), '--name', 'unsafe', ok=False)
+    assert victim.read_text() == 'untouched' and 'unsafe' not in (config / 'hosts.json').read_text()
+
+desktop_tests()
 )python";
     pid_t pid = fork();
     REQUIRE(pid >= 0);
@@ -808,8 +1096,8 @@ void tcp_tests(const fs::path &binary, const fs::path &root)
 int main(int argc, char **argv)
 {
     try {
-        REQUIRE(argc == 2 && fs::path(argv[1]).is_absolute());
-        const fs::path binary = argv[1];
+        REQUIRE(argc == 1 || (argc == 2 && fs::path(argv[1]).is_absolute()));
+        const fs::path binary = argc == 1 ? fs::absolute("build/n2t") : fs::path(argv[1]);
         Sandbox box;
         startup(binary, box.root);
         const string qr = ssh_tests(binary, box.root);

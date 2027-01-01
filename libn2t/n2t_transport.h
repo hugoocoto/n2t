@@ -2,8 +2,13 @@
 #define N2T_TRANSPORT_H
 
 #include <stdint.h>
+#include <string.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define N2T_SOCKET_PATH_CAP sizeof(((struct sockaddr_un *)0)->sun_path)
 
@@ -37,6 +42,15 @@ int n2t_transport_finish_connect(n2t_transport *t);
 
 int n2t_transport_socketpair(n2t_transport **a, n2t_transport **b);
 
+/* Return 1 and the n2t SSH config path only for an exact saved Host alias. */
+int n2t_ssh_config_for_host(const char *host, char *path, size_t cap);
+
+static inline int n2t_ssh_config_for_destination(const char *destination, char *path, size_t cap)
+{
+    const char *at = strrchr(destination, '@');
+    return n2t_ssh_config_for_host(at ? at + 1 : destination, path, cap);
+}
+
 /* from_fd and stdio_open take ownership only on success. They set CLOEXEC
  * and O_NONBLOCK (the latter affects all duplicates). rfd may equal wfd.
  * Only ssh_spawn advertises encryption. remote_cmd is interpreted remotely
@@ -69,5 +83,9 @@ int n2t_transport_recv_fd(n2t_transport *t, int *out);
 /* Close is idempotent. Destroy also closes and releases the object. */
 int n2t_transport_close(n2t_transport *t);
 void n2t_transport_destroy(n2t_transport *t);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

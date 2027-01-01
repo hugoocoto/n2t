@@ -72,6 +72,8 @@ struct Sandbox {
         for (auto key : {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"})
             set(key, root);
         set("XDG_STATE_HOME", root / "state");
+        // Pairing tests cover autostart without leaving detached relays behind.
+        set("N2T_IROH_AUTO", "0");
         for (auto key : {"N2T_TABS", "N2T_TAB_SOCKET", "N2T_TAB_FD", "N2T_PICKER_PREFIX"})
             unsetenv(key);
     }
