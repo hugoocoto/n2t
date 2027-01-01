@@ -5,7 +5,6 @@ extern "C" {
 #include "n2t_commands.h"
 }
 #include <array>
-#include <fstream>
 #include <memory>
 #include <sodium.h>
 #include <sstream>
@@ -1019,11 +1018,19 @@ struct Host {
     static string picker_hosts(const J &cfg)
     {
         string hosts = cfg.get("picker.hosts", "").asString();
-        auto path = fs::path(config_path()).parent_path() / "ssh_config";
-        std::error_code ec;
-        if (!path.is_absolute() || !fs::is_regular_file(path, ec))
+        char path[PATH_MAX];
+        Fd config(n2t_ssh_open_config(path, sizeof path));
+        if (config == -ENOENT)
             return hosts;
-        std::ifstream file(path);
+        if (config < 0)
+            throw std::system_error(-config, std::generic_category(), "saved SSH config");
+        string text;
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(config, buf, sizeof buf)) > 0)
+            text.append(buf, n);
+        check(n, "read saved SSH config");
+        std::istringstream file(text);
         constexpr std::string_view allowed =
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
         // Keep configured hosts first within the picker's 32-host limit.

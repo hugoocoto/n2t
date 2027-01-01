@@ -517,6 +517,24 @@ jobs:
       - *docker_logs
       - *upload_logs
 
+  iroh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - name: Install native CLI and SSH test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config liblua5.4-dev liblz4-dev libzstd-dev libsodium-dev libjsoncpp-dev openssh-server
+      - name: Test the Iroh workspace and build the CLI and daemon
+        run: |
+          rustup default stable
+          cargo test --manifest-path iroh/Cargo.toml
+          make -j4 build/n2t n2t-iroh
+      - name: Test SSH enrollment and login over Iroh
+        run: N2T_IROH_SSH_REQUIRED=1 tests/native/iroh_ssh.sh
+
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -538,7 +556,7 @@ jobs:
             libn2t/n2t_{client,transport,crypto,frame,ring,compress,draw,ws}.c \
             -lsodium -lzstd -llz4 -lm -pthread -o "$RUNNER_TEMP/android-transport"
           "$RUNNER_TEMP/android-transport"
-      - name: Install Android SDK and NDK, run unit tests and assemble the debug APK
+      - name: Install Android SDK and NDK, run unit tests and assemble debug APKs with and without Iroh
         working-directory: android
         run: |
           exec > >(tee -a ../ci-logs/test.log) 2>&1
@@ -550,6 +568,15 @@ jobs:
           done
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
           ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          entries=$(unzip -Z1 app/build/outputs/apk/debug/app-debug.apk)
+          if grep -Eq '(^|/)libn2t_iroh\.so$' <<< "$entries"; then
+            echo "Default debug APK unexpectedly contains libn2t_iroh.so"
+            exit 1
+          fi
+          rustup default stable
+          rustup target add aarch64-linux-android
+          ./gradlew --no-daemon -Pn2tIroh=true :app:assembleDebug
+          unzip -tq app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libn2t_iroh.so
       - *upload_logs
 
   wasm:

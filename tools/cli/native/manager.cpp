@@ -1567,12 +1567,17 @@ static Process ssh_rpc(const string &host)
 {
     Args cmd{"ssh", "-T", "-o", "BatchMode=yes"};
     char config[PATH_MAX];
-    if (n2t_ssh_config_for_destination(host.c_str(), config, sizeof config))
+    n2t_ssh_policy policy;
+    int saved = n2t_ssh_policy_for_destination(host.c_str(), config, sizeof config, &policy);
+    if (saved < 0)
+        throw std::system_error(-saved, std::generic_category(), "saved SSH policy");
+    if (saved)
         cmd.insert(cmd.end(), {"-F", config});
-    auto path = env("N2T_SSH_CONTROL_PATH");
-    if (!path.empty() && host == env("N2T_SSH_CONTROL_HOST"))
-        cmd.insert(cmd.end(), {"-S", path, "-oControlMaster=no", "-oStrictHostKeyChecking=yes",
+    if (policy.supplied)
+        cmd.insert(cmd.end(), {"-S", policy.supplied, "-oControlMaster=no", "-oStrictHostKeyChecking=yes",
                                "-oUpdateHostKeys=no"});
+    else if (saved)
+        cmd.insert(cmd.end(), {"-S", policy.control});
     cmd.insert(cmd.end(), {"--", host, remote_binary(host) + " _rpc"});
     Process ssh(std::move(cmd));
     ssh.capture_limit = limit;
@@ -1607,6 +1612,7 @@ static J remote_request(const string &host, const J &args, int seconds)
         if (e.status != 127)
             throw;
         initial_errors = errors.text.size();
+        ssh = ssh_rpc(host);
         // Keep the first command literal for ForceCommand installations.
         ssh.args.back() = R"sh(
 p="$HOME/.local/bin/n2t"
@@ -1652,12 +1658,11 @@ int ssh_lease_worker(const string &host)
     J path;
     if (renewal.removeMember("binary", &path))
         remote_paths[host] = str(path);
-    auto ssh = ssh_rpc(host);
     int interval = ssh_renew_seconds;
     while (!readable(STDIN_FILENO, interval * 1000)) {
         try {
             string diagnostics;
-            auto result = parse(ssh.capture(dump(renewal), 3, &diagnostics));
+            auto result = parse(ssh_rpc(host).capture(dump(renewal), 3, &diagnostics));
             if (result["renewed"] == false ||
                 result["error"] == "unknown manager operation: renew" ||
                 result["error"] == "invalid manager request")

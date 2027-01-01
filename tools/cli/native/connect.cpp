@@ -74,12 +74,16 @@ string output(Args args, int seconds, size_t max)
     return data;
 }
 
-void host_policy(Process &ssh, string host, string dir)
+string host_policy(Process &ssh, string host, string dir)
 {
     char path[PATH_MAX];
-    if (n2t_ssh_config_for_destination(host.c_str(), path, sizeof path)) {
+    n2t_ssh_policy policy;
+    int saved = n2t_ssh_policy_for_destination(host.c_str(), path, sizeof path, &policy);
+    if (saved < 0)
+        throw std::system_error(-saved, std::generic_category(), "saved SSH policy");
+    if (saved) {
         ssh.args.insert(ssh.args.end(), {"-F", path, "--", host});
-        return;
+        return policy.digest;
     }
     // OpenSSH adds approved keys to the first file. Keep its configured trust sources.
     std::istringstream config(output({"ssh", "-G", "-T", "--", host}, 10, limit));
@@ -105,6 +109,7 @@ void host_policy(Process &ssh, string host, string dir)
         {"-o", strict ? "StrictHostKeyChecking=yes" : "StrictHostKeyChecking=ask", "-o",
          "UserKnownHostsFile=\"" + dir + "/known_hosts\"" + (files == "none" ? "" : " " + files),
          "--", host});
+    return {};
 }
 } // namespace
 
@@ -152,7 +157,7 @@ int connect_picker(string prefix)
     string path = dir + "/control";
     Process ssh({"ssh", "-M", "-N", "-T", "-n", "-S", path, "-o", "ControlPersist=no", "-o",
                  "ForkAfterAuthentication=no", "-o", "BatchMode=no", "-o", "UpdateHostKeys=no"});
-    host_policy(ssh, login, dir);
+    auto policy = host_policy(ssh, login, dir);
     ssh.vars = {{"SSH_ASKPASS", helper}, {"SSH_ASKPASS_REQUIRE", "force"}};
     ssh.unset = {"SSH_ASKPASS_PROMPT"};
     Child master(ssh);
@@ -167,6 +172,7 @@ int connect_picker(string prefix)
     Process picker({binary, "--host", login, "picker"});
     picker.vars = {{"N2T_SSH_CONTROL_HOST", login},
                    {"N2T_SSH_CONTROL_PATH", path},
+                   {"N2T_SSH_CONTROL_POLICY", policy},
                    {"N2T_PICKER_PREFIX", prefix}};
     Child session(picker);
     while (!cancelled && !exited(session.pid))

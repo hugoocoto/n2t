@@ -571,6 +571,21 @@ static void test_refused(void)
 /* Re-exec this test as ssh in a private PATH, without network or credentials. */
 static int fake_ssh(int argc, char **argv)
 {
+    const char *saved = getenv("N2T_TEST_SAVED");
+    if (saved) {
+        if (!strcmp(argv[1], "-O")) {
+            CHECK(argc == 9 && !strcmp(argv[2], "check") && !strcmp(argv[5], "-F"));
+            CHECK(!strcmp(argv[6], getenv("N2T_TEST_CONFIG")));
+            if (getenv("N2T_TEST_REPAIR"))
+                CHECK(!chmod(argv[6], 0660));
+            return strncmp(argv[4], "ControlPath=", 12) || strcmp(argv[4] + 12, saved);
+        }
+        CHECK(argc == 11 && !strcmp(argv[1], "-T") && !strcmp(argv[4], "-o"));
+        CHECK(!strncmp(argv[5], "ControlPath=", 12) && !strcmp(argv[5] + 12, saved));
+        CHECK(!strcmp(argv[6], "-F") && !strcmp(argv[7], getenv("N2T_TEST_CONFIG")));
+        CHECK(!strcmp(argv[8], "--") && !strcmp(argv[9], "test.invalid"));
+        return write(1, "ok", 2) != 2;
+    }
     const char *scenario = getenv("N2T_TEST_MASTER");
     if (scenario) {
         const char *host = getenv("N2T_TEST_HOST");
@@ -704,6 +719,81 @@ int __wrap_nanosleep(const struct timespec *req, struct timespec *rem)
 
 static char *self;
 
+static void saved_file(const char *path, const char *data)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, data, strlen(data)) == (ssize_t)strlen(data));
+    CHECK(!close(fd));
+}
+
+static void test_saved_ssh(int tty, int saved)
+{
+    CHECK(!setenv("N2T_SSH_CONTROL_HOST", "test.invalid", 1));
+    CHECK(!setenv("N2T_SSH_CONTROL_PATH", "existing", 1));
+    CHECK(!setenv("N2T_SSH_AUTO", "1", 1) && !unsetenv("N2T_SSH_BATCH"));
+    char dir[PATH_MAX], config[PATH_MAX], known[PATH_MAX], moved[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/n2t", ssh_dir);
+    snprintf(config, sizeof config, "%s/n2t/ssh_config", ssh_dir);
+    snprintf(known, sizeof known, "%s/n2t/known_hosts", ssh_dir);
+    snprintf(moved, sizeof moved, "%s/moved", ssh_dir);
+    CHECK(!mkdir(dir, 0700));
+    saved_file(config, "Host test.invalid\n  HostName one\n  ControlPath old\n");
+    CHECK(!n2t_transport_ssh_spawn("test.invalid", "cmd") && errno == ENOENT);
+    saved_file(known, "pin1\n");
+    n2t_ssh_policy initial, changed;
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &initial) == 1);
+    CHECK(!strcmp(path, config) && !initial.supplied && initial.control[0] == '/');
+    CHECK(strlen(initial.digest) == 43 && strstr(initial.control, initial.digest));
+    CHECK(!setenv("N2T_SSH_CONTROL_POLICY", initial.digest, 1));
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed) == 1);
+    CHECK(changed.supplied && !strcmp(changed.supplied, "existing"));
+    saved_file(known, "pin2\n");
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed) == 1);
+    CHECK(!changed.supplied && strcmp(initial.control, changed.control));
+    CHECK(!setenv("N2T_TEST_SAVED", changed.control, 1) && !setenv("N2T_TEST_CONFIG", config, 1));
+    CHECK(dup2(tty, 2) == 2);
+    n2t_transport *t = n2t_transport_ssh_spawn("test.invalid", "cmd");
+    CHECK(dup2(saved, 2) == 2);
+    CHECK(t);
+    expect_data(t, "ok");
+    n2t_transport_destroy(t);
+    /* A policy change during ssh -O check must stop the subsequent -F invocation. */
+    CHECK(!setenv("N2T_TEST_REPAIR", "1", 1) && dup2(tty, 2) == 2);
+    t = n2t_transport_ssh_spawn("test.invalid", "cmd");
+    int error = errno;
+    CHECK(dup2(saved, 2) == 2);
+    CHECK(!t && error == EACCES);
+    CHECK(!chmod(config, 0600));
+    saved_file(known, "pin1\n");
+    saved_file(config, "Host test.invalid\n  HostName two\n  ControlPath old\n");
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed) == 1);
+    CHECK(!changed.supplied && strcmp(initial.control, changed.control));
+    CHECK(n2t_ssh_policy_for_destination("user@test.invalid", path, sizeof path, &initial) == 1);
+    CHECK(strcmp(initial.control, changed.control));
+    CHECK(!n2t_ssh_policy_for_destination("other", path, sizeof path, &changed));
+    CHECK(!setenv("N2T_SSH_AUTO", "0", 1));
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed) == 1);
+    CHECK(!changed.supplied && !strcmp(changed.control, "none"));
+
+    const char *files[] = {config, known, dir};
+    for (size_t i = 0; i < 3; ++i) {
+        const char *file = files[i];
+        mode_t mode = file == dir ? 0700 : 0600;
+        CHECK(!chmod(file, mode | 0020));
+        CHECK(!n2t_transport_ssh_spawn("test.invalid", "cmd") && errno == EACCES);
+        CHECK(!chmod(file, mode));
+        CHECK(!rename(file, moved) && !symlink(moved, file));
+        CHECK(!n2t_transport_ssh_spawn("test.invalid", "cmd"));
+        CHECK(!unlink(file) && !rename(moved, file));
+    }
+    CHECK(!unlink(known) && !unlink(config));
+    CHECK(!chmod(dir, 0770));
+    CHECK(n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed) == -EACCES);
+    CHECK(!chmod(dir, 0755));
+    CHECK(!n2t_ssh_policy_for_destination("test.invalid", path, sizeof path, &changed));
+    CHECK(!changed.supplied && !rmdir(dir));
+}
+
 static void test_ssh_master(const char *runtime)
 {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
@@ -765,6 +855,7 @@ static void test_ssh_master(const char *runtime)
         CHECK(read(log[0], buf, sizeof buf) == (ssize_t)len);
         CHECK(!memcmp(buf, cases[i][1], len));
     }
+    test_saved_ssh(tty, saved);
     close(nullfd);
     close(log[0]);
     close(log[1]);
@@ -790,6 +881,9 @@ static void test_ssh(void)
     int n = snprintf(ssh_dir, sizeof ssh_dir, "%s/ntXXXXXX", test_tmpdir());
     CHECK(n > 0 && (size_t)n < sizeof ssh_dir);
     CHECK(mkdtemp(ssh_dir));
+    CHECK(!setenv("XDG_CONFIG_HOME", ssh_dir, 1));
+    CHECK(!unsetenv("N2T_SSH_CONTROL_POLICY") && !unsetenv("N2T_TEST_SAVED"));
+    CHECK(!unsetenv("N2T_TEST_REPAIR"));
 #ifdef __ANDROID__
     /* Leave room for OpenSSH's expanded control socket name under Termux. */
     /* The fake ssh inherits this descriptor to resolve /proc/self/fd after exec. */

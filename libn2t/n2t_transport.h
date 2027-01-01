@@ -42,7 +42,8 @@ int n2t_transport_finish_connect(n2t_transport *t);
 
 int n2t_transport_socketpair(n2t_transport **a, n2t_transport **b);
 
-/* Return 1 and the n2t SSH config path only for an exact saved Host alias. */
+/* Return 1 for an exact saved Host alias, 0 for ordinary SSH, or negative
+ * errno for unsafe or unreadable configuration. Never fall back on error. */
 int n2t_ssh_config_for_host(const char *host, char *path, size_t cap);
 
 static inline int n2t_ssh_config_for_destination(const char *destination, char *path, size_t cap)
@@ -50,6 +51,21 @@ static inline int n2t_ssh_config_for_destination(const char *destination, char *
     const char *at = strrchr(destination, '@');
     return n2t_ssh_config_for_host(at ? at + 1 : destination, path, cap);
 }
+
+/* Return a validated, caller-owned config fd or negative errno (including
+ * -ENOENT when absent). */
+int n2t_ssh_open_config(char *path, size_t cap);
+
+#define N2T_SSH_DIGEST_CAP 44 /* Base64url-encoded 256-bit digest and NUL. */
+typedef struct {
+    char digest[N2T_SSH_DIGEST_CAP]; /* Empty for ordinary SSH. */
+    const char *supplied; /* Borrowed picker socket, only for the current policy. */
+    char control[N2T_SOCKET_PATH_CAP]; /* Saved ControlPath or "none". */
+} n2t_ssh_policy;
+
+/* Same return convention as n2t_ssh_config_for_host. */
+int n2t_ssh_policy_for_destination(const char *destination, char *path, size_t cap,
+                                   n2t_ssh_policy *policy);
 
 /* from_fd and stdio_open take ownership only on success. They set CLOEXEC
  * and O_NONBLOCK (the latter affects all duplicates). rfd may equal wfd.

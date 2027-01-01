@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sodium.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -689,54 +690,101 @@ fail:
     return -1;
 }
 
-int n2t_ssh_config_for_host(const char *host, char *path, size_t cap)
+static int ssh_open_private(char *path, size_t cap, const char *name)
+{
+    if (!path || !cap)
+        return -EINVAL;
+    const char *base = getenv("XDG_CONFIG_HOME");
+    const char *suffix = "/n2t";
+    if (!base || *base != '/') {
+        base = getenv("HOME");
+        suffix = "/.config/n2t";
+    }
+    if (!base || *base != '/')
+        return -ENOENT;
+    int n = snprintf(path, cap, "%s%s", base, suffix);
+    if (n < 0 || (size_t)n >= cap)
+        return -ENAMETOOLONG;
+    struct stat st;
+    if (lstat(path, &st))
+        return -errno;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & (S_IWGRP | S_IWOTH)))
+        return -EACCES;
+    int len = snprintf(path + n, cap - n, "/%s", name);
+    if (len < 0 || (size_t)len >= cap - n)
+        return -ENAMETOOLONG;
+    if ((st.st_mode & 07777) != 0700) {
+        /* A directory used only for cli.lua need not be private. */
+        return lstat(path, &st) && errno == ENOENT ? -ENOENT : -EACCES;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY);
+    if (fd < 0)
+        return -errno;
+    if (fstat(fd, &st))
+        return close_error(fd);
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 07777) != 0600 ||
+        st.st_nlink != 1) {
+        close(fd);
+        return -EACCES;
+    }
+    return fd;
+}
+
+int n2t_ssh_open_config(char *path, size_t cap)
+{
+    return ssh_open_private(path, cap, "ssh_config");
+}
+
+static int ssh_config(const char *host, char *path, size_t cap, crypto_generichash_state *hash)
 {
     if (!host || !*host || !path || !cap || strpbrk(host, " \t\r\n*?!"))
         return 0;
-    const char *base = getenv("XDG_CONFIG_HOME");
-    const char *suffix = "/n2t/ssh_config";
-    if (!base || *base != '/') {
-        base = getenv("HOME");
-        suffix = "/.config/n2t/ssh_config";
-    }
-    if (!base || *base != '/')
-        return 0;
-    int n = snprintf(path, cap, "%s%s", base, suffix);
-    if (n < 0 || (size_t)n >= cap)
-        return 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = n2t_ssh_open_config(path, cap);
     if (fd < 0)
-        return 0;
-    struct stat st;
-    FILE *file = !fstat(fd, &st) && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
-    if (!file) {
+        return fd == -ENOENT ? 0 : fd;
+    if (hash && (sodium_init() < 0 ||
+                 crypto_generichash_init(hash, NULL, 0, crypto_generichash_BYTES))) {
         close(fd);
-        return 0;
+        return -EIO;
     }
+    FILE *file = fdopen(fd, "r");
+    if (!file)
+        return close_error(fd);
     char *line = NULL;
     size_t size = 0, len = strlen(host);
     int found = 0;
     ssize_t count;
     while ((count = getline(&line, &size, file)) >= 0) {
-        if (count && line[count - 1] == '\n') --count;
-        if (count && line[count - 1] == '\r') --count;
-        if ((size_t)count == 5 + len && !memcmp(line, "Host ", 5) && !memcmp(line + 5, host, len)) {
-            found = 1;
+        if (memchr(line, 0, count)) {
+            found = -EINVAL;
             break;
         }
+        if (hash)
+            crypto_generichash_update(hash, (const unsigned char *)line, count);
+        if (count && line[count - 1] == '\n') --count;
+        if (count && line[count - 1] == '\r') --count;
+        if ((size_t)count == 5 + len && !memcmp(line, "Host ", 5) && !memcmp(line + 5, host, len))
+            found = 1;
     }
+    if (found >= 0 && (ferror(file) || !feof(file)))
+        found = -EIO;
     free(line);
     fclose(file);
     return found;
 }
 
-static int ssh_control_dir(const char *base, char dir[N2T_SOCKET_PATH_CAP])
+int n2t_ssh_config_for_host(const char *host, char *path, size_t cap)
+{
+    return ssh_config(host, path, cap, NULL);
+}
+
+static int ssh_control_dir(const char *base, char dir[N2T_SOCKET_PATH_CAP], size_t name_len)
 {
     if (!base || *base != '/' || strpbrk(base, "%$\\'\" \t\r\n"))
         return 0;
     int n = snprintf(dir, N2T_SOCKET_PATH_CAP, "%s/n2t-%lu", base, (unsigned long)getuid());
-    /* Allow for /, the destination hash and dash, expanded %C, OpenSSH's temporary suffix and NUL. */
-    if (n < 0 || (size_t)n + 1 + 17 + 40 + 17 + 1 > N2T_SOCKET_PATH_CAP)
+    /* Allow for /, the expanded socket name, OpenSSH's temporary suffix and NUL. */
+    if (n < 0 || (size_t)n + 1 + name_len + 17 + 1 > N2T_SOCKET_PATH_CAP)
         return 0;
     if (mkdir(dir, 0700) && errno != EEXIST)
         return 0;
@@ -745,13 +793,82 @@ static int ssh_control_dir(const char *base, char dir[N2T_SOCKET_PATH_CAP])
            (st.st_mode & 0777) == 0700;
 }
 
+static int ssh_control_base(char dir[N2T_SOCKET_PATH_CAP], size_t name_len)
+{
+    char prefix_tmp[PATH_MAX];
+    return ssh_control_dir(getenv("XDG_RUNTIME_DIR"), dir, name_len) ||
+           ssh_control_dir(getenv("TMPDIR"), dir, name_len) ||
+           ssh_control_dir(n2t_prefix_tmp_dir(prefix_tmp), dir, name_len) ||
+           ssh_control_dir("/tmp", dir, name_len);
+}
+
+static int ssh_saved_policy(const char *destination, char *path, size_t cap,
+                            char digest[N2T_SSH_DIGEST_CAP])
+{
+    crypto_generichash_state hash;
+    unsigned char bytes[crypto_generichash_BYTES];
+    const char *at = strrchr(destination, '@');
+    int rc = ssh_config(at ? at + 1 : destination, path, cap, &hash);
+    if (rc <= 0)
+        return rc;
+    /* NUL cannot occur in config text, paths or destinations. */
+    crypto_generichash_update(&hash, (const unsigned char *)"", 1);
+    crypto_generichash_update(&hash, (const unsigned char *)path, strlen(path) + 1);
+    crypto_generichash_update(&hash, (const unsigned char *)destination, strlen(destination) + 1);
+    char known[PATH_MAX];
+    int fd = ssh_open_private(known, sizeof known, "known_hosts");
+    if (fd < 0)
+        return fd;
+    unsigned char buf[4096];
+    ssize_t count;
+    int empty = 1;
+    while ((count = read(fd, buf, sizeof buf)) > 0) {
+        crypto_generichash_update(&hash, buf, count);
+        empty = 0;
+    }
+    if (count < 0)
+        return close_error(fd);
+    close(fd);
+    if (empty)
+        return -EACCES;
+    crypto_generichash_final(&hash, bytes, sizeof bytes);
+    sodium_bin2base64(digest, N2T_SSH_DIGEST_CAP, bytes, sizeof bytes,
+                      sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+    return 1;
+}
+
+int n2t_ssh_policy_for_destination(const char *destination, char *path, size_t cap,
+                                   n2t_ssh_policy *policy)
+{
+    if (!destination || !path || !cap || !policy)
+        return -EINVAL;
+    *policy = (n2t_ssh_policy){0};
+    int saved = ssh_saved_policy(destination, path, cap, policy->digest);
+    if (saved < 0)
+        return saved;
+    const char *socket = getenv("N2T_SSH_CONTROL_PATH");
+    const char *target = getenv("N2T_SSH_CONTROL_HOST");
+    const char *expected = getenv("N2T_SSH_CONTROL_POLICY");
+    if (socket && *socket && target && !strcmp(destination, target) &&
+        !strcmp(expected ? expected : "", policy->digest)) {
+        policy->supplied = socket;
+    } else if (saved) {
+        const char *auto_ssh = getenv("N2T_SSH_AUTO");
+        if ((!auto_ssh || strcmp(auto_ssh, "0")) &&
+            ssh_control_base(policy->control, strlen(policy->digest))) {
+            size_t len = strlen(policy->control);
+            snprintf(policy->control + len, sizeof policy->control - len, "/%s", policy->digest);
+        } else {
+            strcpy(policy->control, "none");
+        }
+    }
+    return saved;
+}
+
 static int ssh_control_option(const char *host, char *option, size_t cap)
 {
-    char dir[N2T_SOCKET_PATH_CAP], prefix_tmp[PATH_MAX];
-    if (!ssh_control_dir(getenv("XDG_RUNTIME_DIR"), dir) &&
-        !ssh_control_dir(getenv("TMPDIR"), dir) &&
-        !ssh_control_dir(n2t_prefix_tmp_dir(prefix_tmp), dir) &&
-        !ssh_control_dir("/tmp", dir))
+    char dir[N2T_SOCKET_PATH_CAP];
+    if (!ssh_control_base(dir, 17 + 40))
         return 0;
     /* %C alone can merge distinct aliases or ambiguous host/port pairs. */
     uint64_t hash = UINT64_C(14695981039346656037);
@@ -821,29 +938,43 @@ static void ssh_target(char **args, char *config, const char *host, const char *
     *args = (char *)remote_cmd;
 }
 
-static int ssh_needs_control_path(const char *host, char *config)
+static int ssh_needs_control_path(const char *host)
 {
-    char *query[7] = {"ssh", "-G"};
-    ssh_target(query, config, host, NULL);
+    char *query[] = {"ssh", "-G", "--", (char *)host, NULL};
     int configured = 0;
     return ssh_run(query, 1, &configured) == 0 && !configured;
 }
 
-static int ssh_master(const char *host, char *option, char *config)
+static int ssh_master_step(char **args, int quiet, const char *host, const char *digest)
+{
+    int rc = ssh_run(args, quiet, NULL);
+    /* A check or password prompt can outlive a re-pair. Revalidate before the next -F. */
+    if (rc >= 0 && *digest) {
+        char path[PATH_MAX], current[N2T_SSH_DIGEST_CAP];
+        int saved = ssh_saved_policy(host, path, sizeof path, current);
+        if (saved < 0)
+            return saved;
+        if (!saved || strcmp(current, digest))
+            return -EACCES;
+    }
+    return rc;
+}
+
+static int ssh_master(const char *host, char *option, char *config, const char *digest)
 {
     char *check[10] = {"ssh", "-O", "check", "-o", option};
     char *master[15] = {"ssh", "-MNf", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
                         "-o", option, "-o", "ControlPersist=10m"};
     ssh_target(check, config, host, NULL);
     ssh_target(master, config, host, NULL);
-    int rc = ssh_run(check, 1, NULL);
+    int rc = ssh_master_step(check, 1, host, digest);
     if (rc <= 0) return rc;
-    rc = ssh_run(master, 1, NULL);
+    rc = ssh_master_step(master, 1, host, digest);
     if (rc <= 0) return rc;
     /* Drop -o BatchMode=yes so the retry inherits the host policy. */
     master[2] = master[0];
     master[3] = master[1];
-    return ssh_run(master + 2, 0, NULL);
+    return ssh_master_step(master + 2, 0, host, digest);
 }
 
 n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
@@ -859,25 +990,32 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         return NULL;
     }
     char file[PATH_MAX];
-    char *config = n2t_ssh_config_for_destination(host, file, sizeof file) ? file : NULL;
+    n2t_ssh_policy policy;
+    rc = n2t_ssh_policy_for_destination(host, file, sizeof file, &policy);
+    if (rc < 0) {
+        errno = -rc;
+        return NULL;
+    }
+    char *config = rc ? file : NULL;
     char *argv[14] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
-    char option[N2T_SOCKET_PATH_CAP];
+    char option[sizeof "ControlPath=" + N2T_SOCKET_PATH_CAP];
     const char *auto_ssh = getenv("N2T_SSH_AUTO");
     const char *batch = getenv("N2T_SSH_BATCH");
-    char *path = getenv("N2T_SSH_CONTROL_PATH");
-    const char *target = getenv("N2T_SSH_CONTROL_HOST");
-    if (path && *path && target && !strcmp(host, target)) {
+    int interactive = (!auto_ssh || strcmp(auto_ssh, "0")) &&
+                      isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
+    if (policy.supplied) {
         argv[n++] = "-S";
-        argv[n++] = path;
+        argv[n++] = (char *)policy.supplied;
         /* A lost master can cause OpenSSH to start a fresh connection. */
         argv[n++] = "-oStrictHostKeyChecking=yes";
         argv[n++] = "-oUpdateHostKeys=no";
-    } else if ((!auto_ssh || strcmp(auto_ssh, "0")) &&
-               isatty(STDIN_FILENO) && isatty(STDERR_FILENO) &&
-               ssh_needs_control_path(host, config) && ssh_control_option(host, option, sizeof option)) {
-        if (!batch || strcmp(batch, "1")) {
-            rc = ssh_master(host, option, config);
+    } else if (config || (interactive && ssh_needs_control_path(host) &&
+                          ssh_control_option(host, option, sizeof option))) {
+        if (config)
+            snprintf(option, sizeof option, "ControlPath=%s", policy.control);
+        if (interactive && strcmp(policy.control, "none") && (!batch || strcmp(batch, "1"))) {
+            rc = ssh_master(host, option, config, policy.digest);
             if (rc) {
                 errno = rc < 0 ? -rc : EACCES;
                 return NULL;

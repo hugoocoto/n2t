@@ -26,6 +26,7 @@ namespace
 constexpr char usage[] = R"(usage: n2t pair [--host HOST [--alt HOST] | --tailscale] [--port PORT] [--gui | --uri | --json]
                 [--iroh Z32 | --no-iroh]
                 [--user USER] [--hostkey SHA256:FINGERPRINT] [--no-enroll] [--authorized-keys PATH]
+       n2t pair --import - [--name NAME]
        n2t pair 'n2t://pair?...' [--name NAME]
        n2t pair --tcp [--config FILE] [--pin HEX] [--psk-stdin] [--host HOST | --tailscale]
                 [--port PORT] [--gui | --uri | --json]
@@ -33,18 +34,19 @@ constexpr char usage[] = R"(usage: n2t pair [--host HOST [--alt HOST] | --tailsc
 Show a pairing QR in the terminal or use --gui to open a window.
 SSH defaults to LAN, port 22, current user and local Ed25519 host key.
 When both networks are detected, the default SSH QR includes LAN and Tailscale.
-n2t starts n2t-iroh if available to add a P2P route (v3).
-Set N2T_IROH_AUTO=0 to skip startup and still use an existing relay.
+Live SSH pairing and the manager can start n2t-iroh after a successful
+n2t-iroh serve or with N2T_IROH_AUTO=1. Set N2T_IROH_AUTO=0 to skip
+startup and still use a running daemon on the same SSH port.
 --iroh supplies a 52-character z-base-32 endpoint ID even when offline.
 If --host points to another machine, use --no-iroh or that machine's --iroh ID.
 Press Tab during enrollment or in the GUI for older cards, or use --no-iroh
 for one address (v1) or two (v2).
 --alt adds a second SSH host to --host. Dual enrollment requires two specific IPv4 addresses.
-SSH pairing allows 120 seconds to add one device's key. Keep the QR and
-copyable command private, including shell history. On a second desktop
-run the command to verify the host key and save an SSH alias.
+SSH pairing allows 120 seconds to add one device's key. Keep the QR and URI private.
+On a second desktop, run n2t pair --import - and paste the URI at the hidden
+prompt to keep it out of shell history and process arguments.
 --authorized-keys sets the local key file (default $HOME/.ssh/authorized_keys).
---no-enroll, --uri and --json disable key enrollment.
+--no-enroll, --uri and --json disable key enrollment and never start Iroh.
 --tailscale selects the local Tailscale address. Use --host for a fixed address.
 TCP uses Config.server from the server Lua config. --pin overrides the public
 key and --psk-stdin reads one 64-digit hex PSK privately from standard input.
@@ -148,6 +150,24 @@ string local_id(const string &reply, int port)
     auto id = reply.substr(0, 52);
     return valid_iroh(id) && reply == id + " " + to_string(port) + "\n" ? id : "";
 }
+
+bool iroh_enabled()
+{
+    auto setting = env("N2T_IROH_AUTO");
+    if (setting == "0" || setting == "1")
+        return setting == "1";
+    fs::path state = env("XDG_STATE_HOME");
+    if (!state.is_absolute())
+        state = fs::path(env("HOME")) / ".local/state";
+    if (!state.is_absolute())
+        return false;
+    Fd dir(open((state / "n2t").c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat st{};
+    if (dir < 0 || fstat(dir, &st) || st.st_uid != getuid() || (st.st_mode & 077))
+        return false;
+    return !fstatat(dir, "iroh.enabled", &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) &&
+           st.st_uid == getuid() && st.st_nlink == 1 && (st.st_mode & 07777) == 0600;
+}
 } // namespace
 
 string ensure_iroh_daemon(int ssh_port)
@@ -158,7 +178,7 @@ string ensure_iroh_daemon(int ssh_port)
     string dir = runtime + "/n2t";
     const double end = now() + 3;
     auto reply = iroh_request(dir, "ID", end);
-    if (!reply.empty() || env("N2T_IROH_AUTO") == "0")
+    if (!reply.empty() || !iroh_enabled())
         return local_id(reply, ssh_port);
     try {
         Fd sink(check(open("/dev/null", O_WRONLY | O_CLOEXEC)));
@@ -349,7 +369,7 @@ struct Prompt {
     static constexpr int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
     struct sigaction previous[std::size(signals)]{};
     size_t installed = 0;
-    bool hidden = false, psk_prompt = false;
+    bool hidden = false, prompted = false;
     uint32_t image = 0;
 
     void watch_signals()
@@ -362,7 +382,7 @@ struct Prompt {
             check(sigaction(signals[installed], &action, &previous[installed]));
     }
 
-    void hide_if_terminal(bool tabs = false)
+    void hide_if_terminal(const char *label = nullptr)
     {
         watch_signals();
         if (tcgetattr(STDIN_FILENO, &saved)) {
@@ -372,19 +392,19 @@ struct Prompt {
         }
         auto mode = saved;
         mode.c_lflag &= ~(ECHO | ECHONL);
-        if (tabs) {
+        if (!label) {
             mode.c_lflag &= ~ICANON;
             mode.c_cc[VMIN] = 0;
             mode.c_cc[VTIME] = 0;
         }
-        check(tcsetattr(STDIN_FILENO, tabs ? TCSANOW : TCSAFLUSH, &mode), "cannot hide terminal input");
+        check(tcsetattr(STDIN_FILENO, label ? TCSAFLUSH : TCSANOW, &mode), "cannot hide terminal input");
         hidden = true;
-        if (tabs)
+        if (!label)
             return;
         if (tcgetattr(STDIN_FILENO, &mode) || (mode.c_lflag & (ECHO | ECHONL)))
-            throw runtime_error("cannot hide PSK input");
-        psk_prompt = true;
-        std::cerr << "TCP PSK: " << std::flush;
+            throw runtime_error("cannot hide terminal input");
+        prompted = true;
+        std::cerr << label << ": " << std::flush;
     }
 
     void restore(int action)
@@ -411,7 +431,7 @@ struct Prompt {
         delete_image();
         if (hidden)
             restore(TCSAFLUSH);
-        if (psk_prompt)
+        if (prompted)
             std::cerr << "\n";
         while (installed) {
             --installed;
@@ -420,14 +440,14 @@ struct Prompt {
     }
 };
 
-struct Psk {
-    char value[66]{};
-    ~Psk() { sodium_memzero(value, sizeof value); }
+template<size_t limit> struct PrivateLine {
+    char value[limit + 2]{};
+    ~PrivateLine() { sodium_memzero(value, sizeof value); }
 
-    void read_line()
+    std::string_view read_line(const char *label)
     {
         Prompt prompt;
-        prompt.hide_if_terminal();
+        prompt.hide_if_terminal(label);
         size_t n = 0;
         while (n < sizeof value && !interrupted) {
             if (prompt.hidden && !readable(STDIN_FILENO, 100))
@@ -436,18 +456,26 @@ struct Psk {
             if (count < 0 && errno == EINTR)
                 continue;
             if (count < 0)
-                throw runtime_error("cannot read PSK");
+                throw runtime_error(string("cannot read ") + label);
             if (!count || value[n] == '\n')
                 break;
             ++n;
         }
         if (interrupted)
-            throw runtime_error("PSK input interrupted");
+            throw runtime_error(string(label) + " input interrupted");
         if (n && value[n - 1] == '\r')
             --n;
-        if (n != 64 || std::string_view(value, n).find_first_not_of(hex) != string::npos)
+        return {value, n};
+    }
+};
+
+struct Psk : PrivateLine<64> {
+    void read_line()
+    {
+        auto line = PrivateLine::read_line("TCP PSK");
+        if (line.size() != 64 || line.find_first_not_of(hex) != string::npos)
             throw runtime_error("PSK must contain 64 hexadecimal digits");
-        value[n] = '\0';
+        value[64] = '\0';
     }
 };
 
@@ -601,13 +629,14 @@ string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, bool liv
     }
     const string runtime = env("XDG_RUNTIME_DIR");
     const int port = cards.front().port;
-    if (id.empty()) {
-        id = ensure_iroh_daemon(port);
-        if (!id.empty())
-            dir = runtime + "/n2t";
-    } else if (live && fs::path(runtime).is_absolute() &&
-               local_id(iroh_request(runtime + "/n2t", "ID"), port) == id)
+    if (fs::path(runtime).is_absolute() && (live || id.empty())) {
         dir = runtime + "/n2t";
+        auto local = live && id.empty() ? ensure_iroh_daemon(port) : local_id(iroh_request(dir, "ID"), port);
+        if (id.empty())
+            id = local;
+        if (local != id)
+            dir.clear();
+    }
     if (id.empty())
         return {};
     if (toggle) {
@@ -945,6 +974,7 @@ string decode_field(std::string_view field)
 }
 
 struct Import {
+    static constexpr size_t max_uri = 2048;
     PairCard card;
     string name;
     uint16_t port = 0;
@@ -954,7 +984,7 @@ struct Import {
     void parse_uri(std::string_view uri)
     {
         constexpr std::string_view prefix = "n2t://pair?";
-        if (uri.size() > 2048 || uri.substr(0, prefix.size()) != prefix)
+        if (uri.size() > max_uri || uri.substr(0, prefix.size()) != prefix)
             throw runtime_error("invalid pairing URI");
         uri.remove_prefix(prefix.size());
         Env fields;
@@ -1006,6 +1036,9 @@ struct Import {
             if (name.find(':') != string::npos)
                 name = "n2t-" + digest(name).substr(0, 12);
         }
+        // Older hosts.json files may already contain leading-dot aliases.
+        if (!name.empty() && name.front() == '.')
+            throw runtime_error("invalid SSH pairing name");
         validate();
     }
 
@@ -1262,16 +1295,21 @@ int import_pair(const Args &args)
         auto &arg = args[i];
         if (arg.rfind("n2t://", 0) == 0 && uri.empty())
             uri = arg;
+        else if (arg == "--import" && uri.empty() && i + 1 < args.size() && args[i + 1] == "-")
+            uri = args[++i];
         else if (pair.name.empty() && arg == "--name" && i + 1 < args.size())
             pair.name = args[++i];
         else if (pair.name.empty() && arg.rfind("--name=", 0) == 0)
             pair.name = arg.substr(7);
         else
-            throw runtime_error("expected a pairing URI and optional --name NAME");
+            throw runtime_error("expected --import - or a pairing URI and optional --name NAME");
         if (arg.rfind("--name", 0) == 0 && pair.name.empty())
             throw runtime_error("missing pairing name");
     }
-    pair.parse_uri(uri);
+    if (uri == "-")
+        pair.parse_uri(PrivateLine<Import::max_uri>{}.read_line("Pairing URI"));
+    else
+        pair.parse_uri(uri);
     auto dir = fs::path(config_path()).parent_path();
     if (!dir.is_absolute() || !printable(dir) || dir.string().find_first_of("%$\\\"'") != string::npos)
         throw runtime_error("unsupported SSH pairing directory");
@@ -1498,7 +1536,7 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
     if (*color && isatty(STDIN_FILENO))
         size = kitty_size(cards[selected]);
     if (toggle || size.scale)
-        prompt.hide_if_terminal(true);
+        prompt.hide_if_terminal();
     else if (enroll)
         prompt.watch_signals();
     uint32_t image = size.scale && prompt.hidden && !interrupted ? probe_kitty(tab) : 0;
@@ -1517,10 +1555,9 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
             } else
                 print_text_qr(card, color);
             print_summary(card);
-            if (enroll)
-                std::cout << "Keep the QR and desktop command private.\n";
             if (card.transport == "ssh")
-                std::cout << "n2t pair '" << PairUri(card, Psk{}, enroll).text << "'\n";
+                std::cout << "Keep the QR and URI private. On the other desktop, run n2t pair --import -\n"
+                          << "Then paste this URI at the prompt:\n" << PairUri(card, Psk{}, enroll).text << "\n";
             if (!enroll)
                 return (std::cout << std::flush) ? 0 : 1;
             std::cout << "One device within 120s. "
@@ -1569,7 +1606,9 @@ int pair_command(const Args &args)
     }
     if (sodium_init() < 0)
         throw runtime_error("cannot initialize libsodium");
-    if (std::any_of(args.begin(), args.end(), [](const string &s) { return s.rfind("n2t://", 0) == 0; }))
+    if (std::any_of(args.begin(), args.end(), [](const string &s) {
+            return s == "--import" || s.rfind("n2t://", 0) == 0;
+        }))
         return import_pair(args);
     auto flags = options(args);
     Cards cards;

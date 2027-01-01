@@ -191,7 +191,9 @@ void qr_matches(const Result &result, const string &qr, const string &summary, c
 {
     REQUIRE(result.status == 0 && result.err.empty());
     REQUIRE(result.out.find(psk) == string::npos);
-    REQUIRE(result.out == qr + summary + (uri.empty() ? "" : "n2t pair '" + uri + "'\n"));
+    const string desktop = "Keep the QR and URI private. On the other desktop, run n2t pair --import -\n"
+                           "Then paste this URI at the prompt:\n";
+    REQUIRE(result.out == qr + summary + (uri.empty() ? "" : desktop + uri + "\n"));
 }
 
 string ssh_tests(const fs::path &binary, const fs::path &root)
@@ -306,6 +308,8 @@ address = '127.0.0.1'
 env = dict.fromkeys(('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'PREFIX'), str(home))
 env.update(TERM='xterm-256color', COLORTERM='truecolor', N2T_IROH_AUTO='0')
 os.umask(0)
+desktop = ('Keep the QR and URI private. On the other desktop, run n2t pair --import -\n'
+           'Then paste this URI at the prompt:\n')
 
 def half_blocks(lines):
     rows = []
@@ -395,9 +399,9 @@ def pairing(*args, alt=None):
             yield proc, phone(port, token)
             proc.wait(timeout=3)
             output, error = proc.stdout.read(), proc.stderr.read()
-            command = f"n2t pair '{uri}'\n"
-            assert output.count(command) == 1
-            rest = output.replace(command, '') + error
+            instructions = desktop + uri + '\n'
+            assert output.count(instructions) == 1
+            rest = output.replace(instructions, '') + error
             assert token not in rest and 'n2t://pair?' not in rest
             if proc.returncode == 0:
                 assert 'Paired! Key added to ' in output and not error
@@ -476,19 +480,19 @@ class Terminal:
         self.read()
         _, error = self.proc.communicate(timeout=5)
         assert self.proc.returncode == status and not error.strip(), (self.proc.returncode, error)
-        rest = re.sub(rb"n2t pair 'n2t://pair\?[^'\n]+'\n", b'', self.out)
+        rest = re.sub(rb'^n2t://pair\?\S+\n', b'', self.out, flags=re.M)
         assert b'n2t://pair?' not in rest and b'enroll_token=' not in rest
         return bytes(self.out)
 
 @contextlib.contextmanager
-def terminal(args, size=geometry, **overrides):
+def terminal(args, size=geometry, executable=binary, settings=env, **overrides):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', *size))
         mode = termios.tcgetattr(slave)
         mode[1] &= ~termios.OPOST
         termios.tcsetattr(slave, termios.TCSANOW, mode)
-        with subprocess.Popen([binary, 'pair', *args], env=dict(env, **overrides),
+        with subprocess.Popen([executable, 'pair', *args], env=dict(settings, **overrides),
                               stdin=slave, stdout=slave, stderr=subprocess.PIPE) as proc:
             os.close(slave)
             slave = None
@@ -564,7 +568,7 @@ def deleted(frame, image):
 
 offline = ['--host', ssh_host, '--user', ssh_user, '--hostkey', fingerprint, '--no-enroll']
 summary = f'SSH [{ssh_host}]:22\nUser: {ssh_user}\nHost key fingerprint: {fingerprint}\n'.encode()
-summary += b"n2t pair '" + subprocess.check_output([binary, 'pair', *offline, '--uri'], env=env).strip() + b"'\n"
+summary += desktop.encode() + subprocess.check_output([binary, 'pair', *offline, '--uri'], env=env)
 truecolor = '\x1b[38;2;0;0;0;48;2;255;255;255m'
 color256 = '\x1b[38;5;16;48;5;231m'
 
@@ -605,7 +609,7 @@ with terminal(live + ['--host', address, '--authorized-keys', str(kitty_keys)]) 
     assert phone(port, token)() == b'OK\n'
     tail = tty.finish()[waiting.search(tty.out, end).end():]
     assert b'Paired! Key added to ' in tail and token.encode() not in tail
-    assert f"n2t pair '{decode(raster)}'\n".encode() in tty.out
+    assert (desktop + decode(raster) + '\n').encode() in tty.out
     [cleanup] = frames(tail)
     deleted(cleanup, image)
     assert kitty_keys.read_bytes() == key+b'\n'
@@ -881,6 +885,10 @@ if sys.argv[1] == 'serve':
         assert peer.recv(64) == b'ID\\n'
         peer.sendall(b'y'*52 + b' 2222\\n')
         peer.close()
+        peer, _ = control.accept()
+        assert peer.recv(512).startswith(b'ENROLL ')
+        peer.sendall(b'OK\\n')
+        peer.close()
     sys.exit(0)
 assert sys.argv[1:3] == ['dial', 'y'*52]
 if len(sys.argv) == 3:
@@ -898,18 +906,57 @@ else:
 ''')
     socket_path = config / 'iroh.sock'
     socket_path.unlink(missing_ok=True)
-    auto = [cli, 'pair', *live, '--host', address, '--port', '2222']
-    default = local.copy()
+    auto = [*live, '--host', address, '--port', '2222']
+    state = home / 'state'
+    default = dict(local, XDG_STATE_HOME=str(state))
     del default['N2T_IROH_AUTO']
-    for settings, flags, expected in [(local, [], None), (default, ['--no-iroh'], None),
-                                      (default, ['--iroh', endpoint], endpoint)]:
-        out = subprocess.check_output([*auto, '--json', *flags], env=settings, timeout=6)
-        assert json.loads(out).get('iroh') == expected and not socket_path.exists()
-    out = subprocess.check_output([*auto, '--uri'], env=default, timeout=6, text=True)
-    assert out.startswith('n2t://pair?v=3&') and out.endswith('&iroh=' + endpoint + '\n')
-    socket_path.unlink()
-    out = subprocess.check_output([*auto, '--json'], env=dict(local, N2T_IROH_AUTO='1'), timeout=6)
-    assert json.loads(out)['iroh'] == endpoint
+    enabled = dict(default, N2T_IROH_AUTO='1')
+
+    def startup(settings=default, *flags, starts=False, route=None):
+        with terminal([*auto, *flags], executable=cli, settings=settings, NO_COLOR='1') as tty:
+            tty.read(waiting)
+            tty.proc.send_signal(signal.SIGINT)
+            out = tty.finish(status=130)
+        assert socket_path.exists() == starts
+        socket_path.unlink(missing_ok=True)
+        expected = endpoint if starts else route
+        assert (b'&iroh=' in out) == bool(expected)
+        if expected:
+            assert f'&iroh={expected}&enroll_port='.encode() in out
+
+    startup()
+    startup(dict(default, N2T_IROH_AUTO='yes'))
+    startup(enabled, starts=True)
+    startup(enabled, '--no-iroh')
+    startup(enabled, '--iroh', endpoint, route=endpoint)
+    marker = state / 'n2t/iroh.enabled'
+    marker.touch(mode=0o600)
+    startup(starts=True)
+    startup(dict(default, N2T_IROH_AUTO='0'))
+    for settings in (default, enabled):
+        for mode in ('--uri', '--json', '--no-enroll'):
+            out = subprocess.check_output([cli, 'pair', *auto, mode], env=settings, timeout=6)
+            assert b'iroh' not in out and not socket_path.exists()
+    marker.chmod(0o644)
+    startup()
+    marker.chmod(0o600)
+    marker.parent.chmod(0o755)
+    startup()
+    marker.parent.chmod(0o700)
+    marker.rename(state / 'file')
+    marker.symlink_to(state / 'file')
+    startup()
+    marker.unlink()
+    os.mkfifo(marker, 0o600)
+    startup()
+    marker.unlink()
+    fallback = home / '.local/state/n2t'
+    fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (fallback / 'iroh.enabled').touch(mode=0o600)
+    marker.parent.rename(state / 'old')
+    marker.parent.symlink_to(fallback)
+    startup()
+    startup(dict(default, XDG_STATE_HOME='relative'), starts=True)
     script('ssh-keyscan', '''
 port = int(sys.argv[sys.argv.index('-p')+1])
 if port != 22:
@@ -917,8 +964,9 @@ if port != 22:
 print('# 127.0.0.1:22 SSH-2.0-OpenSSH_10.6')
 print('  # ssh-ed25519 ignored')
 print('test', ''' + repr(public.strip()) + ')')
-    def pair(*args, ok=True):
-        result = subprocess.run([cli, 'pair', *args], env=local, capture_output=True, timeout=15, text=True)
+    def pair(*args, ok=True, input=None):
+        result = subprocess.run([cli, 'pair', *args], env=local, input=input,
+                                capture_output=True, timeout=15, text=True)
         assert (result.returncode == 0) == ok, (result.returncode, result.stderr)
         assert 'n2t://pair?' not in result.stdout+result.stderr
         assert 'ab'*32 not in result.stdout+result.stderr
@@ -927,17 +975,38 @@ print('test', ''' + repr(public.strip()) + ')')
         params.update(fields)
         return 'n2t://pair?' + urlencode({k: v for k, v in params.items() if v is not None})
     for bad in [uri(v=3), uri(iroh=endpoint), uri(alt='other'), uri(v=2, alt=address),
-                uri(host=None), uri(host=''), uri(v=2, host=None, alt=address),
+                uri(host=None), uri(host=''), uri(host='.desk'), uri(v=2, host=None, alt=address),
                 uri(v=2, host='', alt=address), uri(v=3, host=None, iroh=''),
                 uri(v=3, iroh='b'*52), uri(transport='tcp'), uri(user='a\nHost *'), uri(port=0),
                 uri(enroll_port=22), uri(enroll_token='ab'*32), uri()+'&%76=1', uri()+'&extra=1',
                 uri()+'%', uri()+'#', uri(hostkey='SHA256:'+'A'*43)]:
         pair(bad, ok=False)
-    pair(uri(), '--name', 'bad\nHost *', ok=False)
-    assert not (config / 'hosts.json').exists()
+    for name in ['.bad', '.', '..', '..desk', 'bad\nHost *']:
+        pair(uri(), '--name', name, ok=False)
+    for bad in ['', '\n', uri() + '\0', uri(enroll_token='ab'*32), uri() + 'ab'*1024]:
+        pair('--import', '-', input=bad, ok=False)
+    for args in [[], ['file'], ['-', uri()], ['-', '--import', '-'], ['-', '--json']]:
+        pair('--import', *args, input=uri(), ok=False)
+    with terminal(['--import', '-']) as tty:
+        assert select.select([tty.proc.stderr], [], [], 5)[0]
+        assert not termios.tcgetattr(tty.master)[3] & termios.ECHO
+        os.write(tty.master, (uri(enroll_token='ab'*32) + '\n').encode())
+        tty.read()
+        _, error = tty.proc.communicate(timeout=5)
+        assert tty.proc.returncode == 1 and not tty.out and error.startswith(b'Pairing URI: ')
+        assert b'n2t://pair?' not in error and b'ab'*32 not in error
+    for file in ('hosts.json', 'known_hosts', 'ssh_config'):
+        assert not (config / file).exists()
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(lambda name: pair(uri(), '--name', name), ['desk', 'lab', 'desk2']))
-    assert set(json.loads((config / 'hosts.json').read_text())) == {'desk', 'lab', 'desk2'}
+    hosts_file = config / 'hosts.json'
+    hosts = json.loads(hosts_file.read_text())
+    assert set(hosts) == {'desk', 'lab', 'desk2'}
+    # Older versions accepted aliases starting with a dot.
+    hosts['.desk'] = hosts['desk'].copy()
+    hosts_file.write_text(json.dumps(hosts))
+    pair('--import', '-', '--name=studio', input=uri() + '\r\n')
+    assert json.loads(hosts_file.read_text()) == {**hosts, 'studio': hosts['desk']}
     script('ssh', r'''
 if sys.argv[1:4] != ['-F', '/dev/null', '-T']:
     open('ssh-args', 'w').write('\n'.join(sys.argv[1:]))
@@ -971,7 +1040,7 @@ sys.exit(255)
     target = home / 'desktop-authorized'
     with pairing('--authorized-keys', str(target)) as (proc, attempt):
         # Only the alternate route reaches this enrollment listener.
-        pair('--name', 'alternate', proc.uri.replace('v=1', 'v=2').replace(
+        pair('--name', 'alternate', '--import', '-', input=proc.uri.replace('v=1', 'v=2').replace(
             'host=127.0.0.1', 'host=127.0.0.2&alt=127.0.0.1'))
     assert proc.returncode == 0
     assert target.read_text() == (config / 'id_ed25519.pub').read_text()
@@ -979,7 +1048,7 @@ sys.exit(255)
     info = dict(v=3, host='192.0.2.1', port=2222, iroh=endpoint, enroll_port=1, enroll_token='ab'*32)
     pair(uri(**info, hostkey='SHA256:'+'A'*43), ok=False)
     assert '192.0.2.1' not in (config / 'hosts.json').read_text()
-    pair(uri(**info))
+    pair('--import', '-', input=uri(**info) + '\n')
     pair(uri(**dict(info, host=None)))
     pair(uri(v=3, host='', iroh=endpoint), '--name', 'remote')
     pair(uri(v=3, host=None, alt=ssh_host, iroh=endpoint), '--name', 'scoped')
