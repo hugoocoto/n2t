@@ -23,6 +23,7 @@ import java.net.ServerSocket
 import java.security.GeneralSecurityException
 import java.util.Base64
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -34,6 +35,77 @@ class SshTransportTest {
     private val dual = HostProfile("desk", "lan", 22, "", "", "user", "SHA256:" + "A".repeat(43), "tail")
     private val id = "b".repeat(51) + "o"
     private val triple = dual.copy(irohId = id)
+
+    @Test fun uploadTimesOnlyCompleteTextFramesAcrossSplitAndCoalescedReads() {
+        fun frame(kind: Int, desktop: Boolean = false): ByteArray {
+            val payload = if (desktop) 29 else 7
+            return ByteArray(12 + payload).wire().apply {
+                putInt(payload)
+                putShort(if (desktop) 0x0709 else kind.toShort())
+                if (desktop) putShort(28, kind.toShort())
+            }.array()
+        }
+        val first = frame(0x0301) + frame(0x0302)
+        val bytes = first + frame(0x0301, true) + frame(0x0302, true)
+        for (split in 0..bytes.size) {
+            val times = mutableListOf<Long>()
+            val probe = TypingUpload { times.add(it) }
+            probe.read(bytes, 0, split, 1)
+            probe.read(bytes, split, bytes.size - split, 2)
+            assertEquals(listOf(if (split >= first.size) 1L else 2L, if (split == bytes.size) 1L else 2L), times)
+        }
+    }
+
+    @Test fun delayedPresentationKeepsCommittedCommandsAndDoesNotCreditALaterEcho() {
+        val scene = Scene()
+        scene.configure(1, 80, 24, true)
+        val first = ByteArray(4)
+        scene.stage(1, first)
+        scene.commit(1)
+        scene.stage(1, ByteArray(4))
+        val frame = scene.snapshot()
+        scene.commit(1)
+        scene.clear()
+        assertSame(first, frame.committedCommands(1).single())
+
+        val timings = TypingTimings()
+        timings.sent(0, 1, 2)
+        timings.flushed(3)
+        timings.committed(5)
+        timings.posted(6, through = 4)
+        assertFalse(timings.summary()!!.contains("post"))
+        timings.posted(7, through = 5)
+        assertTrue(timings.summary()!!.contains("Commit to surface post (n=1)"))
+    }
+
+    @Test fun sshSampleTracksTheChunkCompletingTheMatchedDraw() {
+        val samples = mutableListOf<Pair<Long, Long>>()
+        val probe = TypingProbe(1, "X", { _, _, _ -> }) { start, end -> samples.add(start to end) }
+        val start = System.nanoTime()
+        probe.sent(start, start, start)
+        probe.uploaded(10)
+        probe.flushed(11)
+        probe.uploaded(12)
+        probe.downloaded(100, 50, 20)
+        probe.downloaded(140, 40, 30)
+        probe.downloaded(200, 60, 40)
+        val draw = ByteArray(45).wire().apply {
+            putInt(41)
+            putShort(4) // CELL_GRID_DELTA with one cell at (0, 0)
+            putInt(35)
+            putInt(22, 19)
+            putInt(40, 1)
+            put(44, 'X'.code.toByte())
+        }.array()
+        probe.received(140, 50)
+        probe.drawn(draw)
+        probe.received(190, 60)
+        probe.committed(7, listOf(draw), 70)
+        probe.posted(80) { false }
+        assertTrue(samples.isEmpty())
+        probe.posted(90) { it == 7 }
+        assertEquals(listOf(10L to 30L), samples)
+    }
 
     @Test fun fastPrimarySkipsAlternateAndFastFailureStartsItImmediately() {
         val hosts = mutableListOf<Route>()
@@ -217,6 +289,36 @@ class SshTransportTest {
         }
     }
 
+    @Test fun deadlineClosesSingleAndRacingAttemptsAndDiscardsLateWinners() {
+        for (profile in listOf(dual.copy(altHost = null), dual)) {
+            val count = if (profile.altHost == null) 1 else 2
+            val attempts = ConcurrentLinkedQueue<SshTransport.Setup>()
+            val release = CountDownLatch(1)
+            val closed = CountDownLatch(count)
+            val setup = SshTransport.Setup(deadline = ConnectDeadline(600))
+            val result = FutureTask {
+                runCatching {
+                    setup.authenticate(profile, byteArrayOf(42)) { _, _, attempt ->
+                        assertSame(setup.deadline, attempt.deadline)
+                        attempts.add(attempt)
+                        release.await(5, TimeUnit.SECONDS)
+                        Closeable { closed.countDown() }
+                    }
+                }
+            }
+            thread(isDaemon = true) { result.run() }
+            try {
+                assertTrue(result.get(2, TimeUnit.SECONDS).exceptionOrNull() is SshTransport.LoginException)
+                assertEquals(count, attempts.size)
+                for (attempt in attempts) assertThrows(CancellationException::class.java) { attempt.checkActive() }
+            } finally {
+                release.countDown()
+                setup.close()
+            }
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun failedRacePreservesMismatchAndAuthenticationErrorsInEitherOrder() {
         val mismatch = SshTransport.HostKeyMismatchException()
         val auth = SshTransport.AuthenticationException()
@@ -230,6 +332,21 @@ class SshTransportTest {
                 }
                 assertSame(reason, failure)
             }
+        }
+    }
+
+    @Test fun stalledAlternateDoesNotMaskAPrimaryPinMismatch() {
+        val release = CountDownLatch(1)
+        try {
+            assertThrows(SshTransport.HostKeyMismatchException::class.java) {
+                SshTransport.Setup(deadline = ConnectDeadline(400)).authenticate(dual, byteArrayOf()) { route, _, _ ->
+                    if (route == Route.Tcp("lan")) throw SshTransport.HostKeyMismatchException()
+                    release.await(2, TimeUnit.SECONDS)
+                    Closeable {}
+                }
+            }
+        } finally {
+            release.countDown()
         }
     }
 

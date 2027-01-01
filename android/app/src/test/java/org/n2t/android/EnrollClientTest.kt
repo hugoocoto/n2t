@@ -13,6 +13,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -36,6 +37,16 @@ class EnrollClientTest {
     @Test fun sendsExactHmacAndKeyLine() {
         handshake("$nonce\nOK\n")
         assertArrayEquals(request, output.toByteArray())
+    }
+
+    @Test fun aLateChallengeCannotAuthorizeAKey() {
+        EnrollClient("localhost", PairUri.Enrollment(1, token)).use { client ->
+            val input = DataInputStream("$nonce\n".byteInputStream())
+            assertThrows(SocketTimeoutException::class.java) {
+                client.handshake(publicKey, input, output, ConnectDeadline(0))
+            }
+        }
+        assertEquals(0, output.size())
     }
 
     @Test fun rejectsMalformedChallengesWithoutSendingTheKey() {
@@ -105,6 +116,49 @@ class EnrollClientTest {
 }
 
 class EnrollLoopbackTest {
+    @Test fun tricklingChallengeCannotRestartTheDeadlineOrSendAProof() {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 2_000
+            val enrollment = PairUri.Enrollment(server.localPort, token)
+            EnrollClient(server.inetAddress.hostAddress!!, enrollment).use { client ->
+                val result = FutureTask { runCatching { client.enroll(publicKey, ConnectDeadline(400)) } }
+                thread(isDaemon = true) { result.run() }
+                server.accept().use { peer ->
+                    peer.soTimeout = 1_500
+                    thread(isDaemon = true) {
+                        runCatching {
+                            for (byte in "$nonce\n".toByteArray()) {
+                                peer.getOutputStream().write(byte.toInt())
+                                Thread.sleep(40)
+                            }
+                        }
+                    }
+                    assertTrue(result.get(2, TimeUnit.SECONDS).exceptionOrNull() is SocketTimeoutException)
+                    assertEquals(-1, peer.getInputStream().read())
+                }
+            }
+        }
+    }
+
+    @Test fun timeoutCancelsNativeDialEvenWhenItsHandleArrivesLate() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val enrollment = PairUri.Enrollment(1, token)
+        EnrollClient("127.0.0.1", enrollment, irohId = id) { _, _, _, _, _ ->
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            1 to Closeable { closed.countDown() }
+        }.use { client ->
+            val result = FutureTask { runCatching { client.enroll(publicKey, ConnectDeadline(400)) } }
+            thread(isDaemon = true) { result.run() }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertTrue(result.get(2, TimeUnit.SECONDS).exceptionOrNull() is SocketTimeoutException)
+            release.countDown()
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun aConnectedPrimaryNeverRetriesTheChallengeOrProofOnTheAlternate() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { primary ->
             ServerSocket(primary.localPort, 1, InetAddress.getByName("127.0.0.2")).use { alternate ->

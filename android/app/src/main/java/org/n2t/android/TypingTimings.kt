@@ -35,16 +35,55 @@ internal fun List<ByteArray>.containsTypingMarker(expected: String): Boolean {
     return matches.all { it }
 }
 
-// One fixture input at a time. Only the connection worker advances an armed probe.
+// Follow frame boundaries across JSch reads. Inspect only headers and the
+// DESKTOP_INPUT kind so unrelated ACKs and pings cannot start the SSH interval.
+internal class TypingUpload(private val uploaded: (Long) -> Unit) {
+    private val header = ByteArray(12 + 18).wire().apply { limit(12) }
+    private var remaining = 0
+    private var kind = 0
+
+    fun read(bytes: ByteArray, off: Int, len: Int, now: Long) {
+        var pos = off
+        val end = off + len
+        while (pos < end) {
+            if (remaining == 0) {
+                val count = minOf(header.remaining(), end - pos)
+                header.put(bytes, pos, count)
+                pos += count
+                if (header.hasRemaining()) return
+                if (header.limit() == 12 && header.getShort(4).toInt() == 0x0709) {
+                    header.limit(30)
+                    continue
+                }
+                remaining = header.getInt(0) - (header.limit() - 12)
+                kind = header.getShort(if (header.limit() == 12) 4 else 28).toInt()
+                header.clear()
+                header.limit(12)
+            }
+            val count = minOf(remaining, end - pos)
+            remaining -= count
+            pos += count
+            if (remaining == 0 && kind == 0x0302) uploaded(now)
+        }
+    }
+}
+
+// One fixture input at a time. The connection publishes matches to the renderer.
 internal class TypingProbe(private val marker: Int, private val expected: String,
-                          private val observer: (String, Int, Long) -> Unit) {
+                          private val observer: (String, Int, Long) -> Unit,
+                          private val ssh: (Long, Long) -> Unit) {
     private val armed = System.nanoTime()
-    private var sent = false
+    @Volatile private var sent = false
     private var flushed = false
-    var received = 0L
-    private class Draw(val receive: Long, val draw: Long)
+    @Volatile private var upload = 0L
+    private var download = 0L
+    private var received = 0L
+    private var chunk = 0L
+    private class Chunk(val start: Long, val end: Long, val time: Long)
+    private val chunks = ArrayDeque<Chunk>()
+    private class Draw(val download: Long, val receive: Long, val draw: Long)
     private val draws = WeakHashMap<ByteArray, Draw>()
-    private var matched = 0
+    @Volatile private var matched = 0
     private var posted = false
 
     fun sent(start: Long, dequeued: Long, now: Long) {
@@ -61,8 +100,25 @@ internal class TypingProbe(private val marker: Int, private val expected: String
         observer("flush", marker, now)
     }
 
+    fun uploaded(now: Long) {
+        if (sent && upload == 0L) upload = now
+    }
+
+    @Synchronized fun downloaded(end: Long, length: Int, now: Long) {
+        if (upload == 0L || matched != 0) return
+        if (chunks.size == 128) chunks.removeFirst()
+        chunks.addLast(Chunk(end - length, end, now))
+    }
+
+    // JNI counts encoded bytes, even when a DRAW_LIST was compressed or split.
+    @Synchronized fun received(end: Long, now: Long) {
+        received = now
+        while (chunks.isNotEmpty() && chunks.first().end < end) chunks.removeFirst()
+        chunk = chunks.firstOrNull()?.takeIf { end > it.start }?.time ?: 0L
+    }
+
     fun drawn(payload: ByteArray) {
-        if (flushed) draws[payload] = Draw(received, System.nanoTime())
+        if (flushed) draws[payload] = Draw(chunk, received, System.nanoTime())
     }
 
     fun committed(id: Int, commands: List<ByteArray>, now: Long) {
@@ -74,6 +130,7 @@ internal class TypingProbe(private val marker: Int, private val expected: String
             observer("duplicate", marker, now)
             return
         }
+        download = draw.download
         matched = id
         observer("receive", marker, draw.receive)
         observer("draw", marker, draw.draw)
@@ -87,10 +144,11 @@ internal class TypingProbe(private val marker: Int, private val expected: String
         return true
     }
 
-    fun posted(scene: Scene, now: Long) {
-        if (!scene.wasRendered(matched)) return
+    fun posted(now: Long, rendered: (Int) -> Boolean) {
+        if (!rendered(matched)) return
         posted = true
         observer("post", marker, now)
+        if (download != 0L) ssh(upload, download)
     }
 }
 
@@ -167,10 +225,11 @@ internal class TypingTimings {
         }
     }
 
-    @Synchronized fun posted(now: Long) {
+    @Synchronized fun posted(now: Long, through: Long = now) {
         while (pending.isNotEmpty()) {
             val sample = pending.first()
             val commit = sample.committed ?: break
+            if (commit > through) break
             pending.removeFirst()
             if (now - sample.start <= WINDOW_NS) {
                 post.add(now - commit)

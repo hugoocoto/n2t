@@ -8,6 +8,7 @@ import java.io.Closeable
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
 // The activity may normalize confirmed transport failures, never ambiguous SSH/security errors.
@@ -36,7 +37,7 @@ internal class NativeClient(
         }
     }
 
-    private class Connection {
+    private class Connection(private val timings: TypingTimings? = null) {
         @Volatile var cancelled = false
             private set
         private val ssh = AtomicReference<Closeable?>()
@@ -51,7 +52,7 @@ internal class NativeClient(
             ssh.set(setup)
             if (cancelled) setup.close()
             val transport = try {
-                SshTransport.open(profile, keyDirectory, managed, setup)
+                SshTransport.open(profile, keyDirectory, managed, setup, timings)
             } catch (failure: SshTransport.HostKeyMismatchException) {
                 throw failure
             } catch (failure: SshTransport.LoginException) {
@@ -198,7 +199,8 @@ internal class NativeClient(
     private class Input(val painted: RootSize, val gesture: Boolean, val typed: Long?,
                         val bulk: Boolean, val send: (Long) -> Int)
     private val input = ArrayBlockingQueue<Input>(128)
-    private val connection = Connection()
+    private val timings = TypingTimings()
+    private val connection = Connection(if (BuildConfig.DEBUG) timings else null)
     private val stopped get() = connection.cancelled
     @Volatile private var writer: Any? = null
     private val writable get() = writer != null
@@ -206,7 +208,6 @@ internal class NativeClient(
     val inputGeneration get() = writer?.takeIf { !stopped && !overflow && paintedSize.sameRoot(rootSize) }
     val canEdit get() = inputGeneration != null
     private var wakeFd = -1
-    private val timings = TypingTimings()
     var typingObserver: ((String, Int, Long) -> Unit)? = null
         set(value) {
             timings.correlated = null
@@ -216,7 +217,10 @@ internal class NativeClient(
     fun armTypingProbe(marker: Int, expected: String) {
         if (!BuildConfig.DEBUG) return
         require(marker > 0 && expected.isNotEmpty() && expected.all { it in '!'..'~' })
-        timings.correlated = TypingProbe(marker, expected, checkNotNull(typingObserver))
+        timings.correlated = TypingProbe(marker, expected, checkNotNull(typingObserver)) { upload, download ->
+            // The benchmark's ordered stages cannot represent an upload concurrent with flush.
+            android.util.Log.d("n2t-typing", "marker=$marker ssh_upload_ns=$upload ssh_download_ns=$download")
+        }
     }
 
     private var maxText = 0
@@ -232,11 +236,69 @@ internal class NativeClient(
     private var gestures = false
     @Volatile private var rootSize = RootSize(0, 0)
     @Volatile private var paintedSize = rootSize
+    @Volatile private var presented: DesktopStamp? = null
     private val capture = PointerCapture()
     private var scrolling = false
     private var title = ""
     private var synced: ViewerSurface.Viewport? = null
     private var sentFocus: Any? = null
+
+    private inner class Renderer {
+        private val pending = AtomicReference<(() -> Unit)?>()
+        @Volatile private var closed = false
+        @Volatile private var targetEpoch: Long? = null
+        @Volatile var failure: Throwable? = null
+            private set
+        private val worker = thread(name = "n2t-render") {
+            try {
+                while (!closed) {
+                    val draw = pending.getAndSet(null)
+                    if (draw == null) LockSupport.park() else draw()
+                }
+            } catch (error: Throwable) {
+                failure = error
+                wake()
+            }
+        }
+
+        fun submit(viewport: ViewerSurface.Viewport, hide: Boolean) {
+            val frame = if (hide) null else scene.snapshot()
+            val size = rootSize
+            val stamp = frame?.desktopStamp
+            val through = System.nanoTime()
+            targetEpoch = stamp?.epoch
+            pending.set {
+                val probe = if (BuildConfig.DEBUG && frame != null)
+                    timings.correlated?.takeIf { it.presenting(frame) } else null
+                val previous = viewer.presentedDesktop
+                val resized = !desktop && paintedSize !== size
+                val posted = viewer.present(frame, viewport, {
+                    !closed && !stopped && targetEpoch == stamp?.epoch && size.sameRoot(rootSize)
+                }) { painted ->
+                    if (desktop) {
+                        // Keep the last painted stamp for blur across surface teardown.
+                        if (painted != null) presented = painted
+                    } else paintedSize = size
+                }
+                if (posted) {
+                    val now = System.nanoTime()
+                    if (frame != null) {
+                        probe?.posted(now, frame::wasRendered)
+                        timings.posted(now, through)
+                    }
+                    if (resized || previous != stamp) wake()
+                }
+            }
+            LockSupport.unpark(worker)
+        }
+
+        fun close() {
+            closed = true
+            pending.set(null)
+            LockSupport.unpark(worker)
+            worker.join()
+        }
+    }
 
     private class Request(val id: Int, val action: MobileAction, val key: MobileKey?,
                           val argument: ByteArray, val mode: Int, val done: (MobileResult?) -> Unit) {
@@ -319,6 +381,7 @@ internal class NativeClient(
         isReadOnly = false
         thread(name = "n2t-viewer") {
             var handle = 0L
+            var renderer: Renderer? = null
             var attached = false
             var error = "Unable to display the session"
             var lastPhase = ViewerPhase.CONNECTING
@@ -355,8 +418,8 @@ internal class NativeClient(
                 check(fd >= 0)
                 synchronized(this) { wakeFd = fd }
                 if (desktop) mobileCommand(MobileAction.REFRESH)
-                var shown: ViewerSurface.Viewport? = null
-                var presented: DesktopStamp? = null
+                renderer = Renderer()
+                var submitted: ViewerSurface.Viewport? = null
                 var blank = false
                 var focused: Boolean? = null
                 fun canSend() = writable && (!desktop || focused == true)
@@ -364,7 +427,8 @@ internal class NativeClient(
                 var waitMs = 0
                 var inputFirst = false
                 while (!stopped && !overflow) {
-                    // Give input queued during drawing one turn before the next receive batch.
+                    renderer.failure?.let { throw it }
+                    // Alternate input bursts with receive turns even when the queue stays full.
                     inputFirst = !inputFirst && !blocked && canSend() && input.isNotEmpty()
                     if (!inputFirst) {
                         val probing = BuildConfig.DEBUG && timings.correlated != null
@@ -382,6 +446,7 @@ internal class NativeClient(
                         val active = if (desktop) viewport.ready || focused != null else scene.root != 0 && !readOnly
                         if (!desktop && synced == null) focused = null
                         val hasFocus = viewport.focused
+                        val presented = this.presented
                         val blurring = active && focused == true && !hasFocus
                         val prior = if (blurring) input.size else 0
                         if (active && drainInput(handle, prior) == prior) {
@@ -404,7 +469,6 @@ internal class NativeClient(
                             if (!blurring && canSend()) drainInput(handle, 32)
                         }
                         timings.probe(System.nanoTime())?.let { checkNative(nativePing(handle, it)) }
-                        // Flush queued input and frame ACKs before locking a potentially slow canvas.
                         blocked = !flush(handle)
                     }
                     // Finish the outgoing tab before the next receive can replace its scene.
@@ -417,22 +481,14 @@ internal class NativeClient(
                         waitMs = 0
                         continue
                     }
-                    waitMs = -1
+                    waitMs = if (!blocked && canSend() && input.isNotEmpty()) 0 else -1
                     // State and scene can arrive in either order. Never paint the previous tab under a new name.
                     val hide = desktop && (awaiting != null || retiring != null ||
                         snapshot?.matches(scene.desktopStamp) != true)
-                    if (viewport.ready && (hide != blank || shown !== viewport || !hide && scene.dirty)) {
-                        val probe = if (BuildConfig.DEBUG && !hide)
-                            timings.correlated?.takeIf { it.presenting(scene) } else null
-                        if (viewer.present(if (hide) null else scene, viewport)) {
-                            probe?.posted(scene, System.nanoTime())
-                            blank = hide
-                            if (!desktop && paintedSize !== rootSize) synchronized(this) { paintedSize = rootSize }
-                            timings.posted(System.nanoTime())
-                            shown = viewport
-                            // Surface teardown clears the fit, but blur still needs the last painted stamp.
-                            presented = viewer.presentedDesktop ?: presented
-                        } else waitMs = 16
+                    if (viewport.ready && (hide != blank || submitted !== viewport || !hide && scene.dirty)) {
+                        renderer.submit(viewport, hide)
+                        blank = hide
+                        submitted = viewport
                     }
                     if (desktop) updateWriter()
                     val workspaceError = desktopError
@@ -486,6 +542,7 @@ internal class NativeClient(
                 }
                 main.post { unresolved.forEach { it.done(null) } }
                 connection.close(handle)
+                renderer?.close()
                 scene.clear()
                 showStatus(ViewerPhase.ERROR, error, finished = true)
             }
@@ -661,8 +718,8 @@ internal class NativeClient(
         scene.configure(id, width, height, root)
     }
 
-    private fun onProbeReceive() {
-        if (BuildConfig.DEBUG) timings.correlated?.received = System.nanoTime()
+    private fun onProbeReceive(end: Long) {
+        if (BuildConfig.DEBUG) timings.correlated?.received(end, System.nanoTime())
     }
     private fun onDraw(id: Int, payload: ByteArray) {
         scene.stage(id, payload)
@@ -673,7 +730,10 @@ internal class NativeClient(
     private fun onEmbed(parent: Int, payload: ByteArray) = scene.embed(parent, payload)
     private fun onRemove(parent: Int, child: Int) = scene.remove(parent, child)
     private fun onDestroy(id: Int) {
-        if (id == scene.root) resetInput()
+        if (id == scene.root) {
+            resetInput()
+            rootSize = RootSize(0, 0)
+        }
         scene.destroy(id)
     }
     private fun onCommit(id: Int) {
@@ -710,8 +770,13 @@ internal class NativeClient(
     }
     private fun onPong(nonce: Long) = timings.pong(nonce, System.nanoTime())
 
-    private fun presentable() = awaiting == null && retiring == null && scene.desktopHasLayers &&
-        snapshot?.matches(scene.desktopStamp) == true && scene.desktopStamp == viewer.presentedDesktop
+    private fun presentable(): Boolean {
+        val painted = viewer.presentedDesktop
+        // A pending layout revision must not cancel an active IME in the same input epoch.
+        return awaiting == null && retiring == null && scene.desktopHasLayers &&
+            snapshot?.matches(scene.desktopStamp) == true &&
+            (scene.desktopStamp == painted || writable && snapshot?.matches(painted) == true)
+    }
 
     private fun changingInput() = requests.values.any { it.changesInput(snapshot?.selected) }
 

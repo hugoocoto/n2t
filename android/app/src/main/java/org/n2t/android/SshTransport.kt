@@ -40,11 +40,23 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
+
+internal class ConnectDeadline(timeoutMs: Int) {
+    private val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
+
+    fun nanos(): Long = (end - System.nanoTime()).also {
+        if (it <= 0) throw SocketTimeoutException()
+    }
+
+    // Both Socket and JSch interpret zero as an indefinite wait.
+    fun millis() = TimeUnit.NANOSECONDS.toMillis(nanos()).toInt().coerceAtLeast(1)
+}
 
 internal class SshTransport private constructor(
     private val local: ParcelFileDescriptor,
@@ -54,13 +66,18 @@ internal class SshTransport private constructor(
     val fd: Int get() = local.fd
     private var closed = false
 
-    private class Upload(bridge: ParcelFileDescriptor) : ParcelFileDescriptor.AutoCloseInputStream(bridge) {
+    private class Upload(bridge: ParcelFileDescriptor, timings: TypingTimings?) :
+        ParcelFileDescriptor.AutoCloseInputStream(bridge) {
         val done = CountDownLatch(1)
+        private val probe = timings?.let { TypingUpload { now -> it.correlated?.uploaded(now) } }
 
         // ChannelExec finishes each synchronous SSH write before reading again for EOF.
         override fun read(bytes: ByteArray, off: Int, len: Int): Int =
             debugTrace("SshTransport.upload") { super.read(bytes, off, len) }
-                .also { if (it < 0) done.countDown() }
+                .also { count ->
+                    if (count < 0) done.countDown()
+                    else if (BuildConfig.DEBUG) probe?.read(bytes, off, count, System.nanoTime())
+                }
 
         override fun close() {
             done.countDown() // Channel failure can close the stream before EOF.
@@ -68,9 +85,17 @@ internal class SshTransport private constructor(
         }
     }
 
-    private class Download(bridge: ParcelFileDescriptor) : ParcelFileDescriptor.AutoCloseOutputStream(bridge) {
-        override fun write(bytes: ByteArray, off: Int, len: Int) =
+    private class Download(bridge: ParcelFileDescriptor, private val timings: TypingTimings?) :
+        ParcelFileDescriptor.AutoCloseOutputStream(bridge) {
+        private var end = 0L
+
+        override fun write(bytes: ByteArray, off: Int, len: Int) {
+            if (BuildConfig.DEBUG) {
+                end += len
+                timings?.correlated?.downloaded(end, len, System.nanoTime())
+            }
             debugTrace("SshTransport.download") { super.write(bytes, off, len) }
+        }
     }
 
     fun drainUpload() {
@@ -119,6 +144,7 @@ internal class SshTransport private constructor(
     }
 
     class Setup(private val route: Route? = null,
+                internal val deadline: ConnectDeadline = ConnectDeadline(TIMEOUT_MS),
                 private val dial: IrohDial = IrohBridge.Companion::startDial) : SocketFactory, Closeable {
         private val bridge = if (route is Route.Iroh) IrohBridge(dial) else null
         private val socket = bridge?.socket ?: Socket()
@@ -131,8 +157,10 @@ internal class SshTransport private constructor(
         override fun createSocket(host: String, port: Int): Socket {
             checkActive()
             if (route is Route.Iroh)
-                return checkNotNull(bridge).openSocket(route.endpointId, "n2t/ssh/1", null, TIMEOUT_MS).first
-            socket.connect(InetSocketAddress(host, port), TIMEOUT_MS)
+                return checkNotNull(bridge).openSocket(route.endpointId, "n2t/ssh/1", null, deadline.millis()).first
+            val address = InetSocketAddress(host, port)
+            checkActive()
+            socket.connect(address, deadline.millis())
             return socket
         }
         override fun getInputStream(socket: Socket) = socket.getInputStream()
@@ -148,11 +176,13 @@ internal class SshTransport private constructor(
             checkActive()
             val routes = listOfNotNull(Route.Tcp(profile.host), profile.altHost?.let(Route::Tcp),
                 profile.irohId?.let(Route::Iroh))
-            if (routes.size == 1) return login(routes.first(), key, this)
-            val attempts = routes.map { Setup(it, dial) }
+            // Even a single route may block in platform DNS beyond the socket timeout.
+            val attempts = routes.map { Setup(it, deadline, dial) }
             val primaryDone = CountDownLatch(1)
             val winner = CompletableFuture<Result<Pair<Setup, T>>>()
             val errors = mutableListOf<Throwable>()
+            fun loginError() = errors.firstOrNull { it is HostKeyMismatchException }
+                ?: errors.firstOrNull { it is AuthenticationException }
             cancelRace = {
                 winner.cancel(false)
                 primaryDone.countDown()
@@ -166,6 +196,7 @@ internal class SshTransport private constructor(
                     val result = try {
                         runCatching {
                             attempt.checkActive()
+                            deadline.nanos()
                             login(checkNotNull(attempt.route), copy, attempt)
                         }
                     } finally {
@@ -178,10 +209,7 @@ internal class SshTransport private constructor(
                         synchronized(errors) {
                             errors.add(failure)
                             if (errors.size != attempts.size) return@synchronized
-                            val reason = errors.firstOrNull { it is HostKeyMismatchException }
-                                ?: errors.firstOrNull { it is AuthenticationException }
-                                ?: errors.first()
-                            winner.complete(Result.failure(reason))
+                            winner.complete(Result.failure(loginError() ?: errors.first()))
                         }
                     }
                     primaryDone.countDown()
@@ -190,15 +218,21 @@ internal class SshTransport private constructor(
 
             try {
                 checkActive()
+                deadline.nanos()
                 start(attempts.first())
-                primaryDone.await(250, TimeUnit.MILLISECONDS)
+                if (attempts.size > 1)
+                    primaryDone.await(minOf(deadline.nanos(), TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)
                 for (other in attempts.drop(1)) if (!winner.isDone) start(other)
-                val (attempt, connection) = winner.join().getOrThrow()
+                val (attempt, connection) = winner.get(deadline.nanos(), TimeUnit.NANOSECONDS).getOrThrow()
+                deadline.nanos()
+                checkActive()
                 attempts.forEach { if (it !== attempt) it.close() }
                 return connection
             } catch (failure: Throwable) {
                 close()
-                if (!winner.isCancelled) winner.join().getOrNull()?.second?.close()
+                if (!winner.isCancelled) winner.getNow(null)?.getOrNull()?.second?.close()
+                if (failure is TimeoutException || failure is SocketTimeoutException)
+                    throw synchronized(errors) { loginError() } ?: loginFailure(SocketTimeoutException())
                 throw failure
             }
         }
@@ -232,14 +266,15 @@ internal class SshTransport private constructor(
         internal fun command(managed: Boolean) =
             if (managed) "n2t desktop-stdio --headless" else "n2t bridge"
 
-        fun open(profile: HostProfile, keyDirectory: File, managed: Boolean, setup: Setup): SshTransport {
+        fun open(profile: HostProfile, keyDirectory: File, managed: Boolean, setup: Setup,
+                 timings: TypingTimings? = null): SshTransport {
             setup.checkActive()
             val (local, bridge) = ParcelFileDescriptor.createSocketPair()
             try {
                 // ChannelExec pumps directly on its worker threads with socket backpressure.
-                val upload = Upload(bridge)
+                val upload = Upload(bridge, timings)
                 val connection = withKey(keyDirectory, ::wrappingKey) { key ->
-                    connect(profile, key, managed, upload, Download(bridge), setup)
+                    connect(profile, key, managed, upload, Download(bridge, timings), setup)
                 }
                 return SshTransport(local, upload, connection)
             } catch (failure: Throwable) {
@@ -257,7 +292,7 @@ internal class SshTransport private constructor(
             withKey(keyDirectory, ::wrappingKey) { key ->
                 if (enrollment != null) {
                     try {
-                        enrollment.enroll(publicKey(key))
+                        enrollment.enroll(publicKey(key), setup.deadline)
                     } catch (_: IOException) {
                         throw LoginException("Could not enroll this device. Check the host and scan a fresh QR code.")
                     }
@@ -282,7 +317,7 @@ internal class SshTransport private constructor(
                     setOutputStream(output)
                     setErrStream(discard)
                     setup.checkActive()
-                    connect(TIMEOUT_MS)
+                    connect(setup.deadline.millis())
                 }
             }
 
@@ -316,7 +351,7 @@ internal class SshTransport private constructor(
                 session.setConfig("PreferredAuthentications", "publickey")
                 try {
                     jsch.addIdentity("n2t", key, null, null)
-                    session.connect(TIMEOUT_MS)
+                    session.connect(setup.deadline.millis())
                 } finally {
                     jsch.removeAllIdentity()
                 }

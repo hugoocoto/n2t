@@ -133,7 +133,11 @@ static void workspace(viewer *v, int peer)
     assert(n > 0 && !n2t_frame_writer_append(&frames, N2T_OP_MOBILE_RESULT, 0, 0, bytes, n));
     assert(write(peer, frames.buf.data, frames.buf.len) == (ssize_t)frames.buf.len);
     n2t_frame_writer_free(&frames);
-    assert(Java_org_n2t_android_NativeClient_nativeStep(&env, (jobject)v, (intptr_t)v, -1) == 3);
+    // A pending UI wake yields after one complete frame. The rest need no new socket activity.
+    Java_org_n2t_android_NativeClient_nativeWake(NULL, NULL, v->wake);
+    assert(Java_org_n2t_android_NativeClient_nativeStep(&env, (jobject)v, (intptr_t)v, -1) == 1);
+    assert(callbacks_seen == 2);
+    assert(Java_org_n2t_android_NativeClient_nativeStep(&env, (jobject)v, (intptr_t)v, -1) == 2);
     assert(callbacks_seen == 4);
 }
 

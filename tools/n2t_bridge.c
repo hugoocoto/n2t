@@ -86,24 +86,27 @@ static int pump(int fd, n2t_buf *up, n2t_buf *down, int *out_flags)
             n2t_buf_clear(up);
         }
         if ((events & POLLIN) && (ready & (POLLIN | POLLHUP | POLLERR))) {
+            bool empty = !down->len;
             rc = fill(fd, down, &socket_eof);
             if (rc == -ECONNRESET) {
                 status = rc;
                 socket_eof = stdin_eof = write_closed = true;
                 n2t_buf_clear(up);
             } else if (rc < 0) return rc;
+            if (empty && down->len && (rc = drain(STDOUT_FILENO, down)) < 0) return rc;
         }
-        if (up->len && (ready & (POLLOUT | POLLERR))) {
+        if (!stdin_eof && p[0].revents) {
+            rc = fill(STDIN_FILENO, up, &stdin_eof);
+            if (rc < 0) return rc;
+        }
+        // A newly filled buffer hasn't tried the nonblocking socket yet.
+        if (up->len && (!(events & POLLOUT) || (ready & (POLLOUT | POLLERR)))) {
             rc = drain(fd, up);
             if (rc == -EPIPE || rc == -ECONNRESET) {
                 status = rc;
                 stdin_eof = write_closed = true;
                 n2t_buf_clear(up);
             } else if (rc < 0) return rc;
-        }
-        if (!stdin_eof && p[0].revents) {
-            rc = fill(STDIN_FILENO, up, &stdin_eof);
-            if (rc < 0) return rc;
         }
     }
 }

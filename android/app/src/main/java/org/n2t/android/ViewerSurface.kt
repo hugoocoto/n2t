@@ -401,11 +401,13 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
         holder.addCallback(this)
     }
 
-    private var hardwareCanvas = false
+    @Volatile private var hardwareCanvas = false
+    @Volatile private var initialCanvas = true
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         hardwareCanvas = USE_HARDWARE_CANVAS && isHardwareAccelerated
-        present(null, viewport)
+        initialCanvas = true
+        viewport = viewport.copy()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -465,7 +467,7 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
         close()
     }
 
-    private fun lockCanvas(initial: Boolean): Canvas? {
+    private fun lockCanvas(): Canvas? {
         if (!holder.surface.isValid) return null
         if (hardwareCanvas) {
             val canvas = try {
@@ -474,24 +476,36 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
                 null
             }
             // Once a hardware frame has been recorded, retry on the same backend until teardown.
-            if (canvas != null || !initial) return canvas
+            if (canvas != null) {
+                initialCanvas = false
+                return canvas
+            }
+            if (!initialCanvas) return null
             hardwareCanvas = false
         }
         return debugTrace("SurfaceHolder.lockCanvas") { holder.lockCanvas() }
     }
 
-    fun present(scene: Scene?, frame: Viewport): Boolean {
-        if (frame.output !== viewport.output) return false
+    fun present(scene: Scene?, frame: Viewport, current: () -> Boolean,
+                published: (DesktopStamp?) -> Unit): Boolean {
+        fun valid() = frame.output === viewport.output && current()
+        if (!valid()) return false
         val observe = if (BuildConfig.DEBUG && scene != null) surfaceObserver else null
         val lock = if (observe != null) System.nanoTime() else 0L
-        val canvas = lockCanvas(scene == null) ?: return false
+        val canvas = lockCanvas() ?: run {
+            // Lifecycle changes wake the worker directly. Retry transient lock failures on vsync.
+            if (holder.surface.isValid && valid()) postOnAnimation {
+                if (frame === viewport) viewport = frame.copy()
+            }
+            return false
+        }
         val locked = if (observe != null) System.nanoTime() else 0L
         val render: Long
         val renderedAt: Long
         val unlock: Long
         val rendered = try {
             canvas.drawColor(canvasColor)
-            if (frame.output !== viewport.output) return false
+            if (!valid()) return false
             render = if (observe != null) System.nanoTime() else 0L
             val fit = scene?.let { debugTrace("Scene.render") { it.render(canvas, frame) } }
             renderedAt = if (observe != null) System.nanoTime() else 0L
@@ -512,6 +526,11 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
                     canvas.restoreToCount(save)
                 }
             }
+            if (!valid()) {
+                canvas.drawColor(canvasColor)
+                return false
+            }
+            fit
         } finally {
             unlock = if (observe != null) System.nanoTime() else 0L
             debugTrace("SurfaceHolder.unlockCanvasAndPost") { holder.unlockCanvasAndPost(canvas) }
@@ -519,9 +538,10 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
         val unlocked = if (observe != null) System.nanoTime() else 0L
         val stamp = rendered?.stamp
         val changed = synchronized(client) {
-            if (frame.output !== viewport.output) return false
+            if (!valid()) return false
             val previous = painted?.stamp
             painted = rendered
+            published(stamp)
             if (previous != stamp) onDesktopStampChanged else null
         }
         debugTrace("ViewerSurface.posted") {}
@@ -888,14 +908,14 @@ internal class Fit(val output: Output, private val w: Int, private val h: Int,
     }
 }
 
-// Only the connection worker reads or mutates retained surfaces.
+// The connection owns staging. Each presentation has independent traversal state.
 internal class Scene {
     private data class Embed(val child: Int, val x: Float, val y: Float, val w: Float, val h: Float, val z: Short)
 
     private class Layer(val width: Int, val height: Int) {
         var tree = 0
         var raster: Bitmap? = null
-        var recorded = false
+        var shared = false
         var pending: Bitmap? = null
         var commands = listOf<ByteArray>()
         var staged = mutableListOf<ByteArray>()
@@ -906,9 +926,9 @@ internal class Scene {
         var lastRender = 0L
 
         fun recycleRaster() {
-            // RenderThread can still reference a posted bitmap after unlockCanvasAndPost.
-            if (!recorded) raster?.recycle()
-            recorded = false
+            // Snapshots and Android's RenderThread can outlive the next commit.
+            if (!shared) raster?.recycle()
+            shared = false
         }
 
         fun recycle() {
@@ -934,6 +954,29 @@ internal class Scene {
     private var rootEpoch = 0L
     var dirty = true
         private set
+
+    fun snapshot(): Scene {
+        val copy = Scene()
+        copy.desktop = desktop
+        copy.root = root
+        copy.rootEpoch = rootEpoch
+        for ((id, layer) in layers) {
+            // Committed payloads and rasters are replaced, never modified in place.
+            val frozen = Layer(layer.width, layer.height)
+            frozen.tree = layer.tree
+            frozen.commands = layer.commands
+            frozen.commandBytes = layer.commandBytes
+            frozen.children.addAll(layer.children)
+            frozen.raster = layer.raster
+            if (layer.raster != null) {
+                layer.shared = true
+                frozen.shared = true
+            }
+            copy.layers[id] = frozen
+        }
+        dirty = false
+        return copy
+    }
 
     fun applyDesktop(payload: ByteArray) {
         val next = DesktopScene(payload, desktopStamp)
@@ -1131,7 +1174,7 @@ internal class Scene {
         layer.drawing = true
         layer.raster?.let {
             paint.alpha = 255
-            if (c.isHardwareAccelerated) layer.recorded = true
+            if (c.isHardwareAccelerated) layer.shared = true
             c.drawBitmap(it, 0f, 0f, paint)
         }
         budget -= layer.commandBytes

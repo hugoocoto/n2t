@@ -47,7 +47,7 @@ static bool callbacks(JNIEnv *env, jobject self, viewer *v)
     LOOKUP(pong, "onPong", "(J)V");
     LOOKUP(flushed, "onFlushed", "()V");
 #ifndef NDEBUG
-    LOOKUP(probe_receive, "onProbeReceive", "()V");
+    LOOKUP(probe_receive, "onProbeReceive", "(J)V");
 #endif
     if (v->desktop) {
         LOOKUP(scene, "onDesktopScene", "(I[B)V");
@@ -571,12 +571,18 @@ static jint step_frames(JNIEnv *env, jobject self, jlong handle, jint timeout_ms
         if (rc <= 0) return rc < 0 ? rc : count;
 #ifndef NDEBUG
         if (probe && h.opcode == N2T_OP_DRAW_LIST) {
-            (*env)->CallVoidMethod(env, self, v->probe_receive);
+            (*env)->CallVoidMethod(env, self, v->probe_receive,
+                                   (jlong)n2t_client_received_bytes(v->client));
             if ((*env)->ExceptionCheck(env)) return -ECANCELED;
         }
 #endif
         rc = dispatch(env, self, v, h, data, len);
         if (rc < 0) return rc;
+        // Finish at least one frame even under continuous input. Buffered
+        // frames will be picked up by step() without waiting for a new edge.
+        eventfd_t wakes;
+        if (!eventfd_read(v->wake, &wakes)) return count + 1;
+        if (errno != EAGAIN && errno != EINTR) return -errno;
     }
     return STEP_FRAMES;
 }
