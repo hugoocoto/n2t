@@ -174,7 +174,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (fullBleed) body()
-                else Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) { body() }
+                else Box(Modifier.fillMaxSize().usableScreenPadding().imePadding()) { body() }
                 // Clear protection only once the replacement composition has drawn a frame.
                 DisposableEffect(Unit) {
                     if (!sensitive && window.attributes.flags and secure != 0) {
@@ -215,7 +215,7 @@ class MainActivity : ComponentActivity() {
         }
         val close = { reporting = false }
         FullScreenDialog(close, MaterialTheme.colorScheme.background) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+            Box(Modifier.fillMaxSize().usableScreenPadding().imePadding()) {
                 ReportPreviewScreen(native, kernel, preferences.getBoolean("trackpad", false), preferredScale(),
                     viewer?.surface?.client?.let { it::latencySummary },
                     { copy("n2t report", it, "Report copied") }, ::openIssue, close)
@@ -290,7 +290,8 @@ class MainActivity : ComponentActivity() {
     private fun storageError() = page(backToHosts = false) {
         LazyColumn(contentPadding = PaddingValues(16.dp)) {
             item {
-                Text("Could not access saved hosts", style = MaterialTheme.typography.titleLarge)
+                Text("Could not access saved hosts", Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge)
                 Text("Try reloading first. If the device key or data is invalid, erase saved hosts and enroll again.")
                 MenuAction("Reload", R.drawable.ic_refresh) { loadHosts() }
                 MenuAction("Report a problem", R.drawable.ic_report) { reporting = true }
@@ -321,7 +322,7 @@ class MainActivity : ComponentActivity() {
         page(backToHosts = false) {
             HostsScreen(profiles, lastUsed, message, ::scanQr, ::addHost, { reporting = true }, { profile ->
                 when {
-                    profile.canOpenWorkspace() -> openWorkspace(profile, ::showHosts)
+                    profile.canOpenWorkspace() -> openWorkspace(profile) { showHosts(it) }
                     profile.sshUser != null -> editHost(profile)
                     else -> discover(profile)
                 }
@@ -511,7 +512,7 @@ class MainActivity : ComponentActivity() {
                     result.onSuccess {
                         val verified = if (pair != null && saved != null) profile.mergeScan(saved) else profile
                         saveProfile(verified, saved) {
-                            if (enrollment != null) openWorkspace(verified, ::showHosts) else showHosts()
+                            if (enrollment != null) openWorkspace(verified) { showHosts(it) } else showHosts()
                         }
                     }.onFailure {
                         busy = false
@@ -547,6 +548,7 @@ class MainActivity : ComponentActivity() {
         if (profile.sshUser != null && !profile.canOpenWorkspace()) return editHost(profile)
         page {
             Column(Modifier.padding(16.dp)) {
+                PanelTitle("Standalone sessions") { showHosts() }
                 Text("Loading standalone sessions…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 TextButton({ showHosts() }) { Text("Cancel") }
             }
@@ -564,7 +566,7 @@ class MainActivity : ComponentActivity() {
                     MenuAction(if (rows == null) "Retry" else "Refresh", R.drawable.ic_refresh) { discover(profile) }
                     if (profile.canOpenWorkspace()) {
                         MenuAction("Open workspace", R.drawable.ic_workspaces) {
-                            openWorkspace(profile) { showSessions(profile, rows, it) }
+                            openWorkspace(profile, fromStandalone = true) { showSessions(profile, rows, it) }
                         }
                     }
                     if (rows == null) {
@@ -577,15 +579,15 @@ class MainActivity : ComponentActivity() {
                     val clients = if (session.clients == 1L) "1 client" else "${session.clients} clients"
                     MenuAction("$name · #${session.id} · $clients", R.drawable.ic_terminal) {
                         // Return to the same list without reconnecting after cancellation or an authentication failure.
-                        showViewer(profile, session) { showSessions(profile, rows, it) }
+                        showViewer(profile, session, fromStandalone = true) { showSessions(profile, rows, it) }
                     }
                 }
             }
         }
     }
 
-    private fun openWorkspace(profile: HostProfile, onFinished: (String) -> Unit) {
-        showViewer(profile, null) { result ->
+    private fun openWorkspace(profile: HostProfile, fromStandalone: Boolean = false, onFinished: (String) -> Unit) {
+        showViewer(profile, null, fromStandalone) { result ->
             val message = when (result) {
                 "" -> return@showViewer onFinished(result)
                 "Connection lost" -> "Workspace connection lost."
@@ -596,17 +598,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showViewer(profile: HostProfile, session: NativeClient.SessionRow?, onFinished: (String) -> Unit) {
+    private fun showViewer(
+        profile: HostProfile, session: NativeClient.SessionRow?, fromStandalone: Boolean, onFinished: (String) -> Unit
+    ) {
         require(session != null || profile.canOpenWorkspace())
         if (viewer != null) return
-        val next = Viewer(profile, session, onFinished)
+        val next = Viewer(profile, session, fromStandalone, onFinished)
         viewer = next
         next.connect()
         page(fullBleed = true) { next.Content() }
     }
 
     private inner class Viewer(
-        val profile: HostProfile, val session: NativeClient.SessionRow?, val onFinished: (String) -> Unit
+        val profile: HostProfile, val session: NativeClient.SessionRow?, val fromStandalone: Boolean,
+        val onFinished: (String) -> Unit
     ) {
         private val retry = ViewerRetry()
         private val retryTask = Runnable { runRetry() }
@@ -630,11 +635,11 @@ class MainActivity : ComponentActivity() {
                 if (viewer === this && connection === client && resumed && !isFinishing && !isDestroyed)
                     dispatch(it, state.stamp)
             }
-            ViewerChrome(state, send, Modifier
-                .background(MaterialTheme.colorScheme.background)
-                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top))
+            ViewerChrome(state, send, Modifier.background(MaterialTheme.colorScheme.background),
+                backDescription = if (fromStandalone) "Back to Standalone sessions" else "Back to Hosts"
             ) { controlsOpen ->
-                AndroidView(factory = { surface }, modifier = Modifier.fillMaxSize()) {
+                AndroidView(factory = { surface },
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(usableSystemAndCornerInsets())) {
                     it.importantForAccessibility = if (controlsOpen) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                         else View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 }

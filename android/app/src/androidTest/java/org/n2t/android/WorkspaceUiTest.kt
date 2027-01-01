@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -18,12 +20,17 @@ import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -89,8 +96,11 @@ class WorkspaceUiTest {
         val backing = surface.context.getColor(R.color.n2t_surface)
         assertEquals(backing, pixels[pixels.width / 2, 0].toArgb())
         assertEquals(backing, pixels[pill.x.toInt(), pill.y.toInt()].toArgb())
-        // Avoid the system gesture indicator at the bottom center.
-        assertEquals(backing, pixels[pixels.width / 8, pixels.height - 1].toArgb())
+        // The system can tint the whole navigation bar, including its corners.
+        val navigationBar = compose.runOnIdle {
+            ViewCompat.getRootWindowInsets(surface)?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+        }
+        assertEquals(backing, pixels[pixels.width / 8, pixels.height - navigationBar - 1].toArgb())
         compose.onNodeWithContentDescription("Dismiss").performClick()
         compose.waitUntil(5_000) { compose.runOnUiThread { surface.hasWindowFocus() } }
     }
@@ -136,13 +146,14 @@ class WorkspaceUiTest {
         compose.onNodeWithText("Quick create").assertIsDisplayed()
         compose.onNodeWithText("New Tab").performClick()
         compose.runOnIdle {
-            assertEquals(listOf(ViewerCommand.Next, ViewerCommand.Previous, ViewerCommand.Overview,
+            assertEquals(listOf(ViewerCommand.Previous, ViewerCommand.Next, ViewerCommand.Overview,
                 ViewerCommand.Tree, ViewerCommand.NewTerminal), actions)
         }
     }
 
     private val editor = WorkspaceRow("1:10", "Editor", group = "Work")
     private val shell = WorkspaceRow("2:20", "Shell", group = "Work")
+    private val sessionPages = listOf(WorkspacePage.Overview, WorkspacePage.Tree, WorkspacePage.Tabs)
 
     private fun showWorkspace(page: WorkspacePage) {
         compose.setContent {
@@ -260,14 +271,73 @@ class WorkspaceUiTest {
         }
     }
 
+    @Test fun narrowWorkspacesShareFullWidthSingleLineSearchAndOneBottomCornerAddButton() {
+        val page = mutableStateOf(sessionPages.first())
+        compose.setContent {
+            DarkMirrorTheme {
+                Box(Modifier.usableScreenPadding()) {
+                    WorkspaceScreen(page.value, emptyList(), { actions.add(it) },
+                        Modifier.width(280.dp).testTag("workspace"))
+                }
+            }
+        }
+        val search = compose.onNodeWithContentDescription("Search sessions and groups")
+        val bounds = sessionPages.map { current ->
+            compose.runOnIdle { page.value = current }
+            compose.onNodeWithText(current.title).assertIsDisplayed()
+            compose.onNodeWithText("Search", useUnmergedTree = true).assertIsDisplayed()
+            val screen = compose.onNodeWithTag("workspace").getUnclippedBoundsInRoot()
+            val field = search.assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(16f, (field.left - screen.left).value, 1f)
+            assertEquals(16f, (screen.right - field.right).value, 1f)
+            val add = compose.onNodeWithContentDescription("Quick create").assertIsDisplayed()
+                .assertWidthIsEqualTo(48.dp).assertHeightIsEqualTo(48.dp)
+            val button = add.getUnclippedBoundsInRoot()
+            assertEquals(field.right.value, button.right.value, 1f)
+            assertEquals(16f, (screen.bottom - button.bottom).value, 1f)
+            add.performClick()
+            compose.onNodeWithText("New Tab").performClick()
+            // Set text without opening the keyboard during the bounds comparison.
+            search.performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("Long query ".repeat(8))) }
+            compose.onNodeWithText("No matching sessions").assertIsDisplayed()
+            assertEquals(field, search.getUnclippedBoundsInRoot())
+            field
+        }
+        assertEquals(1, bounds.distinct().size)
+        compose.runOnIdle { assertEquals(List(sessionPages.size) { ViewerCommand.NewTerminal }, actions) }
+    }
+
+    @Test fun readOnlyWorkspacesOfferOnlyLocalGroupCreation() {
+        val page = mutableStateOf(sessionPages.first())
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(page.value, listOf(editor), {}, canCreate = false)
+            }
+        }
+        for (current in sessionPages) {
+            compose.runOnIdle { page.value = current }
+            compose.onNodeWithContentDescription("Quick create").performClick()
+            compose.onNodeWithText("New local group").assertIsDisplayed().assertHasClickAction()
+            compose.onNodeWithText("New Tab").assertDoesNotExist()
+            compose.onNodeWithText("New terminal in folder").assertDoesNotExist()
+        }
+    }
+
     @Test fun treeSearchFiltersSessionsAndClearingRestoresThem() {
         showWorkspace(WorkspacePage.Tree)
         compose.onNodeWithText("Session tree").assertIsDisplayed()
         compose.onNodeWithText(editor.title).assertIsDisplayed()
-        compose.onNode(hasSetTextAction()).performTextInput("shel")
+        val clear = compose.onNodeWithContentDescription("Clear search")
+        clear.assertDoesNotExist()
+        val search = compose.onNode(hasSetTextAction())
+        search.performTextInput("shel")
         compose.onNodeWithText(shell.title).assertIsDisplayed()
         compose.onNodeWithText(editor.title).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Clear search").performClick()
+        search.performTextInput("xyz")
+        compose.onNodeWithText("No matching sessions").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Quick create").assertIsDisplayed()
+        clear.assertIsDisplayed().performClick()
+        clear.assertDoesNotExist()
         compose.onNodeWithText(editor.title).assertIsDisplayed()
     }
 }

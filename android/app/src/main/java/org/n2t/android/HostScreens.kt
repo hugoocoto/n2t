@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.os.Build
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -130,9 +131,7 @@ internal fun HostsScreen(
                     HostAction(onScan, Modifier.weight(1f, fill = false)) {
                         ActionLabel(R.drawable.ic_qr, "Scan QR")
                     }
-                    HostAction(onAdd, Modifier.size(48.dp)) {
-                        Icon(painterResource(R.drawable.ic_add), "Add host")
-                    }
+                    FloatingAddButton("Add host", onAdd)
                 }
             }
         }
@@ -177,6 +176,25 @@ private fun HostAction(onClick: () -> Unit, modifier: Modifier, content: @Compos
         }
     }
 }
+
+@Composable
+internal fun FloatingCircleIconButton(
+    @DrawableRes iconRes: Int,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    HostAction(onClick, modifier.size(48.dp)) {
+        Icon(painterResource(iconRes), description)
+    }
+}
+
+@Composable
+internal fun FloatingAddButton(
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) = FloatingCircleIconButton(R.drawable.ic_add, description, onClick, modifier)
 
 @Composable
 private fun HostRow(profile: HostProfile, profiles: List<HostProfile>, recent: Boolean,

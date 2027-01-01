@@ -5,6 +5,7 @@ import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Insets
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +14,7 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.StateListDrawable
 import android.graphics.drawable.shapes.PathShape
+import android.os.Build
 import android.text.TextUtils
 import android.transition.ChangeBounds
 import android.transition.Fade
@@ -20,7 +22,10 @@ import android.transition.TransitionManager
 import android.transition.TransitionSet
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.RoundedCorner
 import android.view.View
+import android.view.ViewTreeObserver
+import android.view.WindowInsets as PlatformWindowInsets
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -35,8 +40,14 @@ import android.widget.TextView
 import android.widget.ToggleButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -45,11 +56,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -63,7 +77,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private val N2tTypography = Typography(
     headlineLarge = TextStyle(fontSize = 32.sp, lineHeight = 40.sp,
@@ -92,6 +108,59 @@ private val N2tShapes = Shapes(
     medium = RoundedCornerShape(14.dp),
     large = RoundedCornerShape(20.dp)
 )
+
+@Composable
+internal fun roundedCornerInsets(): WindowInsets {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return WindowInsets(0, 0, 0, 0)
+    val view = LocalView.current
+    val corners = remember(view) { mutableStateOf(roundedCornerClearance(view.rootWindowInsets)) }
+    DisposableEffect(view) {
+        // Observe root inset changes without replacing Compose's inset listener.
+        val observer = view.viewTreeObserver
+        var lastInsets = view.rootWindowInsets
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val current = view.rootWindowInsets
+            if (current != lastInsets) {
+                lastInsets = current
+                corners.value = roundedCornerClearance(current)
+            }
+            true
+        }
+        corners.value = roundedCornerClearance(lastInsets)
+        observer.addOnPreDrawListener(listener)
+        onDispose {
+            (if (observer.isAlive) observer else view.viewTreeObserver).removeOnPreDrawListener(listener)
+        }
+    }
+    val inset = corners.value
+    return WindowInsets(inset.left, inset.top, inset.right, inset.bottom)
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+private fun roundedCornerClearance(insets: PlatformWindowInsets?): Insets {
+    fun clearance(position: Int): Int {
+        val radius = insets?.getRoundedCorner(position)?.radius ?: 0
+        return ceil(radius * (1 - 1 / sqrt(2.0))).toInt()
+    }
+    val topLeft = clearance(RoundedCorner.POSITION_TOP_LEFT)
+    val topRight = clearance(RoundedCorner.POSITION_TOP_RIGHT)
+    val bottomLeft = clearance(RoundedCorner.POSITION_BOTTOM_LEFT)
+    val bottomRight = clearance(RoundedCorner.POSITION_BOTTOM_RIGHT)
+    return Insets.of(
+        maxOf(topLeft, bottomLeft),
+        maxOf(topLeft, topRight),
+        maxOf(topRight, bottomRight),
+        maxOf(bottomLeft, bottomRight),
+    )
+}
+
+@Composable
+internal fun Modifier.usableScreenPadding(): Modifier =
+    windowInsetsPadding(WindowInsets.safeDrawing.union(roundedCornerInsets()))
+
+@Composable
+internal fun usableSystemAndCornerInsets(): WindowInsets =
+    WindowInsets.systemBars.union(WindowInsets.displayCutout).union(roundedCornerInsets())
 
 @Composable
 internal fun DarkMirrorTheme(content: @Composable () -> Unit) {

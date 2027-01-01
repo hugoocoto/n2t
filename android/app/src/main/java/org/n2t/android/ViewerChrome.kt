@@ -27,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -109,10 +110,12 @@ internal fun ViewerChrome(
     state: ViewerChromeState,
     onAction: (ViewerAction) -> Unit,
     modifier: Modifier = Modifier,
+    backDescription: String = "Back to Hosts",
     content: @Composable (controlsOpen: Boolean) -> Unit = {}
 ) {
     var panel by remember(state.disconnected) { mutableStateOf<Panel?>(null) }
     var dialog by remember(state.disconnected) { mutableStateOf<WorkspaceAction.Session?>(null) }
+    val usable = usableSystemAndCornerInsets()
     // Resize the remote output once at the IME destination, never on each animation frame.
     val ime = WindowInsets.imeAnimationTarget
     val imeVisible = state.imeVisible ?: (ime.getBottom(LocalDensity.current) > 0)
@@ -145,9 +148,9 @@ internal fun ViewerChrome(
         Column(Modifier.fillMaxSize()
             .then(if (dock) Modifier.windowInsetsPadding(ime) else Modifier)
             .then(if (panel == null) Modifier else Modifier.clearAndSetSemantics {})) {
-            Box(Modifier.fillMaxWidth().weight(1f)) {
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
                 content(panel != null)
-                Column(Modifier.align(Alignment.BottomCenter).safeContentPadding(),
+                Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(usable.union(WindowInsets.safeContent)),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     TabAnnouncement(state, panel != null)
                     if (!dock && panel == null) {
@@ -158,11 +161,16 @@ internal fun ViewerChrome(
                         }
                     }
                 }
+                if (panel == null) Box(Modifier.fillMaxSize().windowInsetsPadding(usable)) {
+                    FloatingCircleIconButton(R.drawable.ic_left, backDescription, { dispatch(ViewerCommand.Disconnect) },
+                        Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 8.dp))
+                    ViewerStatus(state, dispatch)
+                }
             }
-            if (dock) key(state.stamp) { KeyboardDock(focused, onAction) }
+            if (dock) key(state.stamp) { KeyboardDock(focused, onAction, usable) }
         }
-        if (panel == null) ViewerStatus(state, dispatch)
         panel?.let { current ->
+            val sheetInsets = usable.union(WindowInsets.ime)
             val focus = remember { FocusRequester() }
             LaunchedEffect(current) { focus.requestFocus() }
             Surface(onClick = { panel = null }, modifier = Modifier.fillMaxSize().semantics {
@@ -170,7 +178,7 @@ internal fun ViewerChrome(
                 traversalIndex = 1f
             }, color = MaterialTheme.colorScheme.scrim.copy(alpha = .52f)) {}
             Surface(Modifier.align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                .windowInsetsPadding(sheetInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
                 .widthIn(max = 540.dp).fillMaxWidth()
                 .then(if (motion) Modifier.springEntrance(fromBottom = true) else Modifier)
                 .focusRequester(focus).semantics {
@@ -178,7 +186,7 @@ internal fun ViewerChrome(
                     isTraversalGroup = true
                     dismiss { panel = null; true }
                 }, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 4.dp) {
-                Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) {
+                Box(Modifier.windowInsetsPadding(sheetInsets.only(WindowInsetsSides.Bottom))) {
                     when (current) {
                         Panel.Create, Panel.CreateFromMore, Panel.Folders -> QuickCreate(::back, dispatch, state.groups,
                             state.ready && !state.readOnly, state.folders, current == Panel.Folders)
@@ -234,7 +242,7 @@ private fun BoxScope.ViewerStatus(state: ViewerChromeState, onAction: (ViewerAct
         state.status.takeIf { it.isNotBlank() }
     ).joinToString(" · ")
     if (message.isEmpty() && !state.retry && !state.disconnected) return
-    Surface(Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(12.dp),
+    Surface(Modifier.align(Alignment.TopCenter).padding(horizontal = 68.dp, vertical = 12.dp),
         shape = MaterialTheme.shapes.medium, tonalElevation = 4.dp) {
         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(message, Modifier.weight(1f, fill = false).padding(vertical = 8.dp)
@@ -326,7 +334,7 @@ private val symbols = mapOf(
 )
 
 @Composable
-private fun KeyboardDock(focused: Boolean, onAction: (ViewerAction) -> Unit) {
+private fun KeyboardDock(focused: Boolean, onAction: (ViewerAction) -> Unit, usable: WindowInsets) {
     var ctrl by remember { mutableStateOf(false) }
     val send by rememberUpdatedState(onAction)
     DisposableEffect(focused) {
@@ -354,7 +362,7 @@ private fun KeyboardDock(focused: Boolean, onAction: (ViewerAction) -> Unit) {
     }
     Surface(tonalElevation = 3.dp) {
         Row(Modifier.fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+            .windowInsetsPadding(usable.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
             Box(Modifier.weight(1f)) {
                 Row(Modifier.horizontalScroll(scroll)) {
                     when (page) {

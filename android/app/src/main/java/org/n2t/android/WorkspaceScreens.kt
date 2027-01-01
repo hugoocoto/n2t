@@ -169,58 +169,42 @@ internal fun WorkspaceScreen(
         WorkspacePage.Tabs, WorkspacePage.Hub -> Modifier.pageEntrance()
     }
     val overview = page == WorkspacePage.Overview
-    val showNewTerminal = overview && canCreate
     Surface(modifier.fillMaxSize()) {
-        val safeArea = Modifier.fillMaxSize().safeDrawingPadding().imePadding().clipToBounds()
-            .then(entrance).padding(horizontal = 16.dp)
-        Column(safeArea) {
+        Column(Modifier.fillMaxSize().usableScreenPadding().imePadding().clipToBounds()
+            .then(entrance).padding(horizontal = 16.dp)) {
             PanelTitle(page.title, ::dismiss)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(search, { search = it }, Modifier.weight(1f), singleLine = true,
-                    label = { Text("Search sessions and groups") },
-                    trailingIcon = {
-                        if (search.isNotEmpty()) IconButton({ search = "" }) {
-                            Icon(painterResource(R.drawable.ic_close), "Clear search")
-                        }
-                    })
-                if (!overview) {
-                    IconButton({ create = true }) { Icon(painterResource(R.drawable.ic_add), "Quick create") }
-                }
-            }
+            WorkspaceSearch(search) { search = it }
             if (sections.isEmpty()) {
                 Text(if (query.isBlank()) "No sessions" else "No matching sessions",
                     Modifier.padding(vertical = 24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            val columns = if (overview) GridCells.Adaptive(156.dp) else GridCells.Fixed(1)
-            LazyVerticalGrid(columns,
-                contentPadding = PaddingValues(top = 12.dp, bottom = if (showNewTerminal) 84.dp else 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(if (overview) 12.dp else 0.dp)) {
-                for ((section, entries) in sections) {
-                    val collapsible = page == WorkspacePage.Tree && query.isEmpty() && entries.isNotEmpty()
-                    val hidden = collapsible && collapsed[section] == true
-                    item(key = "section:${section.local}:${section.title}", span = { GridItemSpan(maxLineSpan) }) {
-                        SectionHeader(section, entries.size, collapsible, hidden) {
-                            collapsed[section] = !hidden
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                val columns = if (overview) GridCells.Adaptive(156.dp) else GridCells.Fixed(1)
+                LazyVerticalGrid(columns,
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 80.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (overview) 12.dp else 0.dp)) {
+                    for ((section, entries) in sections) {
+                        val collapsible = page == WorkspacePage.Tree && query.isEmpty() && entries.isNotEmpty()
+                        val hidden = collapsible && collapsed[section] == true
+                        item(key = "section:${section.local}:${section.title}", span = { GridItemSpan(maxLineSpan) }) {
+                            SectionHeader(section, entries.size, collapsible, hidden) {
+                                collapsed[section] = !hidden
+                            }
                         }
-                    }
-                    if (hidden) continue
-                    items(entries, key = { it.key }) { row ->
-                        SessionCard(row, overview, thumbnails, motion, { selected = row.key }) {
-                            if (it.needsPrompt) {
-                                selected = row.key
-                                prompt = it
-                            } else onAction(WorkspaceAction.Session(row, it))
+                        if (hidden) continue
+                        items(entries, key = { it.key }) { row ->
+                            SessionCard(row, overview, thumbnails, motion, { selected = row.key }) {
+                                if (it.needsPrompt) {
+                                    selected = row.key
+                                    prompt = it
+                                } else onAction(WorkspaceAction.Session(row, it))
+                            }
                         }
                     }
                 }
-            }
-        }
-        if (showNewTerminal) {
-            Box(safeArea.padding(bottom = 16.dp), contentAlignment = Alignment.BottomEnd) {
-                FloatingActionButton(onClick = { onAction(ViewerCommand.NewTerminal) }) {
-                    Icon(painterResource(R.drawable.ic_add), "New Terminal")
-                }
+                FloatingAddButton(description = "Quick create", onClick = { create = true },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = 16.dp))
             }
         }
     }
@@ -255,6 +239,33 @@ internal fun WorkspaceScreen(
 }
 
 @Composable
+private fun WorkspaceSearch(search: String, onChange: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    OutlinedTextField(search, onChange,
+        Modifier.fillMaxWidth().semantics { contentDescription = "Search sessions and groups" },
+        singleLine = true,
+        placeholder = { Text("Search", maxLines = 1) },
+        leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) },
+        trailingIcon = {
+            Box(Modifier.size(48.dp)) {
+                if (search.isNotEmpty()) IconButton({ onChange("") }) {
+                    Icon(painterResource(R.drawable.ic_close), "Clear search")
+                }
+            }
+        },
+        shape = MaterialTheme.shapes.medium,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = colors.surfaceContainerHigh, unfocusedContainerColor = colors.surfaceContainerHigh,
+            focusedBorderColor = colors.onSurface, unfocusedBorderColor = colors.outline,
+            focusedTextColor = colors.onSurface, unfocusedTextColor = colors.onSurface,
+            cursorColor = colors.onSurface,
+            focusedLeadingIconColor = colors.onSurface, unfocusedLeadingIconColor = colors.onSurface,
+            focusedTrailingIconColor = colors.onSurface, unfocusedTrailingIconColor = colors.onSurface,
+            focusedPlaceholderColor = colors.onSurfaceVariant, unfocusedPlaceholderColor = colors.onSurfaceVariant
+        ))
+}
+
+@Composable
 private fun WorkspaceHub(modifier: Modifier, hostName: String, active: WorkspaceRow?, canCreate: Boolean,
                          onAction: (ViewerAction) -> Unit) {
     val send by rememberUpdatedState(onAction)
@@ -282,8 +293,8 @@ private fun WorkspaceHub(modifier: Modifier, hostName: String, active: Workspace
         }
     }) {
         val session = active?.title?.ifBlank { "Unnamed session" }
-        Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.fillMaxSize().usableScreenPadding().imePadding().verticalScroll(rememberScrollState())
+            .padding(16.dp), verticalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.padding(bottom = 24.dp)) {
                 PanelTitle(WorkspacePage.Hub.title, ::dismiss)
                 if (hostName.isNotBlank()) Text(hostName, style = MaterialTheme.typography.labelSmall,
@@ -465,7 +476,7 @@ private fun SessionMenu(row: WorkspaceRow, groups: List<String>, dismiss: () -> 
     var grouping by remember { mutableStateOf(false) }
     Dialog(dismiss) {
         Surface(shape = MaterialTheme.shapes.extraLarge) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 20.dp)) {
                 PanelTitle(if (grouping) "Local group" else row.title.ifBlank { "Unnamed session" }, dismiss)
                 if (grouping) {
                     for (group in groups) {
@@ -504,7 +515,7 @@ internal fun QuickCreate(onDismiss: () -> Unit, onAction: (ViewerAction) -> Unit
         picking = false
     }
     if (picking) {
-        Column(Modifier.padding(20.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 20.dp)) {
             PanelTitle("New terminal in folder", onDismiss)
             if (folders.isEmpty()) Text("No folders available on this host")
             LazyVerticalGrid(GridCells.Fixed(1)) {
@@ -519,7 +530,7 @@ internal fun QuickCreate(onDismiss: () -> Unit, onAction: (ViewerAction) -> Unit
         }
         return
     }
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 20.dp)) {
         PanelTitle(if (local) "New local group" else "Quick create", onDismiss)
         if (local) {
             GroupForm(groups) { onAction(WorkspaceAction.LocalGroup(it)) }
