@@ -11,15 +11,18 @@ fn dial_arguments() -> Result<()> {
     let parse = |args: &[&str]| Dial::parse(args.iter().map(|s| s.to_string()));
     let dial = parse(&[&text])?;
     assert_eq!(dial.remote.id, id);
-    assert_eq!(dial.lan, None);
+    assert!(dial.lan.is_empty());
     assert_eq!(dial.lan_timeout, Duration::from_millis(250));
     assert_eq!(dial.selector, None);
     let dial = parse(&[&text, "--lan-timeout-ms", "42", "--lan", "desk.local:22"])?;
-    assert_eq!(dial.lan, Some(("desk.local".into(), 22)));
+    assert_eq!(dial.lan, [("desk.local".into(), 22)]);
     assert_eq!(dial.lan_timeout, Duration::from_millis(42));
     parse(&[&text, "--lan", "[::1]:22"])?;
-    let scoped = parse(&[&text, "--lan", "[fe80::1%eth0]:22"])?;
-    assert_eq!(scoped.lan, Some(("fe80::1%eth0".into(), 22)));
+    let scoped = parse(&[&text, "--lan", "[fe80::1%eth0]:22", "--lan", "desk:2222"])?;
+    assert_eq!(
+        scoped.lan,
+        [("fe80::1%eth0".into(), 22), ("desk".into(), 2222)]
+    );
     let hex = "ab".repeat(32);
     let enroll = parse(&[&text, "--enroll-selector", &hex])?;
     assert_eq!(enroll.selector, Some([0xab; 32]));
@@ -63,19 +66,27 @@ fn dial_arguments() -> Result<()> {
         assert!(parse(&[&text, flag]).is_err());
     }
     assert!(parse(&[&text, "--token", &hex]).is_err());
-    assert!(parse(&[&text, "--lan", "a:1", "--lan", "b:2"]).is_err());
+    assert!(parse(&[&text, "--lan", "a:1", "--lan", "b:0"]).is_err());
+    assert!(parse(&[&text, "--lan-timeout-ms", "1", "--lan-timeout-ms", "2"]).is_err());
     assert!(parse(&[&text, "--enroll-selector", &hex, "--lan", "host:22"]).is_err());
     Ok(())
 }
 
 #[tokio::test]
-async fn dial_lan_first_and_remote_eof() -> Result<()> {
+async fn dial_first_reachable_lan_and_remote_eof() -> Result<()> {
+    let refused = TcpSocket::new_v4()?;
+    refused.bind("127.0.0.1:0".parse()?)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let unused = TcpListener::bind("127.0.0.1:0").await?;
     let dial = Dial::parse(
         [
             SecretKey::generate().public().to_z32(),
             "--lan".into(),
+            refused.local_addr()?.to_string(),
+            "--lan".into(),
             listener.local_addr()?.to_string(),
+            "--lan".into(),
+            unused.local_addr()?.to_string(),
         ]
         .into_iter(),
     )?;
@@ -99,6 +110,11 @@ async fn dial_lan_first_and_remote_eof() -> Result<()> {
         tokio::try_join!(run, exchange)
     })
     .await??;
+    assert!(
+        timeout(Duration::from_millis(20), unused.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -136,6 +152,49 @@ async fn request(listener: &UnixListener, routes: &Routes, command: &str) -> Res
 }
 
 #[tokio::test]
+async fn enrollment_conflict_revocation_and_expiry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let control = bind_control(&dir.path().join("iroh.sock"))?;
+    let first = dir.path().join("first.sock");
+    let second = dir.path().join("second.sock");
+    let _first = bind_control(&first)?;
+    let _second = bind_control(&second)?;
+    let server = transport::loopback().await?;
+    let routes = Routes::new(&server, "127.0.0.1:22".parse()?);
+    let a = "ab".repeat(32);
+    let b = "cd".repeat(32);
+    let register = format!("ENROLL {a} {} 120\n", first.display());
+    let other = format!("ENROLL {b} {} 120\n", second.display());
+    let revoke = format!("UNENROLL {a}\n");
+    assert_eq!(request(&control, &routes, &register).await?, "OK\n");
+    for rejected in [
+        other.clone(),
+        format!("ENROLL {a} {} 120\n", second.display()),
+        format!("UNENROLL {b}\n"),
+        format!("UNENROLL {a} extra\n"),
+        format!("UNENROLL {}\n", a.to_uppercase()),
+        "UNENROLL\n".into(),
+    ] {
+        assert_eq!(request(&control, &routes, &rejected).await?, "ERR\n");
+    }
+    assert!(routes.destination(&[0xcd; 32]).is_err());
+    let (path, _, slot) = routes.destination(&[0xab; 32])?;
+    assert_eq!(path, first);
+    assert!(routes.destination(&[0xab; 32]).is_err());
+    drop(slot);
+    let _retry = routes.destination(&[0xab; 32])?;
+    assert_eq!(request(&control, &routes, &revoke).await?, "OK\n");
+    assert_eq!(request(&control, &routes, &other).await?, "OK\n");
+    assert_eq!(request(&control, &routes, &revoke).await?, "ERR\n");
+    assert!(routes.destination(&[0xab; 32]).is_err());
+    assert_eq!(routes.destination(&[0xcd; 32])?.0, second);
+    routes.enrollment.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+    assert_eq!(request(&control, &routes, &register).await?, "OK\n");
+    server.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn control_and_forwarding() -> Result<()> {
     timeout(Duration::from_secs(15), async {
         let dir = tempfile::tempdir()?;
@@ -153,11 +212,7 @@ async fn control_and_forwarding() -> Result<()> {
         let server = transport::loopback().await?;
         let client = transport::loopback().await?;
         let remote = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
-        let routes = Routes {
-            id: server.id().to_z32(),
-            ssh: local.local_addr()?,
-            enrollment: Mutex::new(None),
-        };
+        let routes = Routes::new(&server, local.local_addr()?);
         assert_eq!(
             request(&control, &routes, "ID\n").await?,
             format!("{} {}\n", routes.id, routes.ssh.port())
@@ -174,13 +229,25 @@ async fn control_and_forwarding() -> Result<()> {
         let register = format!("ENROLL {selector} {path} 120\n");
         assert_eq!(request(&control, &routes, &register).await?, "OK\n");
 
+        let busy = routes.handshakes.try_acquire_many(4)?;
+        let (handler, _peer) = tokio::join!(
+            async { routes.accept(server.accept().await.unwrap()).await },
+            client.connect(remote.clone(), transport::ENROLL)
+        );
+        assert!(handler.unwrap_err().is::<tokio::sync::TryAcquireError>());
+
         // A bound, non-listening port refuses TCP without a port reuse race.
         let refused = TcpSocket::new_v4()?;
         refused.bind("127.0.0.1:0".parse()?)?;
         for options in [
             vec![],
             vec!["--lan".to_owned(), refused.local_addr()?.to_string()],
-            vec!["--lan".into(), "[fe80::1%n2t-missing-interface]:22".into()],
+            vec![
+                "--lan".into(),
+                "[fe80::1%n2t-missing-interface]:22".into(),
+                "--lan".into(),
+                refused.local_addr()?.to_string(),
+            ],
         ] {
             let mut dial = Dial::parse(std::iter::once(routes.id.clone()).chain(options))?;
             dial.remote = dial.remote.with_ip_addr(server.bound_sockets()[0]);
@@ -195,7 +262,9 @@ async fn control_and_forwarding() -> Result<()> {
             let backend = async { respond(local.accept().await?.0).await };
             tokio::try_join!(handler, caller, backend)?;
         }
+        drop(busy);
 
+        let revoke = format!("UNENROLL {selector}\n");
         let mut dial =
             Dial::parse([routes.id.clone(), "--enroll-selector".into(), selector].into_iter())?;
         dial.remote = dial.remote.with_ip_addr(server.bound_sockets()[0]);
@@ -212,6 +281,8 @@ async fn control_and_forwarding() -> Result<()> {
             desktop.write_all(b"proof\n").await?;
             backend.read_exact(&mut bytes).await?;
             assert_eq!(&bytes, b"proof\n");
+            assert!(routes.destination(&[0xab; 32]).is_err());
+            assert_eq!(request(&control, &routes, &revoke).await?, "OK\n");
             backend.write_all(b"ok\n").await?;
             backend.shutdown().await?;
             let mut reply = Vec::new();
@@ -225,28 +296,41 @@ async fn control_and_forwarding() -> Result<()> {
             exchange
         )?;
 
-        for expired in [false, true] {
-            if expired {
-                routes.enrollment.lock().unwrap().as_mut().unwrap().expires = Instant::now();
-            }
-            let handler = async { routes.accept(server.accept().await.unwrap()).await };
-            let caller = async {
-                let conn = client.connect(remote.clone(), transport::ENROLL).await?;
-                let (mut send, _) = conn.open_bi().await?;
-                send.write_all(&[if expired { 0xab } else { 0 }; 32])
-                    .await?;
-                conn.closed().await;
-                Ok::<_, anyhow::Error>(())
-            };
-            let (result, sent) = tokio::join!(handler, caller);
-            sent?;
-            assert!(result.is_err());
-            assert!(
-                timeout(Duration::from_millis(20), enroll.accept())
-                    .await
-                    .is_err()
+        // A rejected dial with stdin at EOF must fail even if the request was ACKed.
+        let reject = async |selector| -> Result<()> {
+            let mut dial = loopback_dial(&server)?;
+            dial.selector = Some(selector);
+            let mut output = Vec::new();
+            let (handler, caller) = tokio::join!(
+                async { routes.accept(server.accept().await.unwrap()).await },
+                dial.run(io::empty(), &mut output, async { Ok(client.clone()) }),
             );
-        }
+            assert!(handler.is_err());
+            assert!(output.is_empty());
+            let error = format!("{:#}", caller.expect_err("rejection returned orderly EOF"));
+            assert!(
+                error.contains("closed by peer: enrollment rejected"),
+                "{error}"
+            );
+            Ok(())
+        };
+        let valid = [0xab; 32];
+        reject(valid).await?; // revoked
+        assert_eq!(request(&control, &routes, &register).await?, "OK\n");
+        reject([0; 32]).await?;
+        let busy = routes.destination(&valid)?;
+        reject(valid).await?;
+        drop(busy);
+        routes.enrollment.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+        reject(valid).await?;
+        assert!(
+            timeout(Duration::from_millis(20), enroll.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(request(&control, &routes, &register).await?, "OK\n");
+        drop(enroll);
+        reject(valid).await?; // backend connection refused
         client.close().await;
         server.close().await;
         Ok(())
@@ -273,11 +357,7 @@ fn loopback_dial(server: &Endpoint) -> Result<Dial> {
 }
 
 async fn accept_ssh(server: &Endpoint, backend: &TcpListener) -> Result<()> {
-    let routes = Routes {
-        id: server.id().to_z32(),
-        ssh: backend.local_addr()?,
-        enrollment: Mutex::new(None),
-    };
+    let routes = Routes::new(server, backend.local_addr()?);
     routes
         .accept(server.accept().await.context("SSH listener closed")?)
         .await

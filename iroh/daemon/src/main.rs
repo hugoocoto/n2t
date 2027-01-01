@@ -11,7 +11,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -20,6 +20,7 @@ use tokio::{
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpStream, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -124,6 +125,7 @@ struct Enrollment {
     selector: [u8; 32],
     path: PathBuf,
     expires: Instant,
+    slot: Arc<Semaphore>,
 }
 
 impl Enrollment {
@@ -144,6 +146,7 @@ impl Enrollment {
             selector,
             path,
             expires: Instant::now() + Duration::from_secs(ttl),
+            slot: Arc::new(Semaphore::new(1)),
         })
     }
 }
@@ -152,9 +155,47 @@ struct Routes {
     id: String,
     ssh: SocketAddr,
     enrollment: Mutex<Option<Enrollment>>,
+    handshakes: Semaphore,
 }
 
 impl Routes {
+    fn new(endpoint: &Endpoint, ssh: SocketAddr) -> Self {
+        Self {
+            id: endpoint.id().to_z32(),
+            ssh,
+            enrollment: Mutex::new(None),
+            handshakes: Semaphore::new(4),
+        }
+    }
+
+    fn active(&self) -> MutexGuard<'_, Option<Enrollment>> {
+        let mut route = self.enrollment.lock().unwrap();
+        if route.as_ref().is_some_and(|r| r.expires <= Instant::now()) {
+            *route = None;
+        }
+        route
+    }
+
+    fn update(&self, command: &str) -> Result<()> {
+        if let Some(hex) = command.strip_prefix("UNENROLL ") {
+            let selector = parse_selector(hex)?;
+            let mut active = self.active();
+            let route = active.as_ref().context("No active enrollment")?;
+            ensure!(
+                bool::from(route.selector.ct_eq(&selector)),
+                "Unknown enrollment"
+            );
+            // An accepted exchange may still need to deliver the final OK.
+            *active = None;
+        } else {
+            let route = Enrollment::parse(command)?;
+            let mut active = self.active();
+            ensure!(active.is_none(), "Enrollment already active");
+            *active = Some(route);
+        }
+        Ok(())
+    }
+
     async fn control(&self, mut socket: UnixStream) -> Result<()> {
         ensure!(socket.peer_cred()?.uid() == uid(), "Wrong control peer UID");
         let mut line = String::new();
@@ -163,35 +204,30 @@ impl Routes {
             .await?;
         let reply = match line.strip_suffix('\n') {
             Some("ID") => format!("{} {}\n", self.id, self.ssh.port()),
-            Some(command) if let Ok(route) = Enrollment::parse(command) => {
-                *self.enrollment.lock().unwrap() = Some(route);
-                "OK\n".into()
-            }
+            Some(command) if self.update(command).is_ok() => "OK\n".into(),
             _ => "ERR\n".into(),
         };
         socket.write_all(reply.as_bytes()).await?;
         Ok(())
     }
 
-    fn destination(&self, selector: &[u8; 32]) -> Result<(PathBuf, Instant)> {
-        let mut routes = self.enrollment.lock().unwrap();
-        if routes.as_ref().is_some_and(|r| r.expires <= Instant::now()) {
-            *routes = None;
-        }
-        let route = routes.as_ref().context("No active enrollment")?;
+    fn destination(&self, selector: &[u8; 32]) -> Result<(PathBuf, Instant, OwnedSemaphorePermit)> {
+        let active = self.active();
+        let route = active.as_ref().context("No active enrollment")?;
         ensure!(
             bool::from(route.selector.ct_eq(selector)),
             "Unknown enrollment"
         );
-        Ok((route.path.clone(), route.expires))
+        let slot = route.slot.clone().try_acquire_owned()?;
+        Ok((route.path.clone(), route.expires, slot))
     }
 
     async fn accept(&self, incoming: Incoming) -> Result<()> {
         let limit = Duration::from_secs(10);
         let conn = timeout(limit, incoming).await??;
-        let (mut send, mut recv) = timeout(limit, conn.accept_bi()).await??;
         match conn.alpn() {
             transport::SSH => {
+                let (mut send, recv) = timeout(limit, conn.accept_bi()).await??;
                 let tcp = timeout(limit, TcpStream::connect(self.ssh)).await??;
                 tcp.set_nodelay(true)?;
                 // A different service may have taken over the configured loopback port.
@@ -201,19 +237,30 @@ impl Routes {
                 transport::forward(tcp, send, recv).await
             }
             transport::ENROLL => {
-                let mut selector = [0; 32];
-                timeout(limit, recv.read_exact(&mut selector)).await??;
-                let (path, expires) = self.destination(&selector)?;
-                private_socket(&path)?;
-                tokio::time::timeout_at(expires.into(), async {
-                    let socket = UnixStream::connect(path).await?;
+                let reject = || conn.close(1u8.into(), b"enrollment rejected");
+                let handshake = self.handshakes.try_acquire().inspect_err(|_| reject())?;
+                let (send, mut recv) = timeout(limit, conn.accept_bi())
+                    .await
+                    .inspect_err(|_| reject())??;
+                // Close before dropping send, which would otherwise signal a successful EOF.
+                let (socket, expires, _slot) = async {
+                    let mut selector = [0; 32];
+                    timeout(limit, recv.read_exact(&mut selector)).await??;
+                    let (path, expires, slot) = self.destination(&selector)?;
+                    drop(handshake);
+                    private_socket(&path)?;
+                    let socket = tokio::time::timeout_at(expires.into(), UnixStream::connect(path))
+                        .await??;
                     ensure!(
                         socket.peer_cred()?.uid() == uid(),
                         "Wrong enrollment peer UID"
                     );
-                    transport::forward(socket, send, recv).await
-                })
-                .await?
+                    Ok::<_, anyhow::Error>((socket, expires, slot))
+                }
+                .await
+                .inspect_err(|_| reject())?;
+                tokio::time::timeout_at(expires.into(), transport::forward(socket, send, recv))
+                    .await?
             }
             _ => bail!("Unknown ALPN"),
         }
@@ -249,11 +296,7 @@ async fn serve(
     ssh: SocketAddr,
     state: &Path,
 ) -> Result<()> {
-    let routes = Arc::new(Routes {
-        id: endpoint.id().to_z32(),
-        ssh,
-        enrollment: Mutex::new(None),
-    });
+    let routes = Arc::new(Routes::new(endpoint, ssh));
     let mut term = signal(SignalKind::terminate())?;
     let mut tasks = JoinSet::new();
     let marker = NamedTempFile::new_in(state)?;
@@ -302,12 +345,12 @@ fn default_state() -> Result<PathBuf> {
 
 const USAGE: &str = "Usage: n2t-iroh serve [--ssh-addr 127.0.0.1:22] [--state-dir DIR]
        n2t-iroh id [--state-dir DIR]
-       n2t-iroh dial Z32 [--lan HOST:PORT] [--lan-timeout-ms 250]
+       n2t-iroh dial Z32 [--lan HOST:PORT]... [--lan-timeout-ms 250]
        n2t-iroh dial Z32 --enroll-selector HEX64";
 
 struct Dial {
     remote: EndpointAddr,
-    lan: Option<(String, u16)>,
+    lan: Vec<(String, u16)>,
     lan_timeout: Duration,
     selector: Option<[u8; 32]>,
 }
@@ -345,13 +388,13 @@ impl Dial {
         ensure!(text.len() == 52, "Invalid Iroh ID length");
         let id = EndpointId::from_z32(&text)?;
         ensure!(id.to_z32() == text, "Noncanonical Iroh ID");
-        let mut lan = None;
+        let mut lan = Vec::new();
         let mut millis = None;
         let mut selector = None;
         while let Some(flag) = args.next() {
             let value = args.next().context(USAGE)?;
             match flag.as_str() {
-                "--lan" if lan.is_none() => lan = Some(parse_lan(&value)?),
+                "--lan" => lan.push(parse_lan(&value)?),
                 "--lan-timeout-ms" if millis.is_none() => {
                     ensure!(value.bytes().all(|b| b.is_ascii_digit()), USAGE);
                     let ms = value.parse::<u64>()?;
@@ -365,7 +408,7 @@ impl Dial {
             }
         }
         ensure!(
-            selector.is_none() || (lan.is_none() && millis.is_none()),
+            selector.is_none() || (lan.is_empty() && millis.is_none()),
             USAGE
         );
         Ok(Self {
@@ -382,9 +425,10 @@ impl Dial {
         output: impl AsyncWrite + Unpin,
         endpoint: impl Future<Output = Result<Endpoint>>,
     ) -> Result<()> {
-        if let Some(lan) = self.lan
-            && let Ok(Ok(mut tcp)) = timeout(self.lan_timeout, TcpStream::connect(lan)).await
-        {
+        for lan in self.lan {
+            let Ok(Ok(mut tcp)) = timeout(self.lan_timeout, TcpStream::connect(lan)).await else {
+                continue;
+            };
             tcp.set_nodelay(true)?;
             let (recv, send) = tcp.split();
             return relay(input, output, recv, send).await;

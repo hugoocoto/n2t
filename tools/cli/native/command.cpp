@@ -476,7 +476,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             else
                 throw runtime_error("unrecognized argument: " + a);
         } else if (op.empty()) {
-            op = a;
+            op = a == "ls" && flags.isMember("host") ? "list" : a;
             if (!has(targeted, op) && !has(automated, op) &&
                 !has({"list", "server", "shutdown", "picker", "gui", "connect", "plugins", "config",
                       "version", "capabilities"}, op)) {
@@ -807,16 +807,21 @@ int Options::execute(Call call, string host, string inherited, const J &cfg, Vie
     viewer_env(cfg);
     return view(call, result, host, prefix, ro);
 }
-static void connect_app(Args args)
+struct SshLogin;
+std::shared_ptr<SshLogin> ssh_login(const Args &);
+int connect_ssh_app(const string &, const Args &);
+
+static int connect_app(Args args)
 {
     if (args.front() != "--connect")
         args.insert(args.begin() + 1, args.front().substr(10));
     if (args.size() < 3 || !has({"term", "wl"}, args[2]))
         throw runtime_error("usage: n2t --connect HOST|URI {term [OPTIONS],wl -- COMMAND}");
+    string host;
     auto &uri = args[1];
     auto separator = uri.find("://");
     if (separator == string::npos || uri.rfind("ssh://", 0) == 0) {
-        auto host = separator == string::npos ? uri : uri.substr(6, uri.find('/', 6) - 6);
+        host = separator == string::npos ? uri : uri.substr(6, uri.find('/', 6) - 6);
         if (host.find('@') != string::npos)
             login_destination(host + "\n");
         else if (!valid_host(host))
@@ -839,6 +844,8 @@ static void connect_app(Args args)
                 break;
             if (args[i] == "--session")
                 ++i;
+            else if (has({"--json", "--help", "-h"}, args[i]))
+                host.clear();
             else if (has({"--connect", "--host"}, args[i].substr(0, args[i].find('='))))
                 throw runtime_error("conflicting destination: " + args[i]);
         }
@@ -846,6 +853,11 @@ static void connect_app(Args args)
     args[2] = uri;
     args[1] = "--connect";
     args[0] = path;
+    if (!host.empty()) {
+        int status = connect_ssh_app(host, args);
+        if (status >= 0)
+            return status;
+    }
     vector<char *> argv;
     for (auto &arg : args)
         argv.push_back(arg.data());
@@ -1083,7 +1095,7 @@ try {
         return data.size() <= limit && (std::cout << data << std::flush) ? 0 : 1;
     }
     if (!argv.empty() && (argv[0] == "--connect" || argv[0].rfind("--connect=", 0) == 0))
-        connect_app(std::move(argv));
+        return connect_app(std::move(argv));
     if (argv == Args{"_rpc"}) {
         J result;
         try {
@@ -1114,6 +1126,7 @@ try {
         }
         throw runtime_error("failed to write RPC reply");
     }
+    auto login = ssh_login(argv);
     Options opts(argv);
     if (opts.flags.isMember("help")) {
         help(opts.app, opts.op, opts.rows);

@@ -11,6 +11,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -580,10 +581,11 @@ static int fake_ssh(int argc, char **argv)
                 CHECK(!chmod(argv[6], 0660));
             return strncmp(argv[4], "ControlPath=", 12) || strcmp(argv[4] + 12, saved);
         }
-        CHECK(argc == 11 && !strcmp(argv[1], "-T") && !strcmp(argv[4], "-o"));
+        CHECK(argc == 12 && !strcmp(argv[1], "-T") && !strcmp(argv[4], "-o"));
         CHECK(!strncmp(argv[5], "ControlPath=", 12) && !strcmp(argv[5] + 12, saved));
-        CHECK(!strcmp(argv[6], "-F") && !strcmp(argv[7], getenv("N2T_TEST_CONFIG")));
-        CHECK(!strcmp(argv[8], "--") && !strcmp(argv[9], "test.invalid"));
+        CHECK(!strcmp(argv[6], "-oStrictHostKeyChecking=yes"));
+        CHECK(!strcmp(argv[7], "-F") && !strcmp(argv[8], getenv("N2T_TEST_CONFIG")));
+        CHECK(!strcmp(argv[9], "--") && !strcmp(argv[10], "test.invalid"));
         return write(1, "ok", 2) != 2;
     }
     const char *scenario = getenv("N2T_TEST_MASTER");
@@ -602,9 +604,10 @@ static int fake_ssh(int argc, char **argv)
                 !strcmp(scenario, "configured") || !strcmp(scenario, "query-failed")) {
                 CHECK(argc == 7 && !strcmp(argv[4], "--"));
             } else if (!strcmp(scenario, "supplied")) {
-                CHECK(argc == 11 && !strcmp(argv[4], "-S") && !strcmp(argv[5], "existing"));
-                CHECK(!strcmp(argv[6], "-oStrictHostKeyChecking=yes"));
-                CHECK(!strcmp(argv[7], "-oUpdateHostKeys=no"));
+                CHECK(argc == 12 && !strcmp(argv[4], "-S") && !strcmp(argv[5], "existing"));
+                CHECK(!strcmp(argv[6], "-oControlMaster=no"));
+                CHECK(!strcmp(argv[7], "-oStrictHostKeyChecking=yes"));
+                CHECK(!strcmp(argv[8], "-oUpdateHostKeys=no"));
             } else {
                 CHECK(argc == 9 && !strcmp(argv[4], "-o") && !strcmp(argv[5], option));
             }
@@ -816,14 +819,18 @@ static void test_ssh_master(const char *runtime)
     int size = snprintf(overlong, sizeof overlong, "%s/./././././././././././././././.", runtime);
     CHECK(size > 0 && (size_t)size < sizeof overlong);
     const char *cases[][2] = {
-        {"password", "GCBIT"}, {"key", "GCBT"}, {"live", "GCT"}, {"denied", "GCBI"},
+        {"no-ctty", "GCB"}, {"password", "GCBIT"}, {"key", "GCBT"}, {"live", "GCT"}, {"denied", "GCBI"},
         {"configured", "GT"}, {"query-failed", "GT"},
         {"batch", "GT"}, {"disabled", "T"}, {"redirected", "T"}, {"overlong", "GCBIT"},
-        {"overlong-tmp", "GCBIT"}, {"supplied", "T"}
+        {"overlong-tmp", "GCBIT"}, {"supplied", "T"}, {"other-host", "GCB"}
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
         const char *scenario = cases[i][0];
-        const char *host = !strcmp(scenario, "key") ? "user@box" :
+        if (!strcmp(scenario, "password")) {
+            CHECK(setsid() >= 0 && !ioctl(tty, TIOCSCTTY, 0));
+            CHECK(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+        }
+        const char *host = !strcmp(scenario, "key") || !strcmp(scenario, "other-host") ? "user@box" :
                            !strcmp(scenario, "live") ? "user@box2" : "test.invalid";
         CHECK(!setenv("N2T_TEST_HOST", host, 1));
         CHECK(!setenv("N2T_TEST_MASTER", scenario, 1));
@@ -842,7 +849,8 @@ static void test_ssh_master(const char *runtime)
         n2t_transport *t = n2t_transport_ssh_spawn(host, "remote cmd");
         int error = errno;
         CHECK(dup2(saved, 2) == 2);
-        if (!strcmp(scenario, "denied")) {
+        if (!strcmp(scenario, "denied") || !strcmp(scenario, "no-ctty") ||
+            !strcmp(scenario, "other-host")) {
             CHECK(!t && error == EACCES);
         } else {
             CHECK(t);

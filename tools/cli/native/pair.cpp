@@ -185,13 +185,23 @@ string ensure_iroh_daemon(int ssh_port)
         Process daemon({iroh_program(), "serve", "--ssh-addr", "127.0.0.1:" + to_string(ssh_port)});
         daemon.daemon = true;
         daemon.dup_fds.emplace_back(sink, STDERR_FILENO);
-        auto pid = daemon.spawn();
+        PendingViewer starter;
+        starter.pid = daemon.spawn();
         while (now() < end) {
             usleep(50000);
             reply = iroh_request(dir, "ID", end);
-            bool done = waitpid(pid, nullptr, WNOHANG) == pid;
-            if (done || !reply.empty())
-                return local_id(reply, ssh_port);
+            // A competing starter may hold the runtime lock before its socket is ready.
+            if (starter.pid) {
+                auto result = waitpid(starter.pid, nullptr, WNOHANG);
+                if (result > 0 || (result < 0 && errno == ECHILD))
+                    starter.pid = 0;
+            }
+            if (!reply.empty()) {
+                auto id = local_id(reply, ssh_port);
+                if (!id.empty())
+                    starter.pid = 0;
+                return id;
+            }
         }
     } catch (const runtime_error &) {
         // Direct SSH pairing also works without the optional executable.
@@ -758,7 +768,7 @@ string enroll_selector(const unsigned char *token)
 
 struct PairEnrollServer {
     Fd listener, unix_listener, client;
-    string socket_path;
+    string socket_path, iroh_dir, selector;
     in_addr primary{}, alternate{};
     fs::path path;
     unsigned char token[crypto_auth_hmacsha256_KEYBYTES]{};
@@ -770,6 +780,8 @@ struct PairEnrollServer {
     {
         sodium_memzero(token, sizeof token);
         close_local();
+        if (!iroh_dir.empty())
+            iroh_request(iroh_dir, "UNENROLL " + selector);
     }
 
     void close_local()
@@ -791,8 +803,14 @@ struct PairEnrollServer {
             socket_path = std::move(name);
             check(n2t_configure_fd(unix_listener, true));
 
-            if (iroh_request(dir, string("ENROLL ") + enroll_selector(token) + " " + socket_path + " 120") == "OK\n")
+            selector = enroll_selector(token);
+            auto reply = iroh_request(dir, "ENROLL " + selector + " " + socket_path + " 120");
+            if (reply == "OK\n") {
+                iroh_dir = dir;
                 return;
+            }
+            if (reply.empty()) // Registration may have succeeded before the reply was lost.
+                iroh_request(dir, "UNENROLL " + selector);
         } catch (const runtime_error &) {
             // Keep direct enrollment available if the optional helper fails.
         }
@@ -1225,9 +1243,8 @@ void write_private(const fs::path &path, const string &data)
     }
 }
 
-void save_host(const fs::path &dir, const Import &pair, const string &encoded)
+J preflight_host(const fs::path &dir, const Import &pair)
 {
-    const auto &c = pair.card;
     auto file = dir / "hosts.json";
     bool existing = private_file(file);
     bool known_exists = private_file(dir / "known_hosts");
@@ -1239,8 +1256,14 @@ void save_host(const fs::path &dir, const Import &pair, const string &encoded)
         throw runtime_error("invalid pairing file");
     for (auto &name : hosts.getMemberNames())
         if (!strcasecmp(name.c_str(), pair.name.c_str()) &&
-            (name != pair.name || hosts[name]["hostkey"] != c.fingerprint))
+            (name != pair.name || hosts[name]["hostkey"] != pair.card.fingerprint))
             throw runtime_error("pairing name already used, choose another --name");
+    return hosts;
+}
+
+void save_host(const fs::path &dir, J &hosts, const Import &pair, const string &encoded)
+{
+    const auto &c = pair.card;
     hosts[pair.name] = obj({{"host", c.host}, {"alt", c.alt}, {"user", c.user}, {"port", c.port},
                             {"iroh", c.iroh}, {"hostkey", c.fingerprint}, {"key", encoded}});
     string config, known;
@@ -1262,10 +1285,10 @@ void save_host(const fs::path &dir, const Import &pair, const string &encoded)
             throw runtime_error("invalid saved SSH host key");
         const string key_alias = "n2t-" + name;
         known += key_alias + " ssh-ed25519 " + key + "\n";
-        string host = card.host;
-        if (auto pos = host.find('%'); pos != string::npos)
-            host.insert(pos, "%");
-        config += "Host " + name + "\n    HostName " + (host.empty() ? card.iroh : host) +
+        for (auto *host : {&card.host, &card.alt})
+            if (auto pos = host->find('%'); pos != string::npos)
+                host->insert(pos, "%");
+        config += "Host " + name + "\n    HostName " + (card.host.empty() ? card.iroh : card.host) +
                   "\n    Port " + to_string(card.port) + "\n    User " + card.user +
                   "\n    HostKeyAlias " + key_alias +
                   "\n    IdentityFile \"" + dir.string() + "/id_ed25519\"\n    IdentitiesOnly yes"
@@ -1273,16 +1296,17 @@ void save_host(const fs::path &dir, const Import &pair, const string &encoded)
                   "\n    GlobalKnownHostsFile none\n    StrictHostKeyChecking yes\n    UpdateHostKeys no\n";
         if (!card.iroh.empty()) {
             config += "    ProxyCommand " + iroh_proxy(card.iroh);
-            if (!host.empty())
-                config += " --lan " + (host.find(':') == string::npos ? host : "'[" + host + "]'") +
-                          ":" + to_string(card.port);
+            for (const auto &host : {card.host, card.alt})
+                if (!host.empty())
+                    config += " --lan " + (host.find(':') == string::npos ? host : "'[" + host + "]'") +
+                              ":" + to_string(card.port);
             config += "\n";
         }
     }
     string json = dump(hosts) + "\n";
     if (json.size() > limit)
         throw runtime_error("pairing file too large");
-    write_private(file, json);
+    write_private(dir / "hosts.json", json);
     write_private(dir / "known_hosts", known);
     write_private(dir / "ssh_config", config);
 }
@@ -1322,9 +1346,10 @@ int import_pair(const Args &args)
         throw runtime_error("unsafe pairing directory");
     // The daemon locks its runtime directory, which may coincide with the config directory.
     private_file(dir / "pair.lock");
+    // Keep the alias reserved through remote authorization and the local save.
     auto lock = lock_file(dir / "pair.lock");
+    auto hosts = preflight_host(dir, pair);
     string key = desktop_key(dir);
-    check(flock(lock, LOCK_UN));
 
     auto &c = pair.card;
     Args routes;
@@ -1350,8 +1375,7 @@ int import_pair(const Args &args)
             continue;
         if (!host.empty() && host == c.alt)
             std::swap(c.host, c.alt);
-        check(flock(lock, LOCK_EX));
-        save_host(dir, pair, encoded);
+        save_host(dir, hosts, pair, encoded);
         std::cout << "Paired! Connect with n2t --host " << pair.name << "\n";
         return 0;
     }

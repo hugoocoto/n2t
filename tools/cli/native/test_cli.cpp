@@ -12,6 +12,8 @@ extern "C" {
 #include <sstream>
 #include <memory>
 #include <sys/file.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <tuple>
 
 using namespace cli;
@@ -933,12 +935,99 @@ int failed_term(Args args)
     return 1;
 }
 
+// Model OpenSSH's separate client log, controlling terminal and multiplexed channels.
+int tty_ssh(const Args &args, const string &scenario)
+{
+    REQUIRE(!getenv("N2T_SSH_ATTEMPT_FD"));
+    auto option = [&](string key) {
+        auto i = std::find(args.begin(), args.end(), key);
+        return i != args.end() && ++i != args.end() ? *i : "";
+    };
+    auto record = [](char step) { std::ofstream(env("HOME") + "/steps", std::ios::app) << step; };
+    if (has(args, "-G")) {
+        record('G');
+        std::cout << "userknownhostsfile none\nstricthostkeychecking ask\n";
+        if (scenario == "config-batch")
+            std::cout << "batchmode yes\n";
+        return 0;
+    }
+    REQUIRE(option("--") == "me@dev");
+    if (has(args, "-F"))
+        REQUIRE(has(args, "-oStrictHostKeyChecking=yes"));
+    if (has(args, "BatchMode=no")) {
+        record('I');
+        REQUIRE(has(args, "-M") && has(args, "-N") && has(args, "ControlPersist=no"));
+        REQUIRE(env("SSH_ASKPASS_REQUIRE") == "never" && tcgetpgrp(0) == getpgrp());
+        auto path = fs::path(option("-S"));
+        REQUIRE(fs::status(path.parent_path()).permissions() == fs::perms::owner_all);
+        if (scenario == "unknown") {
+            REQUIRE(has(args, "StrictHostKeyChecking=ask"));
+            std::cerr << "Trust fixture? ";
+            string answer;
+            REQUIRE(std::getline(std::cin, answer) && answer == "yes");
+        }
+        termios original{};
+        check(tcgetattr(0, &original));
+        auto hidden = original;
+        hidden.c_lflag &= ~ECHO;
+        check(tcsetattr(0, TCSANOW, &hidden));
+        for (int attempt = 0;; ++attempt) {
+            std::cerr << (scenario == "encrypted" ? "Passphrase: " : "Password: ");
+            string answer;
+            REQUIRE(std::getline(std::cin, answer));
+            if (answer == "fixture-response")
+                break;
+            REQUIRE(!attempt);
+        }
+        check(tcsetattr(0, TCSANOW, &original));
+        if (scenario == "repaired")
+            std::ofstream(env("HOME") + "/n2t/known_hosts") << "new pin\n";
+        Fd socket(listen_on(path, SOCK_STREAM));
+        for (;;)
+            pause();
+    }
+    REQUIRE(has(args, "BatchMode=yes"));
+    if (!env("N2T_SSH_CONTROL_PATH").empty() && scenario != "inherited") {
+        REQUIRE(option("-S") == env("N2T_SSH_CONTROL_PATH") && fs::is_socket(option("-S")));
+        REQUIRE(env("N2T_SSH_CONTROL_HOST") == "me@dev" && getenv("N2T_SSH_CONTROL_POLICY"));
+        REQUIRE(has(args, "-oControlMaster=no") && has(args, "-oStrictHostKeyChecking=yes"));
+        REQUIRE(env("N2T_SSH_CONTROL_POLICY").empty() == option("-F").empty());
+        record(args.back() == "n2t bridge" ? 'T' : 'R');
+        return -1;
+    }
+    record(args.back() == "n2t bridge" ? 'T' : 'B');
+    if (scenario == "key" || scenario == "missing-tmp")
+        return -1;
+    string message = "me@dev: Permission denied (publickey,password).\n";
+    if (scenario == "changed")
+        message = "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.\n";
+    if (scenario == "revoked")
+        message = "WARNING: REVOKED HOST KEY DETECTED!\n" + message;
+    if (scenario == "unknown" || scenario == "pinned")
+        message = "Host key verification failed.\n";
+    if (scenario == "offline")
+        message = "Connection refused\n";
+    if (scenario == "remote-exit" || option("-E").empty())
+        std::cerr << message;
+    else
+        std::ofstream(option("-E")) << message;
+    if (scenario == "started")
+        std::cout << "bridge output\n" << std::flush;
+    return scenario == "other-status" ? 1 : 255;
+}
+
 // Both RPC and the binary bridge use the staged programs.
 int ssh(Args args)
 {
-    REQUIRE(args.size() == 6);
-    REQUIRE(Args(args.begin(), args.begin() + 5) ==
-            Args({"-T", "-o", "BatchMode=yes", "--", "me@dev"}));
+    if (auto scenario = env("TEST_TTY"); !scenario.empty()) {
+        int status = tty_ssh(args, scenario);
+        if (status >= 0)
+            return status;
+    } else {
+        REQUIRE(args.size() == 6);
+        REQUIRE(Args(args.begin(), args.begin() + 5) ==
+                Args({"-T", "-o", "BatchMode=yes", "--", "me@dev"}));
+    }
     for (auto key : {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"})
         set(key, env("REMOTE"));
     set("XDG_STATE_HOME", env("REMOTE") + "/state");
@@ -1746,6 +1835,11 @@ int gui(Args args)
     REQUIRE(host == "me@dev" && args.size() >= 2 && args[0] == "--connect" &&
             args[1].rfind("ssh://" + host + "/n2t _view ", 0) == 0);
     if (args.size() == 2) {
+        if (!env("TEST_TTY").empty()) {
+            REQUIRE(env("N2T_SSH_CONTROL_HOST") == host && fs::is_socket(env("N2T_SSH_CONTROL_PATH")));
+            REQUIRE(getenv("N2T_SSH_CONTROL_POLICY"));
+            std::ofstream(env("HOME") + "/steps", std::ios::app) << 'V';
+        }
         REQUIRE(!env("N2T_TAB_FD").empty());
         return 0;
     }
@@ -1786,6 +1880,111 @@ int gui(Args args)
     std::ofstream(env("N2T_CLOSE_FILE")) << "close";
     return 0;
 }
+void ssh_prompts(const fs::path &root)
+{
+    auto bin = root / "bin";
+    fs::create_symlink(binary.parent_path() / "n2t-term", bin / "n2t-term");
+    auto run = [&](string scenario, string steps, bool success, Args command = {"--host", "me@dev", "ls"}) {
+        fs::remove(root / "steps");
+        if (scenario == "json")
+            command.push_back("--json");
+        command.insert(command.begin(), bin / "n2t");
+        Fd master(check(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)));
+        check(grantpt(master));
+        check(unlockpt(master));
+        Fd tty(check(open(ptsname(master), O_RDWR | O_NOCTTY | O_CLOEXEC)));
+        pid_t pid = check(fork());
+        if (!pid) {
+            if (setsid() < 0 || ioctl(tty, TIOCSCTTY, 0) < 0 || dup2(tty, 0) || dup2(tty, 1) != 1 ||
+                dup2(tty, 2) != 2 || chdir(root.c_str()))
+                _exit(125);
+            if (scenario == "redirected" && !freopen("/dev/null", "r", stdin))
+                _exit(125);
+            set("PATH", bin.string() + ":/usr/bin:/bin");
+            set("REMOTE", root / "remote");
+            set("TEST_TTY", scenario);
+            set("TMPDIR", scenario == "missing-tmp" ? root / "missing" : root);
+            set("N2T_SSH_BATCH", scenario == "batch" ? "1" : "0");
+            set("N2T_SSH_AUTO", scenario == "disabled" ? "0" : "1");
+            set("SSH_ASKPASS_REQUIRE", "force");
+            if (scenario == "inherited")
+                set("N2T_SSH_CONTROL_PATH", "existing");
+            vector<char *> argv;
+            for (auto &arg : command)
+                argv.push_back(arg.data());
+            argv.push_back(nullptr);
+            execv(argv[0], argv.data());
+            _exit(126);
+        }
+        string output;
+        int prompts = 0;
+        double end = now() + 15;
+        while (!exited(pid) && now() < end) {
+            if (!readable(master, 50))
+                continue;
+            char buf[4096];
+            output.append(buf, check(read(master, buf, sizeof buf)));
+            string answer;
+            if (output.find("Trust fixture? ") != string::npos)
+                answer = "yes\n";
+            if (output.find("Password: ") != string::npos || output.find("Passphrase: ") != string::npos) {
+                ++prompts;
+                answer = scenario == "cancel" ? "\003" :
+                         scenario == "retry" && prompts == 1 ? "wrong\n" : "fixture-response\n";
+            }
+            if (!answer.empty()) {
+                REQUIRE(output.find("fixture-response") == string::npos);
+                REQUIRE(write(master, answer.data(), answer.size()) == ssize_t(answer.size()));
+                output.clear();
+            }
+        }
+        if (!exited(pid))
+            kill(-pid, SIGKILL);
+        int status = wait_child(pid);
+        if (status != (success ? 0 : 1) || config_text(root / "steps") != steps)
+            throw runtime_error("SSH PTY scenario failed: " + scenario + " status " + to_string(status) +
+                                " steps " + config_text(root / "steps"));
+        REQUIRE(prompts == (scenario == "retry" ? 2 : int(steps.find('I') != string::npos)));
+        REQUIRE(output.find("fixture-response") == string::npos);
+        if (scenario == "offline")
+            REQUIRE(output.find("Connection refused") != string::npos);
+        termios restored{};
+        REQUIRE(!tcgetattr(tty, &restored) && (restored.c_lflag & ECHO));
+        for (auto &entry : fs::directory_iterator(root))
+            REQUIRE(entry.path().filename().string().rfind("n2t-connect-", 0) != 0);
+    };
+    run("key", "B", true);
+    for (auto name : {"json", "batch", "disabled", "redirected", "inherited", "changed", "offline",
+                      "remote-exit"})
+        run(name, "B", false);
+    run("config-batch", "BG", false);
+    run("retry", "BGIR", true);
+    run("unknown", "BGIR", true);
+    run("cancel", "BGI", false);
+    run("encrypted", "BGIRVR", true, {"--host", "me@dev", "picker", "--running"});
+    Args term{"--connect", "me@dev", "term", "--session", "tty-test", "--", "/bin/true"};
+    run("key", "T", true, term);
+    run("missing-tmp", "T", true, term);
+    for (auto name : {"remote-exit", "started", "other-status", "changed", "revoked", "offline"})
+        run(name, "T", false, term);
+    run("password", "TGIT", true, term);
+    run("cancel", "TGI", false, term);
+    fs::create_directories(root / "n2t");
+    std::ofstream(root / "n2t/ssh_config") << "Host dev\n  StrictHostKeyChecking yes\n";
+    std::ofstream(root / "n2t/known_hosts") << "fixture pin\n";
+    check(chmod((root / "n2t").c_str(), 0700));
+    check(chmod((root / "n2t/ssh_config").c_str(), 0600));
+    check(chmod((root / "n2t/known_hosts").c_str(), 0600));
+    run("pinned", "B", false);
+    run("pinned", "T", false, term);
+    run("key", "T", true, term);
+    run("encrypted", "TIT", true, term);
+    run("encrypted", "BIR", true);
+    run("repaired", "BI", false);
+    fs::remove(root / "n2t/ssh_config");
+    fs::remove(root / "n2t/known_hosts");
+}
+
 void remote(bool config)
 {
     Sandbox box(config ? "remote(true)" : "remote(false)");
@@ -1935,6 +2134,8 @@ void remote(bool config)
                 REQUIRE(errors.text().find("private") == string::npos);
             }
         } else {
+            ssh_prompts(box.root);
+            stop();
             auto check_ops = [&](Args args, Args expected) {
                 auto path = remote / "requests";
                 auto offset = fs::file_size(path);

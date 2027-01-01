@@ -1563,31 +1563,12 @@ string remote_binary(const string &host)
     return quoted + "'";
 }
 
-static Process ssh_rpc(const string &host)
-{
-    Args cmd{"ssh", "-T", "-o", "BatchMode=yes"};
-    char config[PATH_MAX];
-    n2t_ssh_policy policy;
-    int saved = n2t_ssh_policy_for_destination(host.c_str(), config, sizeof config, &policy);
-    if (saved < 0)
-        throw std::system_error(-saved, std::generic_category(), "saved SSH policy");
-    if (saved)
-        cmd.insert(cmd.end(), {"-F", config});
-    if (policy.supplied)
-        cmd.insert(cmd.end(), {"-S", policy.supplied, "-oControlMaster=no", "-oStrictHostKeyChecking=yes",
-                               "-oUpdateHostKeys=no"});
-    else if (saved)
-        cmd.insert(cmd.end(), {"-S", policy.control});
-    cmd.insert(cmd.end(), {"--", host, remote_binary(host) + " _rpc"});
-    Process ssh(std::move(cmd));
-    ssh.capture_limit = limit;
-    ssh.unset = {"N2T_PLUGIN_PATH"};
-    return ssh;
-}
+string capture_rpc(const string &, const string &, int, string &);
+
+Process ssh_rpc(const string &host);
 
 static J remote_request(const string &host, const J &args, int seconds)
 {
-    auto ssh = ssh_rpc(host);
     bool launching = args["op"] == "launch" || args["op"] == "continue";
     struct Diagnostics {
         string text;
@@ -1607,12 +1588,12 @@ static J remote_request(const string &host, const J &args, int seconds)
     string reply;
     size_t initial_errors = 0;
     try {
-        reply = ssh.capture(input, seconds, &errors.text);
+        reply = capture_rpc(host, input, seconds, errors.text);
     } catch (const ProcessExit &e) {
         if (e.status != 127)
             throw;
         initial_errors = errors.text.size();
-        ssh = ssh_rpc(host);
+        auto ssh = ssh_rpc(host);
         // Keep the first command literal for ForceCommand installations.
         ssh.args.back() = R"sh(
 p="$HOME/.local/bin/n2t"

@@ -790,11 +790,11 @@ def iroh_tests(control):
             assert attempt(wrong=True, local=local) == b''
             assert attempt(wrong=True) == b''
             assert not target.exists()
+            assert attempt(wrong=not success, local=local) == (b'OK\n' if success else b'')
+            exchange(b'OK\n', b'UNENROLL ' + selector + b'\n')
             if success:
-                assert attempt(local=local) == b'OK\n'
                 assert b'Paired!' in tty.finish() and target.read_bytes() == key+b'\n'
             else:
-                assert attempt(wrong=True, local=local) == b''
                 _, error = tty.proc.communicate(timeout=3)
                 assert tty.proc.returncode == 1 and b'three failed attempts' in error
                 assert not target.exists()
@@ -877,6 +877,21 @@ def desktop_tests():
 if sys.argv[1] == 'serve':
     assert sys.argv[2:] == ['--ssh-addr', '127.0.0.1:2222']
     assert os.getsid(0) == os.getpid()
+    import signal, time
+    mode = os.getenv('STARTER')
+    if mode in ('timeout', 'loser'):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with open('starter.pid', 'w') as f:
+            print(os.getpid(), file=f)
+        if mode == 'timeout':
+            time.sleep(8)
+        sys.exit(1)
+    if mode == 'winner':
+        for _ in range(300):
+            if os.path.exists('starter.pid'):
+                break
+            time.sleep(.01)
+        time.sleep(.2)
     with socket.socket(socket.AF_UNIX) as control:
         control.bind('n2t/iroh.sock')
         control.listen()
@@ -902,6 +917,15 @@ else:
     proof, line = sys.stdin.buffer.readline().rstrip(b'\\n').split(b' ', 1)
     assert line.endswith(b' n2t-desktop')
     assert proof == hmac.new(bytes.fromhex('ab'*32), b'n2t-enroll-v1\\n' + nonce + line, 'sha256').hexdigest().encode()
+    import fcntl
+    with open('n2t/pair.lock') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise AssertionError('alias unlocked during enrollment')
+        except BlockingIOError:
+            pass
+    with open('enrollments', 'a') as log:
+        print('authorized', file=log)
     print('OK', flush=True)
 ''')
     socket_path = config / 'iroh.sock'
@@ -915,6 +939,14 @@ else:
     def startup(settings=default, *flags, starts=False, route=None):
         with terminal([*auto, *flags], executable=cli, settings=settings, NO_COLOR='1') as tty:
             tty.read(waiting)
+            if 'STARTER' in settings:
+                # Check before the parent exits so even an unreaped zombie fails.
+                pid = home / 'starter.pid'
+                try:
+                    os.kill(int(pid.read_text()), 0)
+                    raise AssertionError('starter still present')
+                except ProcessLookupError:
+                    pid.unlink()
             tty.proc.send_signal(signal.SIGINT)
             out = tty.finish(status=130)
         assert socket_path.exists() == starts
@@ -927,6 +959,11 @@ else:
     startup()
     startup(dict(default, N2T_IROH_AUTO='yes'))
     startup(enabled, starts=True)
+    startup(dict(enabled, STARTER='timeout'))
+    with subprocess.Popen([tools / 'n2t-iroh', 'serve', '--ssh-addr', '127.0.0.1:2222'],
+                          env=dict(local, STARTER='winner'), start_new_session=True) as winner:
+        startup(dict(enabled, STARTER='loser'), starts=True)
+        assert winner.wait(timeout=3) == 0
     startup(enabled, '--no-iroh')
     startup(enabled, '--iroh', endpoint, route=endpoint)
     marker = state / 'n2t/iroh.enabled'
@@ -1039,17 +1076,29 @@ sys.exit(255)
             assert args[args.index('-F')+1] == str(config / 'ssh_config')
     target = home / 'desktop-authorized'
     with pairing('--authorized-keys', str(target)) as (proc, attempt):
+        pair('--name', 'Desk', '--import', '-', input=proc.uri, ok=False)
+        assert not target.exists()
         # Only the alternate route reaches this enrollment listener.
-        pair('--name', 'alternate', '--import', '-', input=proc.uri.replace('v=1', 'v=2').replace(
-            'host=127.0.0.1', 'host=127.0.0.2&alt=127.0.0.1'))
+        pair('--name', 'alternate', '--import', '-', input=proc.uri.replace('v=1', 'v=3').replace(
+            'host=127.0.0.1', 'host=127.0.0.2&alt=127.0.0.1') + '&iroh=' + endpoint)
     assert proc.returncode == 0
     assert target.read_text() == (config / 'id_ed25519.pub').read_text()
     assert target.read_text().endswith(' n2t-desktop\n')
-    info = dict(v=3, host='192.0.2.1', port=2222, iroh=endpoint, enroll_port=1, enroll_token='ab'*32)
+    info = dict(v=3, host='192.0.2.1', alt=ssh_host, port=2222, iroh=endpoint,
+                enroll_port=1, enroll_token='ab'*32)
     pair(uri(**info, hostkey='SHA256:'+'A'*43), ok=False)
     assert '192.0.2.1' not in (config / 'hosts.json').read_text()
+    def race(name):
+        return subprocess.run([cli, 'pair', '--name', name, '--import', '-'], env=local,
+                              input=uri(**info), capture_output=True, timeout=15, text=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(race, ['race', 'RACE']), key=lambda r: r.returncode)
+    assert results[0].returncode == 0 and results[1].returncode == 1
+    assert 'pairing name already used' in results[1].stderr
+    assert (home / 'enrollments').read_text() == 'authorized\n'
     pair('--import', '-', input=uri(**info) + '\n')
-    pair(uri(**dict(info, host=None)))
+    pair(uri(**dict(info, host=None, alt=None)))
+    pair(uri(v=3, host=address, alt=ssh_host, iroh=endpoint), '--name', 'primary')
     pair(uri(v=3, host='', iroh=endpoint), '--name', 'remote')
     pair(uri(v=3, host=None, alt=ssh_host, iroh=endpoint), '--name', 'scoped')
     hosts = json.loads((config / 'hosts.json').read_text())
@@ -1071,7 +1120,12 @@ sys.exit(255)
         assert f'n2t-{name} ' + public.split(' test')[0] in known
         if name in (endpoint, 'remote'):
             assert 'dial ' + endpoint in block and '--lan' not in block
-    assert 'dial ' + endpoint + ' --lan 192.0.2.1:2222' in ssh
+        if name == 'alternate':
+            assert block.rstrip().endswith(f'dial {endpoint} --lan 127.0.0.1:22 --lan 127.0.0.2:22')
+        if name == 'primary':
+            assert block.rstrip().endswith(f"dial {endpoint} --lan 127.0.0.1:22 --lan '[fe80::1%%eth0]':22")
+        if name == '192.0.2.1':
+            assert block.rstrip().endswith(f"dial {endpoint} --lan 192.0.2.1:2222 --lan '[fe80::1%%eth0]':2222")
     assert 'HostName fe80::1%%eth0\n' in ssh
     assert "dial " + endpoint + " --lan '[fe80::1%%eth0]':22" in ssh
 

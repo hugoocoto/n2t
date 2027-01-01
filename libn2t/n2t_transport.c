@@ -41,7 +41,7 @@ struct n2t_transport {
     const struct transport_ops *ops;
     int rfd, wfd;
     int64_t child;
-    int watch_fd;
+    int watch_fd, ssh_report;
     int pending;
 };
 
@@ -71,9 +71,14 @@ static int reap_child(n2t_transport *t)
     int options = WNOHANG;
     for (;;) {
         pid_t rc;
+        int status;
         do {
-            rc = waitpid(t->child, NULL, options);
+            rc = waitpid(t->child, t->ssh_report >= 0 ? &status : NULL, options);
         } while (rc < 0 && errno == EINTR);
+        if (rc == t->child && t->ssh_report >= 0 && WIFEXITED(status)) {
+            unsigned char code = WEXITSTATUS(status);
+            send(t->ssh_report, &code, 1, MSG_DONTWAIT | N2T_SEND_FLAGS);
+        }
         if (rc == t->child || (rc < 0 && errno == ECHILD))
             return 0;
         if (rc < 0)
@@ -132,6 +137,8 @@ static int close_stream(n2t_transport *t)
 
 static void destroy_stream(n2t_transport *t)
 {
+    if (t->ssh_report >= 0)
+        close(t->ssh_report);
     if (t->watch_fd >= 0)
         close(t->watch_fd);
     free(t);
@@ -139,7 +146,13 @@ static void destroy_stream(n2t_transport *t)
 
 static ssize_t stream_read(n2t_transport *t, const struct iovec *iov, int count)
 {
-    return readv(t->rfd, iov, count);
+    ssize_t n = readv(t->rfd, iov, count);
+    /* Any bridge output rules out a pre-session failure. */
+    if (n > 0 && t->ssh_report >= 0) {
+        close(t->ssh_report);
+        t->ssh_report = -1;
+    }
+    return n;
 }
 
 static ssize_t pipe_write(n2t_transport *t, const struct iovec *iov, int count)
@@ -220,7 +233,7 @@ static n2t_transport *wrap(int rfd, int wfd, const struct transport_ops *ops, in
         free(t);
         return NULL;
     }
-    *t = (n2t_transport){ .ops = ops, .rfd = rfd, .wfd = wfd, .watch_fd = -1 };
+    *t = (n2t_transport){ .ops = ops, .rfd = rfd, .wfd = wfd, .watch_fd = -1, .ssh_report = -1 };
     return t;
 }
 
@@ -971,6 +984,10 @@ static int ssh_master(const char *host, char *option, char *config, const char *
     if (rc <= 0) return rc;
     rc = ssh_master_step(master, 1, host, digest);
     if (rc <= 0) return rc;
+    /* Never prompt from a background worker or after a scoped login lost its policy. */
+    const char *control = getenv("N2T_SSH_CONTROL_PATH");
+    if (tcgetpgrp(STDIN_FILENO) != getpgrp() || (control && *control))
+        return rc;
     /* Drop -o BatchMode=yes so the retry inherits the host policy. */
     master[2] = master[0];
     master[3] = master[1];
@@ -997,16 +1014,18 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         return NULL;
     }
     char *config = rc ? file : NULL;
-    char *argv[14] = { "ssh", "-T", "-o", "BatchMode=yes" };
+    char *argv[17] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
     char option[sizeof "ControlPath=" + N2T_SOCKET_PATH_CAP];
     const char *auto_ssh = getenv("N2T_SSH_AUTO");
     const char *batch = getenv("N2T_SSH_BATCH");
-    int interactive = (!auto_ssh || strcmp(auto_ssh, "0")) &&
+    const char *attempt = getenv("N2T_SSH_ATTEMPT_FD");
+    int interactive = !attempt && (!auto_ssh || strcmp(auto_ssh, "0")) &&
                       isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
     if (policy.supplied) {
         argv[n++] = "-S";
         argv[n++] = (char *)policy.supplied;
+        argv[n++] = "-oControlMaster=no";
         /* A lost master can cause OpenSSH to start a fresh connection. */
         argv[n++] = "-oStrictHostKeyChecking=yes";
         argv[n++] = "-oUpdateHostKeys=no";
@@ -1023,8 +1042,9 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         }
         argv[n++] = "-o";
         argv[n++] = option;
+        if (config)
+            argv[n++] = "-oStrictHostKeyChecking=yes";
     }
-    ssh_target(argv, config, host, remote_cmd);
     int in[2], out[2];
     if (make_pipe(in) < 0)
         return NULL;
@@ -1034,9 +1054,30 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
     if (!t)
         goto fail_out;
 
+    /* --connect owns prompting. The private socket must not reach ssh or the app's command. */
+    char request[N2T_SSH_DIGEST_CAP + N2T_SOCKET_PATH_CAP];
+    if (attempt) {
+        if (!strcmp(attempt, "3")) {
+            t->ssh_report = 3;
+            size_t digest = strlen(policy.digest);
+            ssize_t len = recv(t->ssh_report, request, sizeof request - 1, MSG_DONTWAIT);
+            if (len <= (ssize_t)digest + 1 || memcmp(request, policy.digest, digest) ||
+                request[digest] != '\n' || request[digest + 1] != '/' ||
+                n2t_configure_fd(t->ssh_report, 0) < 0) {
+                destroy_stream(t);
+                errno = EACCES;
+                goto fail_out;
+            }
+            request[len] = '\0';
+            argv[n++] = "-E";
+            argv[n++] = request + digest + 1;
+        }
+        unsetenv("N2T_SSH_ATTEMPT_FD");
+    }
+    ssh_target(argv, config, host, remote_cmd);
     rc = n2t_plat_spawn_ssh(ssh_exec, argv, in, out, &t->child);
     if (rc < 0) {
-        free(t);
+        destroy_stream(t);
         errno = -rc;
         goto fail_out;
     }
