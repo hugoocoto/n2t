@@ -216,6 +216,19 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
     qr_matches(run(binary, root, args), qr,
                string("SSH [fe80::1%eth0]:22\nUser: ") + ssh_user + "\nHost key fingerprint: " + fingerprint + "\n");
 
+    args = {"--host", "192.0.2.1", "--alt", ssh_host, "--user", "alice", "--hostkey", fingerprint,
+            "--port", "2222", "--uri"};
+    const string dual = "n2t://pair?v=2&transport=ssh&host=192.0.2.1&alt=fe80%3A%3A1%25eth0"
+                        "&port=2222&user=alice&hostkey=SHA256%3As3Z2A%2BmldeflHo5TMMEUA7MlkMg96xvtqH9DGLHHZmE";
+    uri = run(binary, root, args);
+    REQUIRE(uri.status == 0 && uri.out == dual + "\n" && uri.err.empty());
+    args.back() = "--no-enroll";
+    qr_matches(run(binary, root, args), qr_text(dual, 45),
+               string("SSH 192.0.2.1:2222 / [fe80::1%eth0]:2222\nUser: alice\nHost key fingerprint: ") +
+                   fingerprint + "\n");
+    args.pop_back();
+    rejected(run(binary, root, args), {ssh_host, fingerprint});
+
     // Match the Termux fallback without consulting or replacing a real system key.
     if (!fs::exists("/etc/ssh/ssh_host_ed25519_key.pub")) {
         fs::create_directories(root / "etc/ssh");
@@ -233,10 +246,14 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
         auto result = run(binary, root, args);
         rejected(result, {bad_host, fingerprint});
         REQUIRE(result.err.find("invalid pairing host") != string::npos);
+        rejected(run(binary, root, {"--host", "desk", "--alt", bad_host, "--hostkey", fingerprint,
+                                    "--uri"}), {bad_host, fingerprint});
     }
     for (auto invalid : {Args{"--port", "+22"}, Args{"--port", "65536"},
                          Args{"--port", "000022"}, Args{"--uri", "--json"},
                          Args{"--host", "duplicate-host-marker"}, Args{"--psk-stdin"},
+                         Args{"--alt", ssh_host, "--uri"}, Args{"--alt=", "--json"},
+                         Args{"--alt", "desk", "--alt", "other", "--uri"},
                          Args{"--psk-hex", psk}, Args{"--unknown=unexpected-marker"}}) {
         args = base;
         args.insert(args.end(), invalid.begin(), invalid.end());
@@ -250,6 +267,8 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
     args = base;
     args[5] += "=";
     rejected(run(binary, root, args), {fingerprint});
+    rejected(run(binary, root, {"--alt", "desk", "--hostkey", fingerprint, "--uri"}));
+    rejected(run(binary, root, {"--host", "Desk", "--alt", "desk", "--hostkey", fingerprint, "--uri"}));
     return qr;
 }
 
@@ -259,7 +278,7 @@ void terminal_and_enrollment_tests(const fs::path &binary, const fs::path &root,
     constexpr char script[] = R"python(
 import base64, contextlib, errno, fcntl, hmac, json, os, pathlib, pty, re, select, shutil
 import signal, socket, stat, struct, subprocess, sys, termios, time
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 binary, fingerprint, public, ssh_host, ssh_user, plain_qr = sys.argv[1:]
 home = pathlib.Path.cwd()
@@ -285,19 +304,21 @@ def unpad(rows, size):
     return [row[4:-4] for row in rows[4:-4]]
 
 def decode(qr):
-    # shortcut: version 9-L byte mode, update the layout if the fixture changes size.
-    assert len(qr) == 53 and all(len(row) == 53 for row in qr)
+    # shortcut: versions 9-L and 10-L in byte mode, extend if the fixtures grow.
+    n = len(qr)
+    assert n in (53, 57) and all(len(row) == n for row in qr)
     fmt = int(''.join(map(str, qr[8][:5])), 2) ^ (0x5412 >> 10)
     assert fmt >> 3 == 1
     mask = fmt & 7
     bits = ''
-    alignment = ((6, 26), (26, 6), (26, 26), (26, 46), (46, 26), (46, 46))
+    mid, end = n//2, n-7
+    alignment = ((6, mid), (mid, 6), (mid, mid), (mid, end), (end, mid), (end, end))
     # Skip finder, format, version, timing and alignment modules.
-    for stripe, right in enumerate([*range(52, 6, -2), 5, 3, 1]):
-        for y in (range(52, -1, -1) if stripe % 2 == 0 else range(53)):
+    for stripe, right in enumerate([*range(n-1, 6, -2), 5, 3, 1]):
+        for y in (range(n-1, -1, -1) if stripe % 2 == 0 else range(n)):
             for x in (right, right-1):
-                if (y == 6 or (y < 9 and (x < 9 or x >= 45)) or (x < 9 and y >= 45)
-                        or (x >= 42 and y < 6) or (x < 6 and y >= 42)):
+                if (y == 6 or (y < 9 and (x < 9 or x >= n-8)) or (x < 9 and y >= n-8)
+                        or (x >= n-11 and y < 6) or (x < 6 and y >= n-11)):
                     continue
                 if any(abs(x-i) <= 2 and abs(y-j) <= 2 for i, j in alignment):
                     continue
@@ -305,18 +326,26 @@ def decode(qr):
                 pattern = [(x+y)%2, y%2, x%3, (x+y)%3, (x//3+y//2)%2,
                            product, product%2, ((x+y)%2+x*y%3)%2][mask]
                 bits += str(qr[y][x] ^ (pattern == 0))
-    # Two equal blocks, each with 116 data bytes and 30 parity bytes.
-    assert len(bits) == 292*8
-    raw = [bits[i:i+8] for i in range(0, 232*8, 8)]
-    data = ''.join(raw[::2] + raw[1::2])
+    assert len(bits) == (292 if n == 53 else 346)*8
+    raw = [bits[i:i+8] for i in range(0, len(bits), 8)]
+    if n == 53:
+        data = ''.join(raw[:232:2] + raw[1:232:2])
+        header = 12
+    else:
+        # Version 10-L interleaves 68, 68, 69 and 69 data bytes.
+        data = ''.join(raw[:272:4] + raw[1:272:4] + raw[2:272:4] + [raw[272]] +
+                       raw[3:272:4] + [raw[273]])
+        header = 20
     assert data[:4] == '0100'
-    size = int(data[4:12], 2)
-    assert 12 + 8*size <= len(data)
-    return bytes(int(data[i:i+8], 2) for i in range(12, 12+8*size, 8)).decode()
+    size = int(data[4:header], 2)
+    assert header + 8*size <= len(data)
+    return bytes(int(data[i:i+8], 2) for i in range(header, header+8*size, 8)).decode()
 
 @contextlib.contextmanager
-def pairing(*args):
+def pairing(*args, alt=None):
     command = [binary, 'pair', '--host', address, '--user', 'alice', '--hostkey', fingerprint]
+    if alt:
+        command.extend(['--alt', alt])
     with subprocess.Popen(command + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           encoding='utf-8', stdin=subprocess.DEVNULL, env=env) as proc:
         try:
@@ -327,13 +356,19 @@ def pairing(*args):
                         break
                     lines.append(line)
                 rows = half_blocks(lines)
-                assert rows and rows[-1] == [0]*61
-                uri = decode(unpad(rows[:-1], 53))
-                port, token = enrollment(uri, address)
+                size = 57 if alt else 53
+                assert rows and rows[-1] == [0]*(size+8)
+                uri = decode(unpad(rows[:-1], size))
+                port, token = enrollment(uri, address, alt)
             except AssertionError:
                 if proc.poll() is not None:
                     print(proc.stderr.read(), file=sys.stderr)
                 raise
+            if alt:
+                # Other local destinations must be dropped before the nonce or failure budget.
+                for _ in range(3):
+                    with socket.create_connection(('127.0.0.3', port), timeout=2) as sock:
+                        assert sock.recv(1) == b''
             yield proc, phone(port, token)
             proc.wait(timeout=3)
             output, error = proc.stdout.read(), proc.stderr.read()
@@ -346,7 +381,7 @@ def pairing(*args):
             if proc.poll() is None:
                 proc.kill()
 
-def enrollment(text, host):
+def enrollment(text, host, alt=None):
     uri = urlsplit(text)
     pairs = parse_qsl(uri.query, strict_parsing=True)
     fields = dict(pairs)
@@ -354,16 +389,19 @@ def enrollment(text, host):
     token = fields.pop('enroll_token')
     port = int(fields.pop('enroll_port'))
     assert uri.scheme == 'n2t' and uri.netloc == 'pair'
-    assert fields == dict(v='1', transport='ssh', host=host, port='22', user='alice', hostkey=fingerprint)
+    expected = dict(v='1', transport='ssh', host=host, port='22', user='alice', hostkey=fingerprint)
+    if alt:
+        expected.update(v='2', alt=alt)
+    assert fields == expected
     assert 0 < port <= 65535 and re.fullmatch('[a-f0-9]{64}', token)
-    assert len(text) == 221 + len(str(port)) - 5 + len(host) - len(address)
+    assert len(text) == 221 + len(str(port)) - 5 + len(host) - len(address) + (5+len(alt) if alt else 0)
     return port, token
 
 def phone(port, token):
     nonces = set()
 
-    def attempt(line=key, wrong=False, uppercase=False):
-        with socket.create_connection((address, port), timeout=2) as sock:
+    def attempt(line=key, wrong=False, uppercase=False, host=address):
+        with socket.create_connection((host, port), timeout=2) as sock:
             with sock.makefile('rb') as stream:
                 nonce = stream.readline(66)
                 assert re.fullmatch(b'[0-9a-f]{64}\n', nonce) and nonce not in nonces
@@ -592,32 +630,53 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
         result = subprocess.run([binary, 'pair', '--tcp', '--config', str(config), '--json',
                                  '--pin', 'a'*64], env=dict(env, LD_PRELOAD=str(fixture)),
                                 stdout=subprocess.PIPE, check=True, timeout=10)
-        assert json.loads(result.stdout)['host'] == expected, bind
+        data = json.loads(result.stdout)
+        assert data['host'] == expected and 'alt' not in data, bind
+
+    lan, tail = '192.0.2.1', '100.64.0.1'
+    def discover(*args):
+        return subprocess.check_output([binary, 'pair', *live, *args], timeout=10,
+                                       env=dict(env, LD_PRELOAD=str(fixture)), text=True)
+    suffix = '&port=22&user=alice&hostkey=' + quote(fingerprint, safe='') + '\n'
+    assert discover('--uri') == f'n2t://pair?v=2&transport=ssh&host={lan}&alt={tail}' + suffix
+    assert json.loads(discover('--json')) == dict(transport='ssh', host=lan, alt=tail,
+                                                 port=22, user='alice', hostkey=fingerprint)
+    for flags, host in [(['--host', lan], lan), (['--tailscale'], tail)]:
+        assert discover(*flags, '--uri') == f'n2t://pair?v=1&transport=ssh&host={host}' + suffix
+        assert 'alt' not in json.loads(discover(*flags, '--json'))
 
     with terminal(live, LD_PRELOAD=str(fixture)) as tty:
         end = probe(tty, True)
-        tty.read(waiting, end)
-        first_end = waiting.search(tty.out, end).end()
-        output = tty.out[end:first_end]
-        assert b'SSH 192.0.2.1:22\n' in output and b'Tab: LAN/Tailscale.' in output
-        first, raster = image_raster(frames(output), 53)
-        credentials = enrollment(decode(raster), '192.0.2.1')
-        assert os.write(tty.master, b'\t') == 1
-        tty.read(waiting, first_end)
-        second_end = waiting.search(tty.out, first_end).end()
-        output = tty.out[first_end:second_end]
-        assert b'SSH 100.64.0.1:22\n' in output
-        cleanup, *commands = frames(output)
-        deleted(cleanup, first)
-        second, raster = image_raster(commands, 53)
-        assert enrollment(decode(raster), '100.64.0.1') == credentials
+        image = credentials = None
+        for host, alt in [(lan, tail), (lan, None), (tail, None), (lan, tail)]:
+            if image:
+                assert os.write(tty.master, b'\t') == 1
+            tty.read(waiting, end)
+            start, end = end, waiting.search(tty.out, end).end()
+            output = tty.out[start:end]
+            summary = f'SSH {host}:22' + (f' / {alt}:22' if alt else '')
+            assert (summary+'\n').encode() in output and b'Tab: next card.' in output
+            commands = frames(output)
+            if image:
+                deleted(commands.pop(0), image)
+            image, raster = image_raster(commands, 57 if alt else 53)
+            current = enrollment(decode(raster), host, alt)
+            assert credentials is None or current == credentials
+            credentials = current
         tty.proc.send_signal(signal.SIGINT)
         output = tty.finish(status=130)
-        [cleanup] = frames(output[second_end:])
-        deleted(cleanup, second)
+        [cleanup] = frames(output[end:])
+        deleted(cleanup, image)
         assert credentials[1].encode() not in output
 
 discovery_tests()
+
+if sys.platform.startswith('linux'):
+    dual_keys = home / 'dual-keys'
+    with pairing('--authorized-keys', str(dual_keys), alt='127.0.0.2') as (proc, attempt):
+        assert attempt(wrong=True) == b''
+        assert attempt(host='127.0.0.2') == b'OK\n'
+    assert proc.returncode == 0 and dual_keys.read_bytes() == key+b'\n'
 
 for invalid in ([b'restrict '+key, key+b'\r', key+b'\n'+key],
                 [key.replace(b'AAAA', b'BAAA', 1), key.replace(b'AAAA', b'!!!!', 1),
@@ -692,6 +751,8 @@ void tcp_tests(const fs::path &binary, const fs::path &root)
     write_file(config, "return {Config={server={tcp_bind='desk.local',tcp_port=7420,"
                        "crypto_key_path='key',psk_hex='" + config_psk + "'}}}\n");
     const Args base{"--tcp", "--config", config.string()};
+    rejected(run(binary, root, {"--tcp", "--config", config.string(), "--host", "desk",
+                                "--alt", "other", "--json", "--pin", pin}));
     const string expected = string("n2t://pair?v=1&transport=tcp&host=desk.local&port=7420&pin=") +
                             pin + "&psk=" + psk;
     for (const auto &key : {unhex(scalar), unhex(pin) + unhex(scalar)}) {

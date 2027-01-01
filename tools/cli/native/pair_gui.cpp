@@ -118,8 +118,7 @@ void draw(n2t_draw_builder &b, const PairCard &card, bool toggle, int width, int
 
     const bool tcp = card.transport == "tcp";
     const int base = y + side + 14;
-    string host = card.host.find(':') == string::npos ? card.host : "[" + card.host + "]";
-    string address = (card.user.empty() ? "" : card.user + "@") + host + ":" + to_string(card.port);
+    string address = (card.user.empty() ? "" : card.user + "@") + card.address();
     const int columns = (w - 40) / 10;
     if (int(address.size()) > columns)
         address = address.substr(0, columns - 12) + "..." + address.substr(address.size() - 9);
@@ -136,7 +135,7 @@ void draw(n2t_draw_builder &b, const PairCard &card, bool toggle, int width, int
         text(x, base + 83, 13, theme.base[9], "Reusable secret. Keep QR private.");
     else if (live)
         text(x, base + 83, 13, theme.base[9], "Private QR. One phone within 120s.");
-    text(x, base + 105, 13, theme.fg, toggle ? "Tab  LAN/Tailscale   q/Esc  Close" : "q/Esc  Close");
+    text(x, base + 105, 13, theme.fg, toggle ? "Tab  Next card   q/Esc  Close" : "q/Esc  Close");
 }
 
 pid_t launch_viewer(const string &path)
@@ -295,9 +294,10 @@ int pair_gui(const vector<PairCard> &cards, size_t selected, const std::function
                 auto command = n2t_lookup(viewer_keys, k.hid_usage);
                 if (command == CMD_QUIT || (k.hid_usage == 0x06 && (k.modifiers & N2T_MODIFIER_CTRL)))
                     return 0;
-                if (cards.size() == 2 && (k.hid_usage == 0x2b || command == CMD_LEFT ||
-                                          command == CMD_RIGHT)) {
-                    selected = 1 - selected;
+                if (cards.size() > 1 && (k.hid_usage == 0x2b || command == CMD_LEFT ||
+                                         command == CMD_RIGHT)) {
+                    size_t offset = command == CMD_LEFT ? cards.size() - 1 : 1;
+                    selected = (selected + offset) % cards.size();
                     dirty = true;
                 }
             } else if (h.opcode == N2T_OP_TEXT_INPUT) {
@@ -313,7 +313,7 @@ int pair_gui(const vector<PairCard> &cards, size_t selected, const std::function
             dirty = true;
         }
         if (dirty && !n2t_client_want_write(c)) {
-            draw(builder, cards[selected], cards.size() == 2, width, height, bool(enroll), close_at != 0);
+            draw(builder, cards[selected], cards.size() > 1, width, height, bool(enroll), close_at != 0);
             checked(n2t_client_send_draw_list(c, surface, &builder));
             checked(n2t_client_frame_commit(c, surface, ++sequence));
             dirty = false;

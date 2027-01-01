@@ -21,12 +21,16 @@ namespace cli
 {
 namespace
 {
-constexpr char usage[] = R"(usage: n2t pair [--host HOST | --tailscale] [--port PORT] [--gui | --uri | --json]
+constexpr char usage[] = R"(usage: n2t pair [--host HOST [--alt HOST] | --tailscale] [--port PORT] [--gui | --uri | --json]
                 [--user USER] [--hostkey SHA256:FINGERPRINT] [--no-enroll] [--authorized-keys PATH]
-       n2t pair --tcp [--config FILE] [--pin HEX] [--psk-stdin] [same host and output options]
+       n2t pair --tcp [--config FILE] [--pin HEX] [--psk-stdin] [--host HOST | --tailscale]
+                [--port PORT] [--gui | --uri | --json]
 
 Show a pairing QR in the terminal or use --gui to open a window.
-SSH defaults to the LAN address, port 22, current user and local Ed25519 host key.
+SSH defaults to LAN, port 22, current user and local Ed25519 host key.
+When both networks are detected, the default SSH QR includes LAN and Tailscale (v2).
+Press Tab to cycle through cards. Use --host or --tailscale for a single address (v1).
+--alt adds a second SSH host to --host. Dual enrollment requires two specific IPv4 addresses.
 SSH QR codes allow 120 seconds to add one phone's key. Keep the QR private.
 --authorized-keys sets the local key file (default $HOME/.ssh/authorized_keys).
 --no-enroll, --uri and --json disable key enrollment.
@@ -47,7 +51,7 @@ Env options(const Args &args)
         auto eq = arg.find('=');
         auto key = arg.substr(0, eq);
         string value;
-        if (has({"--host", "--port", "--user", "--hostkey", "--pin", "--config",
+        if (has({"--host", "--alt", "--port", "--user", "--hostkey", "--pin", "--config",
                  "--authorized-keys"}, key)) {
             if (eq == string::npos) {
                 if (++i == args.size() || args[i].rfind("--", 0) == 0)
@@ -67,6 +71,8 @@ Env options(const Args &args)
         throw runtime_error("choose only one of --gui, --uri and --json");
     if (flags.count("--host") && flags.count("--tailscale"))
         throw runtime_error("choose either --host or --tailscale");
+    if (flags.count("--alt") && (!flags.count("--host") || flags.count("--tcp")))
+        throw runtime_error("--alt requires --host with SSH");
     if (flags.count("--tcp")) {
         if (flags.count("--user") || flags.count("--hostkey") || flags.count("--authorized-keys"))
             throw runtime_error("--user, --hostkey and --authorized-keys are for SSH only");
@@ -436,6 +442,13 @@ size_t select_hosts(vector<PairCard> &cards, PairCard card, const Env &flags, bo
         card.host = flags.at("--host");
     if (!card.host.empty() && !valid_host(card.host))
         throw runtime_error("invalid pairing host");
+    if (flags.count("--alt")) {
+        card.alt = flags.at("--alt");
+        bool same = card.host.find('%') == string::npos
+                        ? !strcasecmp(card.host.c_str(), card.alt.c_str()) : card.host == card.alt;
+        if (!valid_host(card.alt) || same)
+            throw runtime_error("expected a valid alternate host distinct from --host");
+    }
     if (!explicit_host && !card.host.empty() && wildcard_bind(card.host))
         card.host.clear();
     if (!card.host.empty()) {
@@ -451,7 +464,16 @@ size_t select_hosts(vector<PairCard> &cards, PairCard card, const Env &flags, bo
         throw runtime_error("no Tailscale address found (use --host)");
     if (!tail && hosts.lan.empty())
         throw runtime_error("no LAN address found (use --host or --tailscale)");
-    if (!hosts.lan.empty() && (!tail || toggle)) {
+    if (card.transport == "ssh" && !tail && !hosts.tailscale.empty()) {
+        card.network = "LAN + Tailscale";
+        card.host = hosts.lan;
+        card.alt = hosts.tailscale;
+        cards.push_back(card);
+        if (!toggle)
+            return 0;
+        card.alt.clear();
+    }
+    if (!hosts.lan.empty() && (!tail || (toggle && card.transport == "tcp"))) {
         card.network = "LAN";
         card.host = hosts.lan;
         cards.push_back(card);
@@ -556,6 +578,7 @@ void authorize(const fs::path &path, const string &key, std::string_view blob)
 
 struct PairEnrollServer {
     Fd listener, client;
+    in_addr primary{}, alternate{};
     fs::path path;
     unsigned char token[crypto_auth_hmacsha256_KEYBYTES]{};
     uint16_t port = 0;
@@ -564,7 +587,7 @@ struct PairEnrollServer {
     string nonce, input, output;
     ~PairEnrollServer() { sodium_memzero(token, sizeof token); }
 
-    void start(const Env &flags, const vector<PairCard> &cards)
+    void start(const Env &flags, const PairCard &card)
     {
         if (flags.count("--authorized-keys"))
             path = flags.at("--authorized-keys");
@@ -578,19 +601,23 @@ struct PairEnrollServer {
             throw runtime_error("invalid authorized_keys path");
 
         // Two advertised IPv4 addresses share a port. Filter accepted sockets below.
+        const bool dual = !card.alt.empty();
+        if (dual && (inet_pton(AF_INET, card.host.c_str(), &primary) != 1 || !primary.s_addr ||
+                     inet_pton(AF_INET, card.alt.c_str(), &alternate) != 1 || !alternate.s_addr))
+            throw runtime_error("dual enrollment requires two specific IPv4 addresses (use --no-enroll)");
         addrinfo hints{}, *list = nullptr;
-        hints.ai_family = cards.size() == 1 ? AF_UNSPEC : AF_INET;
+        hints.ai_family = dual ? AF_INET : AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_flags = AI_PASSIVE;
-        if (getaddrinfo(cards.size() == 1 ? cards[0].host.c_str() : nullptr, "0", &hints, &list))
+        if (getaddrinfo(dual ? nullptr : card.host.c_str(), "0", &hints, &list))
             throw runtime_error("cannot resolve enrollment address (use --host or --no-enroll)");
         std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> guard(list, freeaddrinfo);
         for (auto *a = list; a; a = a->ai_next) {
             auto *v4 = reinterpret_cast<sockaddr_in *>(a->ai_addr);
             auto *v6 = reinterpret_cast<sockaddr_in6 *>(a->ai_addr);
             bool ipv4 = a->ai_family == AF_INET;
-            if (cards.size() == 1 && (ipv4 ? v4->sin_addr.s_addr == INADDR_ANY
-                                          : IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)))
+            if (!dual && (ipv4 ? v4->sin_addr.s_addr == INADDR_ANY
+                               : IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)))
                 throw runtime_error("use a specific address for enrollment");
             Fd sock(n2t_socket(a->ai_family, SOCK_STREAM, 1));
             if (sock < 0 || bind(sock, a->ai_addr, a->ai_addrlen))
@@ -627,7 +654,7 @@ struct PairEnrollServer {
         return false;
     }
 
-    bool step(const vector<PairCard> &cards)
+    bool step()
     {
         if (now() >= deadline)
             throw runtime_error("pairing timed out");
@@ -638,12 +665,12 @@ struct PairEnrollServer {
                     return false;
                 check(-1, "accept enrollment");
             }
-            if (cards.size() == 2) {
+            if (alternate.s_addr) {
                 sockaddr_in local{};
                 socklen_t len = sizeof local;
                 check(getsockname(client, reinterpret_cast<sockaddr *>(&local), &len));
-                string host = address(ntohl(local.sin_addr.s_addr));
-                if (host != cards[0].host && host != cards[1].host) {
+                auto host = local.sin_addr.s_addr;
+                if (host != primary.s_addr && host != alternate.s_addr) {
                     client = Fd();
                     return false;
                 }
@@ -706,8 +733,11 @@ struct PairUri {
     string text;
     explicit PairUri(const PairCard &card, const Psk &psk, const PairEnrollServer *enroll = nullptr)
     {
-        text = "n2t://pair?v=1&transport=" + card.transport + "&host=" + escape(card.host) +
-               "&port=" + to_string(card.port);
+        text = card.alt.empty() ? "n2t://pair?v=1" : "n2t://pair?v=2";
+        text += "&transport=" + card.transport + "&host=" + escape(card.host);
+        if (!card.alt.empty())
+            text += "&alt=" + escape(card.alt);
+        text += "&port=" + to_string(card.port);
         if (card.transport == "tcp") {
             text += "&pin=" + card.fingerprint + "&psk=";
             text.append(psk.value, 64);
@@ -847,8 +877,7 @@ void print_kitty_qr(const PairCard &card, KittySize size, uint32_t id)
 void print_summary(const PairCard &card)
 {
     const bool tcp = card.transport == "tcp";
-    const string host = card.host.find(':') == string::npos ? card.host : "[" + card.host + "]";
-    std::cout << (tcp ? "TCP " : "SSH ") << host << ":" << card.port << "\n";
+    std::cout << (tcp ? "TCP " : "SSH ") << card.address() << "\n";
     if (tcp)
         std::cout << "Public pin: " << card.fingerprint << "\n"
                   << "Warning: This QR code contains a reusable secret. Keep it private.\n";
@@ -870,7 +899,7 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
 {
     Prompt prompt;
     const char *color = qr_color();
-    bool toggle = cards.size() == 2, tab = false;
+    bool toggle = cards.size() > 1, tab = false;
     KittySize size;
     if (*color && isatty(STDIN_FILENO))
         size = kitty_size(cards[selected]);
@@ -896,13 +925,13 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
             print_summary(card);
             if (!enroll)
                 return (std::cout << std::flush) ? 0 : 1;
-            std::cout << "Keep this QR private. Waiting for one phone (120s). "
-                      << (toggle ? "Tab: LAN/Tailscale. " : "") << "Ctrl+C to cancel.\n" << std::flush;
+            std::cout << "Private QR. One phone within 120s. "
+                      << (toggle ? "Tab: next card. " : "") << "Ctrl+C to cancel.\n" << std::flush;
             if (!std::cout)
                 return 1;
             redraw = false;
         }
-        if (enroll->step(cards)) {
+        if (enroll->step()) {
             std::cout << "Paired! Key added to " << enroll->path.string() << "\n" << std::flush;
             return std::cout ? 0 : 1;
         }
@@ -920,7 +949,7 @@ int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServ
         }
         if (tab) {
             tab = false;
-            selected = 1 - selected;
+            selected = (selected + 1) % cards.size();
             prompt.delete_image();
             if (*color)
                 std::cout << "\033[2J\033[H";
@@ -961,6 +990,8 @@ int pair_command(const Args &args)
     if (flags.count("--json")) {
         J data = obj({{"transport", card.transport}, {"host", card.host}, {"port", card.port}});
         if (card.transport == "ssh") {
+            if (!card.alt.empty())
+                data["alt"] = card.alt;
             data["user"] = card.user;
             data["hostkey"] = card.fingerprint;
         } else
@@ -974,8 +1005,8 @@ int pair_command(const Args &args)
         PairEnrollServer enrollment;
         std::function<bool()> step;
         if (live) {
-            enrollment.start(flags, cards.items);
-            step = [&] { return enrollment.step(cards.items); };
+            enrollment.start(flags, card);
+            step = [&] { return enrollment.step(); };
         }
         for (auto &item : cards.items)
             make_qr(item, PairUri(item, psk, live ? &enrollment : nullptr));
