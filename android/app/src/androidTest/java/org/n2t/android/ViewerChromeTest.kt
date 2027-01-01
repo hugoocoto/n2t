@@ -186,8 +186,9 @@ class ViewerChromeTest {
         val handle = compose.onNodeWithText("Controls")
         val labels = handle.fetchSemanticsNode().config[SemanticsActions.CustomActions].map { it.label }
         assertTrue("Previous tab" !in labels && "Next tab" in labels)
-        handle.performTouchInput { swipeRight() }
         handle.performTouchInput { swipeLeft() }
+        compose.runOnIdle { assertTrue(actions.isEmpty()) }
+        handle.performTouchInput { swipeRight() }
         handle.performClick()
         compose.onNodeWithText("More").performScrollTo().performClick()
         compose.onNodeWithText("Previous tab").assertIsNotEnabled()
@@ -196,19 +197,47 @@ class ViewerChromeTest {
         compose.runOnIdle { assertEquals(listOf(ViewerCommand.Next, ViewerCommand.Hub), actions) }
     }
 
+    @Test fun middleTabSwipesLeftForPreviousAndRightForNext() {
+        state.value = state.value.copy(tabPosition = "2 of 3", canSwitch = true, canGoPrevious = true)
+        show()
+        val handle = compose.onNodeWithText("Controls")
+        handle.performTouchInput { swipeLeft() }
+        handle.performTouchInput { swipeRight() }
+        compose.runOnIdle {
+            assertEquals(listOf(ViewerCommand.Previous, ViewerCommand.Next), actions)
+        }
+    }
+
+    @Test fun changingThePresentedTabCancelsAnArmedHandleDrag() {
+        show()
+        val handle = compose.onNodeWithText("Controls")
+        handle.performTouchInput {
+            down(center)
+            moveBy(Offset(width / 2f, 0f))
+        }
+        compose.onNodeWithText("Next tab").assertIsDisplayed()
+        compose.runOnIdle { state.value = state.value.copy(stamp = DesktopStamp(2, 2)) }
+        compose.onRoot().performTouchInput { up() }
+        handle.assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(actions.isEmpty())
+            assertTrue(pulses.isEmpty())
+        }
+    }
+
     @Test fun onlyCommittedHandleActionsGiveFeedbackOnce() {
         show()
         val handle = compose.onNodeWithText("Controls")
         handle.performTouchInput {
             down(center)
-            moveBy(Offset(-width / 2f, 0f))
+            moveBy(Offset(width / 2f, 0f))
             cancel()
         }
         compose.runOnIdle { state.value = state.value.copy(canSwitch = false) }
         handle.performTouchInput { swipeLeft() }
         handle.performTouchInput { swipeRight() }
         compose.runOnIdle { state.value = state.value.copy(canSwitch = true) }
-        handle.performTouchInput { swipeLeft() }
+        handle.performTouchInput { swipeRight() }
         compose.runOnIdle { state.value = state.value.copy(status = "Updated") }
         handle.performTouchInput { longClick() }
         compose.onNodeWithText("Quick create").assertIsDisplayed()

@@ -12,8 +12,8 @@ class ViewerHandleGestureTest {
 
     @Test fun eachDirectionArmsAtItsExactDistance() {
         val directions = listOf(
-            Triple(ViewerHandleAction.NEXT, Cursor(-79.5f, 0f), Cursor(-80f, 0f)),
-            Triple(ViewerHandleAction.PREVIOUS, Cursor(79.5f, 0f), Cursor(80f, 0f)),
+            Triple(ViewerHandleAction.PREVIOUS, Cursor(-79.5f, 0f), Cursor(-80f, 0f)),
+            Triple(ViewerHandleAction.NEXT, Cursor(79.5f, 0f), Cursor(80f, 0f)),
             Triple(ViewerHandleAction.OVERVIEW, Cursor(0f, -71.5f), Cursor(0f, -72f)),
             Triple(ViewerHandleAction.TREE, Cursor(0f, 47.5f), Cursor(0f, 48f)),
         )
@@ -36,25 +36,25 @@ class ViewerHandleGestureTest {
         assertNull(gesture.armed)
         assertTrue(gesture.canHold)
         gesture.move(Cursor(-80f, 0f))
-        assertEquals(ViewerHandleAction.NEXT, gesture.armed)
+        assertEquals(ViewerHandleAction.PREVIOUS, gesture.armed)
         assertFalse(gesture.canHold)
         gesture.hold(500)
-        assertEquals(ViewerHandleAction.NEXT, gesture.armed)
+        assertEquals(ViewerHandleAction.PREVIOUS, gesture.armed)
         gesture.move(Cursor(-60f, 0f))
-        assertEquals(ViewerHandleAction.NEXT, gesture.armed)
+        assertEquals(ViewerHandleAction.PREVIOUS, gesture.armed)
         gesture.move(Cursor(-59.5f, 0f))
         assertNull(gesture.armed)
         gesture.move(Cursor(-60f, 0f))
         assertNull(gesture.armed)
         gesture.move(Cursor(-80f, 0f))
-        assertEquals(ViewerHandleAction.NEXT, gesture.armed)
+        assertEquals(ViewerHandleAction.PREVIOUS, gesture.armed)
         gesture.move(Cursor(60f, 0f))
         assertNull(gesture.armed)
-        assertEquals(ViewerHandleAction.PREVIOUS, gesture.up(Cursor(80f, 0f), 600))
+        assertEquals(ViewerHandleAction.NEXT, gesture.up(Cursor(80f, 0f), 600))
     }
 
     @Test fun exactDominanceRatioArmsAndDiagonalReleaseClearsEarlierPreview() {
-        assertEquals(ViewerHandleAction.PREVIOUS, gesture().up(Cursor(90f, 60f), 100))
+        assertEquals(ViewerHandleAction.NEXT, gesture().up(Cursor(90f, 60f), 100))
         assertNull(gesture().up(Cursor(90f, 60.5f), 100))
         assertEquals(ViewerHandleAction.OVERVIEW, gesture().up(Cursor(60f, -90f), 100))
         assertNull(gesture().up(Cursor(60.5f, -90f), 100))
@@ -62,7 +62,7 @@ class ViewerHandleGestureTest {
         val gesture = gesture()
         val diagonal = Cursor(90f, 90f)
         gesture.move(Cursor(90f, 0f))
-        assertEquals(ViewerHandleAction.PREVIOUS, gesture.armed)
+        assertEquals(ViewerHandleAction.NEXT, gesture.armed)
         gesture.move(diagonal)
         assertNull(gesture.armed)
         gesture.move(Cursor(90f, 0f))
@@ -130,7 +130,7 @@ class ViewerHandleGestureTest {
 
         val release = gesture()
         release.hold(500)
-        assertEquals(ViewerHandleAction.NEXT, release.up(Cursor(-80f, 0f), 600))
+        assertEquals(ViewerHandleAction.PREVIOUS, release.up(Cursor(-80f, 0f), 600))
     }
 
     @Test fun unavailableGesturesNeverArmOrCommitAsTaps() {

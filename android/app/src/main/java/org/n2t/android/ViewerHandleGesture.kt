@@ -28,7 +28,7 @@ internal class ViewerHandleGesture(private val start: Cursor, private val densit
         val y = abs(dy)
         armed = when {
             x >= 1.5f * y -> {
-                val tab = if (dx < 0) ViewerHandleAction.NEXT else ViewerHandleAction.PREVIOUS
+                val tab = if (dx < 0) ViewerHandleAction.PREVIOUS else ViewerHandleAction.NEXT
                 arm(tab, x, 40f)
             }
             y >= 1.5f * x && dy < 0 -> arm(ViewerHandleAction.OVERVIEW, y, 36f)
