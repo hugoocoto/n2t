@@ -69,7 +69,7 @@ typedef struct {
     pthread_t worker;
     atomic_int handshake;
     unsigned attempts;
-    Uint64 deadline, stable, next_check, show_by;
+    Uint64 deadline, stable, next_check, show_by, active_until;
     const char *live_path;
     struct stat last;
     bool hide_mouse;
@@ -96,7 +96,7 @@ typedef struct {
     bool shm_skip;
     SDL_MouseButtonFlags pressed;
     SDL_FPoint pointer;
-    bool ready, dirty, hovering, pending_move, submitted_input;
+    bool ready, dirty, frames_pending, hovering, pending_move, submitted_input;
     bool wayland, pinching;
     uint16_t finger_axes;
     SDL_FPoint pinch_origin;
@@ -172,10 +172,15 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
 
 static int present_size(app *a, int w, int h, uint32_t ack_stream)
 {
-    a->dirty = false;
-    a->notice.shown = false;
-    if (w <= 0 || h <= 0 || (SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED)) {
+    bool frames_only = a->frames_pending && !a->dirty && !ack_stream;
+    a->frames_pending = a->dirty = false;
+    bool hidden = w <= 0 || h <= 0 || (SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED);
+    if (hidden) a->notice.shown = false;
+    if (hidden || (frames_only && n2t_gui_renderer_frames_unchanged(a->renderer))) {
         a->stats.pending = false;
+#ifdef __linux__
+        a->exact_stream = 0;
+#endif
         return 0;
     }
     const char *status = a->root || (a->desktop && a->revision) ? NULL :
@@ -908,7 +913,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
                 a->exact_sequence = m.sequence;
             }
 #endif
-            a->dirty = true;
+            a->frames_pending = true;
             if (!pending) a->stats.pending = a->stats.enabled;
         }
         return rc;
@@ -1813,7 +1818,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
         if (result != SDL_APP_CONTINUE || !a->ready) {
             if (result == SDL_APP_CONTINUE && a->dirty && present(a))
                 return failure("waiting screen", 0);
-            SDL_Delay(1);
+            if (result == SDL_APP_CONTINUE) SDL_WaitEventTimeout(NULL, 16);
             return result;
         }
     }
@@ -1859,7 +1864,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 #ifndef __EMSCRIPTEN__
             /* Drain scene changes before sending motion. Wait at most once,
              * and never hold up a frame that's ready to present. */
-            if (!received && !waited && !a->dirty &&
+            if (!received && !waited && !a->dirty && !a->frames_pending &&
                 (a->submitted_input || n2t_client_want_write(c))) {
                 waited = true;
                 rc = n2t_client_step(c, 1);
@@ -1926,10 +1931,11 @@ SDL_AppResult SDL_AppIterate(void *appstate)
         a->dirty = true;
     }
 #endif
-    if (a->dirty) {
+    if (a->dirty || a->frames_pending) {
         if (present(a)) return failure("present", 0);
     }
 #ifndef __EMSCRIPTEN__
+    if (received || a->submitted_input) a->active_until = SDL_GetTicks() + 100;
     if (!received && !waited && !a->submitted_input && !n2t_client_want_write(c)) {
 #ifdef __linux__
         if (a->video_stream && a->decoder && !a->video_pixels) {
@@ -1937,7 +1943,13 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             poll(&decoder, 1, 1);
         } else
 #endif
-            SDL_Delay(1);
+        if (SDL_GetTicks() < a->active_until || a->upload.deadline) {
+            struct pollfd input = {n2t_client_fd(c), POLLIN, 0};
+            poll(&input, 1, 2);
+        } else {
+            /* Leave events queued for SDL_AppEvent. Bound the wait for unsolicited I/O. */
+            SDL_WaitEventTimeout(NULL, 16);
+        }
     }
 #endif
     a->submitted_input = false;

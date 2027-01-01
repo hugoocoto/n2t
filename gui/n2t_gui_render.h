@@ -38,6 +38,8 @@ int n2t_gui_renderer_apply_draw_list(n2t_gui_renderer *r, uint32_t surface_id, c
 int n2t_gui_renderer_stage_draw_list(n2t_gui_renderer *r, uint32_t surface_id, const void *payload,
                                      size_t len);
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t surface_id);
+/* At paint time, check whether every commit still matches its retained target. */
+bool n2t_gui_renderer_frames_unchanged(n2t_gui_renderer *r);
 bool n2t_gui_renderer_upload_pending(n2t_gui_renderer *r, uint32_t surface_id);
 /* Retry only committed frames. True requests a repaint. */
 bool n2t_gui_renderer_retry_scaled(n2t_gui_renderer *r);

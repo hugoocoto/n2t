@@ -38,6 +38,7 @@
 
 enum {
     GLYPHS = 1024,
+    MAX_ATLAS = 1024,
     MAX_DEPTH = 64,
     MAX_CLIPS = 256,
     MAX_SIDE = 16384,
@@ -74,7 +75,7 @@ typedef struct {
     n2t_draw_cell_grid_delta grid;
     n2t_draw_fill_rect cursor;
     bool dirty;
-    int count, shift; /* Source row = destination row + shift until painted. */
+    int capacity, count, shift; /* Source row = destination row + shift until painted. */
     terminal_row rows[];
 } terminal;
 
@@ -83,7 +84,8 @@ typedef struct n2t_gui_surface {
     uint64_t generation;
     uint32_t width, height;
     n2t_buf list, pending_list, retry_list, painted_list;
-    terminal *term, *painted;
+    terminal *term, *scratch;
+    bool decode_list, committed;
     SDL_Texture *texture, *scaled;
     SDL_Colorspace texture_colorspace;
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
@@ -105,8 +107,9 @@ typedef struct n2t_gui_surface {
     struct n2t_gui_surface *next;
 } surface;
 
-typedef struct {
-    SDL_Texture *texture;
+typedef struct glyph {
+    struct glyph *next;
+    SDL_Rect rect;
     float size;
     uint16_t style;
     char *key;
@@ -134,7 +137,11 @@ struct n2t_gui_renderer {
 #endif
     float size;
     n2t_grid grid;
-    glyph cache[GLYPHS];
+    SDL_Texture *atlas;
+    int atlas_x, atlas_y, shelf_h, glyph_count;
+    glyph cache[GLYPHS], *buckets[GLYPHS];
+    SDL_Vertex vertices[6 * 128];
+    int vertex_count;
     surface *surfaces;
     n2t_desktop_layer layers[256];
     unsigned layer_count;
@@ -286,16 +293,8 @@ static void clear_raster(surface *s)
     s->raster_dirty = (SDL_Rect){0};
 }
 
-static void drop_painted(surface *s)
-{
-    free(s->painted);
-    s->painted = NULL;
-    n2t_buf_clear(&s->painted_list);
-}
-
 static void clear_terminal_targets(surface *s)
 {
-    drop_painted(s);
     terminal *t = s->term;
     if (!t) return;
     if (t->target) SDL_DestroyTexture(t->target);
@@ -308,7 +307,10 @@ static void drop_terminal(surface *s)
 {
     clear_terminal_targets(s);
     free(s->term);
-    s->term = NULL;
+    free(s->scratch);
+    s->term = s->scratch = NULL;
+    s->decode_list = false;
+    n2t_buf_clear(&s->painted_list);
 }
 
 static void clear_staging(surface *s)
@@ -370,12 +372,6 @@ int n2t_gui_renderer_remove_surface(n2t_gui_renderer *r, uint32_t id)
     return 0;
 }
 
-static void drop_glyph(glyph *g)
-{
-    if (g->texture) SDL_DestroyTexture(g->texture);
-    free(g->key);
-}
-
 void n2t_gui_renderer_reset(n2t_gui_renderer *r)
 {
     if (!r) return;
@@ -391,8 +387,11 @@ void n2t_gui_renderer_reset(n2t_gui_renderer *r)
 
 static void clear_glyphs(n2t_gui_renderer *r)
 {
-    for (int i = 0; i < GLYPHS; i++) drop_glyph(&r->cache[i]);
-    memset(r->cache, 0, sizeof r->cache);
+    for (int i = 0; i < r->glyph_count; i++) free(r->cache[i].key);
+    memset(r->buckets, 0, sizeof r->buckets);
+    r->atlas_x = r->atlas_y = r->shelf_h = r->glyph_count = r->vertex_count = 0;
+    SDL_DestroyTexture(r->atlas);
+    r->atlas = NULL;
 }
 
 static void close_fonts(n2t_gui_renderer *r)
@@ -821,7 +820,7 @@ static int terminal_shift(const terminal *old, const terminal *t, int aligned)
 static terminal *terminal_frame(surface *s)
 {
     if (s->texture || !s->width || oversized(s->width, s->height)) return NULL;
-    n2t_buf *list = &s->pending_list;
+    n2t_buf *list = &s->list;
     n2t_draw_clear clear;
     int n = n2t_decode_draw_clear(&clear, list->data, list->len);
     if (n <= 0 || n2t_rgba_a(clear.color) != 255) return NULL;
@@ -839,22 +838,23 @@ static terminal *terminal_frame(surface *s)
             (cursor.y - d.y) % d.cell_h + cursor.h > d.cell_h)
             return NULL;
     }
-    terminal *t = calloc(1, sizeof *t + rows * sizeof *t->rows);
-    if (!t) return NULL;
-    t->count = rows;
-    t->grid = d;
-    t->clear = clear.color;
-    t->cursor = cursor;
+    terminal *t = s->scratch;
+    if (!t || t->capacity < rows) {
+        t = realloc(t, sizeof *t + rows * sizeof *t->rows);
+        if (!t) return NULL;
+        t->capacity = rows;
+        s->scratch = t;
+    }
+    *t = (terminal){.capacity = t->capacity, .count = rows, .grid = d,
+                    .clear = clear.color, .cursor = cursor};
+    memset(t->rows, 0, rows * sizeof *t->rows);
     int cols = (s->width - d.x) / d.cell_w;
     int last = -1;
     while (d.cells.len) {
         n2t_cell c;
         int len = n2t_decode_cell(&c, d.cells.data, d.cells.len);
         if (len <= 0 || c.row >= rows || c.col >= cols || n2t_rgba_a(c.bg) != 255 ||
-            c.row * cols + c.col <= last) {
-            free(t);
-            return NULL;
-        }
+            c.row * cols + c.col <= last) return NULL;
         last = c.row * cols + c.col;
         n2t_bytes *row = &t->rows[c.row].cells;
         if (!row->len) row->data = d.cells.data;
@@ -864,7 +864,7 @@ static terminal *terminal_frame(surface *s)
     }
 
     terminal *old = s->term;
-    if (!old || !old->target || old->clear != t->clear || old->grid.x != d.x ||
+    if (!old || !old->target || old->dirty || old->clear != t->clear || old->grid.x != d.x ||
         old->grid.y != d.y || old->grid.cell_w != d.cell_w || old->grid.cell_h != d.cell_h)
         return t;
 
@@ -907,19 +907,35 @@ static void terminal_damage(terminal *t, const terminal *old)
     }
 }
 
+static terminal *prepare_terminal(surface *s)
+{
+    if (!s->decode_list) return s->term;
+    s->decode_list = false;
+    /* An identical commit can keep all the borrowed pointers into the old list. */
+    if (s->term && s->list.len == s->painted_list.len &&
+        !memcmp(s->list.data, s->painted_list.data, s->list.len)) {
+        replace_list(&s->list, &s->painted_list);
+        return s->term;
+    }
+    terminal *next = terminal_frame(s);
+    if (!next) {
+        drop_terminal(s);
+        return NULL;
+    }
+    if (next->target) terminal_damage(next, s->term);
+    else clear_terminal_targets(s);
+    s->scratch = s->term;
+    s->term = next;
+    n2t_buf_clear(&s->painted_list);
+    return next;
+}
+
 static void commit_draw_lists(surface *s)
 {
     if (!s->has_pending_list) return;
-    terminal *next = terminal_frame(s);
-    if (!next || !next->target) {
-        drop_terminal(s);
-    } else if (s->painted) {
-        free(s->term);
-    } else {
-        s->painted = s->term;
-        replace_list(&s->painted_list, &s->list);
-    }
-    s->term = next;
+    /* Retain the painted bytes once, even across a burst of commits. */
+    if (s->term && !s->decode_list) replace_list(&s->painted_list, &s->list);
+    s->decode_list = true;
     replace_list(&s->list, &s->pending_list);
     s->has_list = true;
     s->has_pending_list = false;
@@ -1329,6 +1345,7 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
     if (!r || !id) return -EINVAL;
     surface *s = lookup(r, id, false);
     if (!s) return 0;
+    s->committed = true;
 #ifdef N2T_GUI_GPU_LINK
     if (s->gpu_visible) {
         if (s->pixels) s->raster_dirty = (SDL_Rect){0, 0, s->pixels->w, s->pixels->h};
@@ -1361,6 +1378,19 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
     }
     commit_draw_lists(s);
     return 0;
+}
+
+bool n2t_gui_renderer_frames_unchanged(n2t_gui_renderer *r)
+{
+    bool found = false;
+    for (surface *s = r->surfaces; s; s = s->next) {
+        if (!s->committed) continue;
+        terminal *t = prepare_terminal(s);
+        if (!t || !t->target || t->dirty || s->retry_pixels) return false;
+        s->committed = false;
+        found = true;
+    }
+    return found;
 }
 
 bool n2t_gui_renderer_video_target(n2t_gui_renderer *r, uint32_t id, uint32_t w, uint32_t h)
@@ -1599,14 +1629,47 @@ static TTF_Font *fallback_font(n2t_gui_renderer *r, n2t_string str, float size)
 }
 #endif
 
-static SDL_Texture *get_glyph(n2t_gui_renderer *r, n2t_string str, float size, uint16_t style)
+static bool flush_glyphs(n2t_gui_renderer *r)
 {
-    uint32_t hash = (uint32_t)(size * 64) + style;
-    for (uint32_t i = 0; i < str.len; i++) hash = hash * 16777619u ^ (uint8_t)str.data[i];
-    glyph *g = &r->cache[hash % GLYPHS];
-    if (g->texture && g->len == str.len && g->size == size && g->style == style &&
-        !memcmp(g->key, str.data, str.len))
-        return g->texture;
+    int n = r->vertex_count;
+    r->vertex_count = 0;
+    return !n || SDL_RenderGeometry(r->sdl, r->atlas, r->vertices, n, NULL, 0);
+}
+
+/* Pack shelves in a bounded atlas. The caller submits outstanding quads before
+ * a miss, so growth and eviction can safely recycle all texture coordinates. */
+static bool pack_glyph(n2t_gui_renderer *r, SDL_Surface *bitmap, SDL_Rect *rect)
+{
+    int w = bitmap->w, h = bitmap->h;
+    if (w > MAX_ATLAS || h > MAX_ATLAS || bitmap->format != SDL_PIXELFORMAT_ARGB8888)
+        return false;
+    int side = r->atlas ? r->atlas->w : 0;
+    if (r->atlas_x + w > side) {
+        r->atlas_y += r->shelf_h;
+        r->atlas_x = r->shelf_h = 0;
+    }
+    if (w > side || r->atlas_y + h > side || r->glyph_count == GLYPHS) {
+        int next = side ? SDL_min(side * 2, MAX_ATLAS) : 256;
+        while (next < w || next < h) next *= 2;
+        if (exceeds_texture_limit(r->sdl, next, next)) return false;
+        clear_glyphs(r);
+        r->atlas = SDL_CreateTexture(r->sdl, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC,
+                                     next, next);
+        if (!r->atlas || !SDL_SetTextureBlendMode(r->atlas, SDL_BLENDMODE_BLEND)) {
+            clear_glyphs(r);
+            return false;
+        }
+    }
+    *rect = (SDL_Rect){r->atlas_x, r->atlas_y, w, h};
+    if (!SDL_UpdateTexture(r->atlas, rect, bitmap->pixels, bitmap->pitch)) return false;
+    r->atlas_x += w;
+    r->shelf_h = SDL_max(r->shelf_h, h);
+    return true;
+}
+
+static SDL_Texture *load_glyph(n2t_gui_renderer *r, n2t_string str, float size, uint16_t style,
+                               glyph **bucket, SDL_Rect *rect)
+{
     TTF_Font *font = r->font;
     TTF_FontStyleFlags primary = TTF_GetFontStyle(font);
     TTF_FontStyleFlags requested = primary | style;
@@ -1634,18 +1697,40 @@ static SDL_Texture *get_glyph(n2t_gui_renderer *r, n2t_string str, float size, u
         bitmap = TTF_RenderText_Blended(font, str.data, str.len, (SDL_Color){255, 255, 255, 255});
     if (flags != saved) TTF_SetFontStyle(font, saved);
     if (!bitmap) return NULL;
-    SDL_Texture *texture = SDL_CreateTextureFromSurface(r->sdl, bitmap);
-    SDL_DestroySurface(bitmap);
-    if (!texture) return NULL;
+    SDL_Texture *texture;
     char *key = malloc(str.len);
-    if (!key) {
-        SDL_DestroyTexture(texture);
-        return NULL;
+    if (key && pack_glyph(r, bitmap, rect)) {
+        memcpy(key, str.data, str.len);
+        glyph *g = &r->cache[r->glyph_count++];
+        *g = (glyph){*bucket, *rect, size, style, key, str.len};
+        *bucket = g;
+        texture = r->atlas;
+    } else {
+        free(key);
+        *rect = (SDL_Rect){0, 0, bitmap->w, bitmap->h};
+        texture = SDL_CreateTextureFromSurface(r->sdl, bitmap);
     }
-    memcpy(key, str.data, str.len);
-    drop_glyph(g);
-    *g = (glyph){texture, size, style, key, str.len};
+    SDL_DestroySurface(bitmap);
     return texture;
+}
+
+static bool queue_glyph(n2t_gui_renderer *r, SDL_Rect src, SDL_FRect dst, uint32_t fg)
+{
+    if (r->vertex_count == SDL_arraysize(r->vertices) && !flush_glyphs(r)) return false;
+    SDL_FColor color = {n2t_rgba_r(fg) / 255.f, n2t_rgba_g(fg) / 255.f,
+                        n2t_rgba_b(fg) / 255.f, n2t_rgba_a(fg) / 255.f};
+    float scale = 1.f / r->atlas->w;
+    float u = src.x * scale, v = src.y * scale;
+    float right = (src.x + src.w) * scale, bottom = (src.y + src.h) * scale;
+    SDL_Vertex *q = r->vertices + r->vertex_count;
+    q[0] = (SDL_Vertex){{dst.x, dst.y}, color, {u, v}};
+    q[1] = (SDL_Vertex){{dst.x + dst.w, dst.y}, color, {right, v}};
+    q[2] = (SDL_Vertex){{dst.x + dst.w, dst.y + dst.h}, color, {right, bottom}};
+    q[3] = q[0];
+    q[4] = q[2];
+    q[5] = (SDL_Vertex){{dst.x, dst.y + dst.h}, color, {u, bottom}};
+    r->vertex_count += 6;
+    return true;
 }
 
 /* Block elements tile the cell exactly, even when the font has fractional bearings. */
@@ -1694,9 +1779,27 @@ static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, fl
         size_t left = str.len;
         cp = SDL_StepUTF8(&p, &left);
         if ((cp >= 0x2580 && cp <= 0x2590) || (cp >= 0x2594 && cp <= 0x259f))
-            return draw_block(r->sdl, (SDL_Rect){(int)x, (int)y, cw, ch}, cp, fg);
+            return flush_glyphs(r) && draw_block(r->sdl, (SDL_Rect){(int)x, (int)y, cw, ch}, cp, fg);
     }
-    SDL_Texture *t = r->font ? get_glyph(r, str, size, style) : NULL;
+    SDL_Rect rect;
+    SDL_Texture *t = NULL;
+    if (r->font) {
+        uint32_t hash = (uint32_t)(size * 64) + style;
+        for (uint32_t i = 0; i < str.len; i++) hash = hash * 16777619u ^ (uint8_t)str.data[i];
+        glyph **bucket = &r->buckets[hash % GLYPHS];
+        for (glyph *g = *bucket; g; g = g->next) {
+            if (g->len == str.len && g->size == size && g->style == style &&
+                !memcmp(g->key, str.data, str.len)) {
+                rect = g->rect;
+                t = r->atlas;
+                break;
+            }
+        }
+        if (!t) {
+            if (!flush_glyphs(r)) return false;
+            t = load_glyph(r, str, size, style, bucket, &rect);
+        }
+    }
     if (!t) {
         char fallback[2] = {str.len == 1 ? str.data[0] : '?', 0};
         const int side = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
@@ -1714,28 +1817,33 @@ static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, fl
         if (clip_cell && !SDL_SetRenderClipRect(r->sdl, &saved)) return false;
         return ok;
     }
-    SDL_FRect dst = {x, y, (float)t->w, (float)t->h};
+    SDL_FRect dst = {x, y, (float)rect.w, (float)rect.h};
     SDL_FRect src;
+    SDL_RectToFRect(&rect, &src);
     bool box = (cp >= 0x2500 && cp <= 0x2503) || (cp >= 0x250c && cp <= 0x254b) ||
                (cp >= 0x2550 && cp <= 0x2570) || (cp >= 0x2574 && cp <= 0x257f);
     if (box) {
         /* Sample inside the antialiased ends of continuous box strokes. */
-        if (!SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST)) return false;
-        int dx = t->w / 8, dy = t->h / 8;
-        src = (SDL_FRect){dx, dy, t->w - 2 * dx, t->h - 2 * dy};
+        int dx = rect.w / 8, dy = rect.h / 8;
+        src = (SDL_FRect){rect.x + dx, rect.y + dy, rect.w - 2 * dx, rect.h - 2 * dy};
         dst.w = cw;
         dst.h = ch;
     } else if (cw && ch) {
-        if (t->w > cw || t->h > ch) {
-            float scale = SDL_min((float)cw / t->w, (float)ch / t->h);
-            dst.w = SDL_max(1, SDL_roundf(t->w * scale));
-            dst.h = SDL_max(1, SDL_roundf(t->h * scale));
+        if (rect.w > cw || rect.h > ch) {
+            float scale = SDL_min((float)cw / rect.w, (float)ch / rect.h);
+            dst.w = SDL_max(1, SDL_roundf(rect.w * scale));
+            dst.h = SDL_max(1, SDL_roundf(rect.h * scale));
         }
         dst.x += (float)((cw - (int)dst.w) / 2);
         dst.y += (float)((ch - (int)dst.h) / 2);
     }
-    return SDL_SetTextureColorMod(t, n2t_rgba_r(fg), n2t_rgba_g(fg), n2t_rgba_b(fg)) &&
-           SDL_SetTextureAlphaMod(t, n2t_rgba_a(fg)) && SDL_RenderTexture(r->sdl, t, box ? &src : NULL, &dst);
+    if (!box && t == r->atlas) return queue_glyph(r, rect, dst, fg);
+    bool ok = flush_glyphs(r) && (!box || SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST)) &&
+              SDL_SetTextureColorMod(t, n2t_rgba_r(fg), n2t_rgba_g(fg), n2t_rgba_b(fg)) &&
+              SDL_SetTextureAlphaMod(t, n2t_rgba_a(fg)) && SDL_RenderTexture(r->sdl, t, &src, &dst);
+    if (t != r->atlas) SDL_DestroyTexture(t);
+    else if (!SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR)) ok = false;
+    return ok;
 }
 
 static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, int64_t oy,
@@ -1745,6 +1853,7 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
     /* Rasterize at the producer's cell size before fitting the entire surface. */
     float scale = SDL_min((float)cw / r->grid.cw, (float)ch / r->grid.ch);
     float size = SDL_clamp(r->size * scale, 1, MAX_FONT);
+    r->vertex_count = 0;
     SDL_Rect run = {0};
     uint32_t bg = 0;
     while (d.cells.len) {
@@ -1765,7 +1874,7 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
                 run.w += rect.w;
                 continue;
             }
-            if (!fill(r->sdl, run, bg)) return false;
+            if (!flush_glyphs(r) || !fill(r->sdl, run, bg)) return false;
             run.w = 0;
         }
         if (!rect.w) continue;
@@ -1777,9 +1886,11 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
         uint16_t style = 0;
         if (c.style & N2T_CELL_STYLE_BOLD) style |= TTF_STYLE_BOLD;
         if (c.style & N2T_CELL_STYLE_ITALIC) style |= TTF_STYLE_ITALIC;
-        if ((!skip_bg && !fill(r->sdl, rect, c.bg)) ||
+        if ((!skip_bg && (!flush_glyphs(r) || !fill(r->sdl, rect, c.bg))) ||
             !draw_glyph(r, c.grapheme, (float)x, (float)y, size, style, c.fg, cw, ch, cleared != NULL))
             return false;
+        if ((c.style & (N2T_CELL_STYLE_UNDERLINE | N2T_CELL_STYLE_STRIKETHROUGH)) &&
+            !flush_glyphs(r)) return false;
         if ((c.style & N2T_CELL_STYLE_UNDERLINE) &&
             !fill(r->sdl, intersect(clip, x, y + SDL_max(ch - 2, 0), cw, 1), c.fg))
             return false;
@@ -1787,12 +1898,13 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
             !fill(r->sdl, intersect(clip, x, y + ch / 2, cw, 1), c.fg))
             return false;
     }
-    return fill(r->sdl, run, bg);
+    return flush_glyphs(r) && fill(r->sdl, run, bg);
 }
 
 static bool text_run(n2t_gui_renderer *r, n2t_draw_text_run t, int64_t ox, int64_t oy,
                      SDL_Rect clip)
 {
+    r->vertex_count = 0;
     bool fixed = t.size < 1;
     float size = fixed ? r->size : t.size;
     float x = (float)ox + t.x, y = (float)oy + t.y;
@@ -1817,7 +1929,7 @@ static bool text_run(n2t_gui_renderer *r, n2t_draw_text_run t, int64_t ox, int64
             return false;
         x += (float)width;
     }
-    return true;
+    return flush_glyphs(r);
 }
 
 static bool rounded(SDL_Renderer *s, n2t_draw_rounded_rect d, int64_t ox, int64_t oy, SDL_Rect clip)
@@ -1970,17 +2082,13 @@ static bool paint_terminal(n2t_gui_renderer *r, terminal *t, bool full)
 
 static bool render_list(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect bounds, unsigned depth)
 {
-    terminal *t = s->term;
+    terminal *t = prepare_terminal(s);
     SDL_Renderer *out = f->r->sdl;
     /* CLEAR covers the caller's entire clip, even for an out-of-range BLIT. */
     if (!t || s->texture || bounds.x < ox || bounds.y < oy ||
         bounds.x + bounds.w > ox + s->width || bounds.y + bounds.h > oy + s->height)
         return commands(f, s, ox, oy, bounds, depth);
 
-    if (s->painted) {
-        terminal_damage(t, s->painted);
-        drop_painted(s);
-    }
     bool full = !t->target;
     if (t->shift) {
         SDL_Texture *previous = t->target;
@@ -2097,7 +2205,10 @@ static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Re
             ok = SDL_RenderTexture(out, s->texture, NULL, &dst);
         }
         /* An explicit empty DRAW_LIST publishes a cleared layer. */
-        if (s->has_list && !s->list.len) f->r->has_content = true;
+        if (s->has_list && !s->list.len) {
+            if (s->decode_list) drop_terminal(s);
+            f->r->has_content = true;
+        }
         if (ok && s->list.len) ok = render_list(f, s, ox, oy, bounds, depth);
     }
     for (child *c = s->children; ok && c; c = c->next) {
@@ -2319,6 +2430,7 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_str
     if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
     SDL_Renderer *out = r->sdl;
     r->retry_scaled = false;
+    for (surface *s = r->surfaces; s; s = s->next) s->committed = false;
     if (notice) notice->shown = false;
     SDL_Rect content = n2t_gui_content(w, h, origin);
     if (content.h) {

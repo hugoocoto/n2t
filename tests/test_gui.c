@@ -58,11 +58,15 @@ static bool benchmark, paired;
 #include <stdatomic.h>
 #define HAVE_VIDEO_TESTS 1
 static bool automatic, production, lossless, matched, missed;
-static bool fail_present, fail_scaled;
-static unsigned target_creations;
+static bool fail_present, fail_scaled, fail_atlas;
+static unsigned target_creations, atlas_creations, presents;
 SDL_Texture *__real_SDL_CreateTexture(SDL_Renderer *, SDL_PixelFormat, SDL_TextureAccess, int, int);
 SDL_Texture *__wrap_SDL_CreateTexture(SDL_Renderer *r, SDL_PixelFormat fmt, SDL_TextureAccess access, int w, int h)
 {
+    if (access == SDL_TEXTUREACCESS_STATIC && fmt == SDL_PIXELFORMAT_ARGB8888) {
+        if (fail_atlas) return NULL;
+        ++atlas_creations;
+    }
     if (access == SDL_TEXTUREACCESS_TARGET) ++target_creations;
     if (fail_scaled && access == SDL_TEXTUREACCESS_TARGET) {
         fail_scaled = false;
@@ -75,6 +79,7 @@ SDL_Texture *__wrap_SDL_CreateTexture(SDL_Renderer *r, SDL_PixelFormat fmt, SDL_
 bool __real_SDL_RenderPresent(SDL_Renderer *);
 bool __wrap_SDL_RenderPresent(SDL_Renderer *r)
 {
+    ++presents;
     if (!fail_present) return __real_SDL_RenderPresent(r);
     fail_present = false;
     return false;
@@ -135,11 +140,11 @@ static int viewer_wait(struct pollfd *fds, nfds_t count, int timeout)
     return 0;
 }
 
-static void record_delay(Uint32 ms)
+static bool record_wait(SDL_Event *event, Sint32 ms)
 {
-    CHECK(ms == 1);
+    CHECK(!event && ms == 16);
     ++delays;
-    if (benchmark) SDL_Delay(ms);
+    return benchmark && SDL_WaitEventTimeout(event, ms);
 }
 
 static int viewer_step(n2t_client *c, int timeout)
@@ -329,7 +334,7 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
 #define SDL_HasClipboardData(type) (!strcmp(type, "image/png"))
 #define SDL_GetClipboardData(type, size) (*(size) = 8, SDL_strdup("\211PNG\r\n\032\n"))
 #define SDL_GetClipboardText() read_host_text()
-#define SDL_Delay record_delay
+#define SDL_WaitEventTimeout record_wait
 #define SDL_GetWindowFlags(w) (minimized ? SDL_WINDOW_MINIMIZED : SDL_GetWindowFlags(w))
 #define SDL_GetRenderOutputSize viewer_output_size
 #define n2t_client_step viewer_step
@@ -350,7 +355,7 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
 #undef n2t_client_step
 #undef SDL_GetWindowFlags
 #undef SDL_GetRenderOutputSize
-#undef SDL_Delay
+#undef SDL_WaitEventTimeout
 #undef SDL_GetKeyboardFocus
 #undef n2t_client_get_info
 #undef SDL_HasClipboardText
@@ -1595,6 +1600,7 @@ static void test_stats(app *a, n2t_client *peer)
 
 static void test_viewer_wait(app *a, n2t_client *peer)
 {
+    a->active_until = 0;
     delays = waits = 0;
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(delays == 1 && !waits);
@@ -4373,6 +4379,53 @@ static void test_video(SDL_Renderer *gpu)
 }
 #endif
 
+#ifdef __linux__
+static void test_terminal_presents(SDL_Renderer *out)
+{
+    n2t_transport *viewer, *server;
+    CHECK(!n2t_transport_socketpair(&viewer, &server));
+    n2t_client *peer = n2t_client_from_transport(server);
+    app a = {.client = n2t_client_from_transport(viewer), .root = ROOT, .sdl = out,
+             .renderer = n2t_gui_renderer_create(out, NULL, 16, NULL),
+             .window = SDL_CreateWindow("test", WIDTH, HEIGHT, SDL_WINDOW_HIDDEN)};
+    CHECK(a.window && a.renderer && a.client && peer);
+    CHECK(!n2t_gui_renderer_configure(a.renderer, ROOT, WIDTH, HEIGHT));
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    for (unsigned i = 1; i <= 9; i++) {
+        unsigned before = presents;
+        n2t_draw_builder_reset(&b);
+        if (i == 2) {
+            /* A superseded empty list must not discard the painted target. */
+            CHECK(!n2t_client_send_draw_list(peer, ROOT, &b));
+            CHECK(!n2t_client_frame_commit(peer, ROOT, 2 * i - 1));
+        }
+        CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0x102030ff}));
+        CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){0, 0, 10, 16, {0}}));
+        if (i >= 3)
+            CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){10, 16, 2, 16, 0xffeeccff}));
+        CHECK(!n2t_client_send_draw_list(peer, ROOT, &b));
+        CHECK(!n2t_client_frame_commit(peer, ROOT, 2 * i) && !n2t_client_flush(peer, 0));
+        if (i == 5) CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_EXPOSED}) == SDL_APP_CONTINUE);
+        if (i == 6) CHECK(SDL_AppEvent(&a, &(SDL_Event){.window = {
+            .type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = WIDTH, .data2 = HEIGHT}}) == SDL_APP_CONTINUE);
+        if (i == 7) upload_status(&a, "Completed");
+        if (i == 8) CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_RENDER_DEVICE_RESET}) == SDL_APP_CONTINUE);
+        CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE);
+        CHECK(presents == before + (i != 2 && i != 4 && i != 9));
+        if (i == 2) receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+        n2t_bytes data = receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+        n2t_frame_ack ack;
+        CHECK(n2t_decode_frame_ack(&ack, data.data, data.len) == (int)data.len && ack.sequence == 2 * i);
+    }
+    n2t_draw_builder_free(&b);
+    n2t_gui_renderer_destroy(a.renderer);
+    SDL_DestroyWindow(a.window);
+    n2t_client_destroy(a.client);
+    n2t_client_destroy(peer);
+}
+#endif
+
 static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out)
 {
     enum { W = 92, H = 88, X = 3, Y = 4, CW = 12, CH = 10, ROWS = 8 };
@@ -4388,15 +4441,17 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
     for (unsigned frame = 0; frame < SDL_arraysize(top); frame++) {
         n2t_draw_builder_reset(&b);
         CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){bg}));
-        uint8_t bytes[ROWS * 3 * 24];
+        uint8_t bytes[ROWS * 5 * 24];
         unsigned len = 0;
         for (int row = 0; row < ROWS; row++) {
             char marker = 'A' + (top[frame] + row) % 26;
             n2t_cell cells[] = {
                 {.row = row, .col = 0, .bg = bg, .fg = fg, .grapheme = {&marker, 1}},
                 {.row = row, .col = 2, .bg = bg, .fg = fg, .grapheme = {"中", 3}},
+                {.row = row, .col = 3, .bg = bg, .fg = 0xffaa3399, .grapheme = {"x", 1}},
                 {.row = row, .col = 4, .bg = 0x776655ff, .fg = fg, .grapheme = {"e\xcc\x81", 3},
                  .style = N2T_CELL_STYLE_BOLD | N2T_CELL_STYLE_UNDERLINE},
+                {.row = row, .col = 5, .bg = bg, .fg = fg, .grapheme = {"─", 3}},
             };
             for (unsigned i = 0; i < SDL_arraysize(cells); i++) {
                 int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cells[i]);
@@ -4422,6 +4477,7 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
         SDL_Surface *images[2];
         for (int ref = 0; ref < 2; ref++) {
 #ifdef __linux__
+            fail_atlas = ref;
             if (!ref && frame == 1) fail_scaled = true;
             unsigned before = target_creations;
 #endif
@@ -4430,6 +4486,7 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
             else
                 CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, W, H));
 #ifdef __linux__
+            fail_atlas = false;
             CHECK(!fail_scaled);
             /* Frame 10 has one target. The net +3 shift needs a second for the copy. */
             if (!ref && frame == 13) CHECK(target_creations == before + 1);
@@ -4448,7 +4505,7 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
     n2t_draw_builder_free(&b);
 }
 
-static void test_terminal_cache_eviction(n2t_gui_renderer *r, SDL_Renderer *out)
+static void test_terminal_cache_eviction(n2t_gui_renderer *r, n2t_gui_renderer *ref, SDL_Renderer *out)
 {
     enum { COLS = 257, ROWS = 5, CW = 7, CH = 14, W = COLS * CW, H = ROWS * CH };
     uint8_t bytes[COLS * ROWS * 20];
@@ -4470,14 +4527,35 @@ static void test_terminal_cache_eviction(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_draw_builder_init(&b));
     CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0x102030ff}));
     CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){0, 0, CW, CH, {bytes, len}}));
-    submit(r, ROOT, &b);
+    n2t_bytes list;
+    CHECK(!n2t_draw_builder_finish(&b, &list));
+    CHECK(!n2t_gui_renderer_apply_draw_list(r, ROOT, list.data, list.len));
+    CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 1, 1, 0}));
+    submit(ref, ROOT, &b);
     n2t_draw_builder_free(&b);
 
     SDL_Texture *target = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, W, H);
     CHECK(target && SDL_SetRenderTarget(out, target));
+    reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
+#ifdef __linux__
+    unsigned before = atlas_creations;
+#endif
     CHECK(!n2t_gui_renderer_render_only(r, ROOT, W, H));
     SDL_Surface *image = SDL_RenderReadPixels(out, NULL);
-    CHECK(image && SDL_SetRenderTarget(out, NULL));
+#ifdef __linux__
+    CHECK(atlas_creations >= before + 2);
+    fail_atlas = true;
+#endif
+    CHECK(!n2t_gui_renderer_render_only(ref, ROOT, W, H));
+    SDL_Surface *generic = SDL_RenderReadPixels(out, NULL);
+#ifdef __linux__
+    fail_atlas = false;
+#endif
+    CHECK(image && generic && SDL_SetRenderTarget(out, NULL));
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            expect_pixel(image, x, y, pixel(generic, x, y));
+    SDL_DestroySurface(generic);
     SDL_DestroyTexture(target);
     bool ink = false;
     for (int y = 0; y < CH; ++y)
@@ -4552,12 +4630,14 @@ static void test_terminal_damage_replay(SDL_Renderer *out)
             SDL_Surface *images[2];
             for (int ref = 0; ref < 2; ref++) {
 #ifdef __linux__
+                fail_atlas = ref;
                 if (!ref && !mode && frame == 9) fail_scaled = true;
 #endif
                 if (mode == 0) CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, w, h));
                 if (mode == 1) CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, w, h));
                 if (mode == 2) CHECK(!n2t_gui_renderer_desktop(r[ref]));
 #ifdef __linux__
+                fail_atlas = false;
                 CHECK(!fail_scaled);
 #endif
                 images[ref] = SDL_RenderReadPixels(out, NULL);
@@ -4571,7 +4651,10 @@ static void test_terminal_damage_replay(SDL_Renderer *out)
         }
     }
     test_terminal_shift_replay(r, out);
-    test_terminal_cache_eviction(r[0], out);
+    test_terminal_cache_eviction(r[0], r[1], out);
+#ifdef __linux__
+    test_terminal_presents(out);
+#endif
     n2t_draw_builder_free(&b);
     n2t_gui_renderer_destroy(r[0]);
     n2t_gui_renderer_destroy(r[1]);
