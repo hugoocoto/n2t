@@ -458,6 +458,12 @@ endif
 
 all: $(TESTS) programs
 
+.PHONY: n2t-iroh
+n2t-iroh:
+	cargo build --manifest-path iroh/Cargo.toml --release --package n2t-iroh
+	@mkdir -p "$(BUILD_DIR)"
+	cp iroh/target/release/n2t-iroh "$(BUILD_DIR)/n2t-iroh"
+
 .PHONY: core term headless-apps programs
 CORE_PROGRAMS := $(BUILD_DIR)/n2t-server
 core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
@@ -568,7 +574,7 @@ smoke-viewer-close: $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server gui bo
 # Frozen releases live under build/dist. Only remove generated outputs.
 clean:
 	$(RM) -r $(OBJ_DIR) $(CONFIG) $(FONTCONFIG_STAMP) $(CORE_LIB) $(N2T_LIB) $(ALL_STAGED) $(PROGRAMS) $(BUILD_DIR)/n2t-web $(TESTS) \
-		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t_config.lua probe-wl.so probe-x11.so wasm) \
+		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t-iroh n2t_config.lua probe-wl.so probe-x11.so wasm) \
 		$(addprefix $(BUILD_DIR)/,n2t-video plugins/n2t-video video-helper video-test video-profile game-video) \
 		$(addprefix $(TEST_DIR)/,bench native smoke_host test_cli_native test_popout)
 

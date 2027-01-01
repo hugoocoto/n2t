@@ -1,0 +1,12 @@
+[Unit]
+Description=n2t Iroh transport for loopback SSH
+
+[Service]
+ExecStart=%h/.local/bin/n2t-iroh serve
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

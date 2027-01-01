@@ -1,0 +1,16 @@
+[package]
+name = "n2t-iroh-android"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "n2t_iroh"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+jni = "0.21"
+tokio.workspace = true
+tokio-util = "0.7"
