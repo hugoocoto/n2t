@@ -5,6 +5,7 @@ extern "C" {
 #include <qrcodegen/qrcodegen.h>
 }
 #include <arpa/inet.h>
+#include <charconv>
 #include <fstream>
 #include <ifaddrs.h>
 #include <memory>
@@ -34,11 +35,13 @@ constexpr char usage[] = R"(usage: n2t pair [--host HOST [--alt HOST] | --tailsc
 Show a pairing QR in the terminal or use --gui to open a window.
 SSH defaults to LAN, port 22, current user and local Ed25519 host key.
 When both networks are detected, the default SSH QR includes LAN and Tailscale.
-Live SSH pairing and the manager can start n2t-iroh after a successful
-n2t-iroh serve or with N2T_IROH_AUTO=1. Set N2T_IROH_AUTO=0 to skip
-startup and still use a running daemon on the same SSH port.
---iroh supplies a 52-character z-base-32 endpoint ID even when offline.
-If --host points to another machine, use --no-iroh or that machine's --iroh ID.
+Live local SSH pairing reuses n2t-iroh on the same SSH port or starts it
+when installed. It needs an absolute XDG_RUNTIME_DIR and may contact
+discovery and relay services. The manager restores the saved loopback address and port.
+Use --no-iroh or set N2T_IROH_AUTO=0 to skip automatic startup and omit
+the ID even when the daemon is running. For remote hosts, supply their
+own 52-character z-base-32 endpoint ID with --iroh, even when offline.
+Without n2t-iroh, desktop import uses a direct SSH address when available.
 Press Tab during enrollment or in the GUI for older cards, or use --no-iroh
 for one address (v1) or two (v2).
 --alt adds a second SSH host to --host. Dual enrollment requires two specific IPv4 addresses.
@@ -139,10 +142,28 @@ string iroh_request(const string &dir, const string &request, double end = 0)
     return {};
 }
 
-string iroh_program()
+string find_iroh_program()
 {
-    fs::path sibling = binary.parent_path() / "n2t-iroh";
-    return sibling.is_absolute() && !access(sibling.c_str(), X_OK) ? sibling.string() : "n2t-iroh";
+    auto available = [](const fs::path &path) {
+        std::error_code ec;
+        return path.is_absolute() && fs::is_regular_file(path, ec) && !access(path.c_str(), X_OK);
+    };
+    auto sibling = binary.parent_path() / "n2t-iroh";
+    if (available(sibling))
+        return sibling.string();
+    std::istringstream paths(env("PATH"));
+    for (string dir; std::getline(paths, dir, ':');) {
+        auto path = fs::path(dir) / "n2t-iroh";
+        if (available(path))
+            return path.string();
+    }
+    return {};
+}
+
+const string &iroh_program()
+{
+    static const string program = find_iroh_program();
+    return program;
 }
 
 string local_id(const string &reply, int port)
@@ -151,38 +172,73 @@ string local_id(const string &reply, int port)
     return valid_iroh(id) && reply == id + " " + to_string(port) + "\n" ? id : "";
 }
 
-bool iroh_enabled()
+uint32_t positive_decimal(std::string_view value)
 {
-    auto setting = env("N2T_IROH_AUTO");
-    if (setting == "0" || setting == "1")
-        return setting == "1";
+    if (value.empty() || value.front() == '0')
+        return 0;
+    uint32_t number{};
+    const auto end = value.data() + value.size();
+    auto result = std::from_chars(value.data(), end, number);
+    return result.ec == std::errc{} && result.ptr == end ? number : 0;
+}
+
+std::pair<string, uint16_t> saved_iroh_address()
+{
     fs::path state = env("XDG_STATE_HOME");
     if (!state.is_absolute())
         state = fs::path(env("HOME")) / ".local/state";
     if (!state.is_absolute())
-        return false;
+        return {};
     Fd dir(open((state / "n2t").c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat st{};
     if (dir < 0 || fstat(dir, &st) || st.st_uid != getuid() || (st.st_mode & 077))
-        return false;
-    return !fstatat(dir, "iroh.enabled", &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) &&
-           st.st_uid == getuid() && st.st_nlink == 1 && (st.st_mode & 07777) == 0600;
-}
-} // namespace
-
-string ensure_iroh_daemon(int ssh_port)
-{
-    const string runtime = env("XDG_RUNTIME_DIR");
-    if (ssh_port < 1 || ssh_port > UINT16_MAX || !fs::path(runtime).is_absolute())
         return {};
-    string dir = runtime + "/n2t";
+    Fd marker(openat(dir, "iroh.enabled", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
+    char buf[sizeof "[::1%4294967295]:65535\n"];
+    if (marker < 0 || fstat(marker, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        st.st_nlink != 1 || (st.st_mode & 07777) != 0600 || st.st_size >= off_t(sizeof buf))
+        return {};
+    auto n = read(marker, buf, sizeof buf);
+    if (n < 0 || n != st.st_size)
+        return {};
+    if (!n)
+        return {"127.0.0.1", 22}; // Legacy markers were empty.
+    if (buf[n - 1] != '\n')
+        return {};
+    std::string_view line(buf, n - 1);
+    string host = "127.0.0.1";
+    if (auto colon = line.rfind(':'); colon != string::npos) {
+        host = line.substr(0, colon);
+        line.remove_prefix(colon + 1);
+        if (host.rfind("[::1%", 0) == 0 && host.back() == ']') {
+            if (!positive_decimal(std::string_view(host).substr(5, host.size() - 6)))
+                return {};
+        } else if (host != "[::1]") {
+            in_addr ip;
+            char text[INET_ADDRSTRLEN];
+            if (inet_pton(AF_INET, host.c_str(), &ip) != 1 || (ntohl(ip.s_addr) >> 24) != 127 ||
+                !inet_ntop(AF_INET, &ip, text, sizeof text) || host != text)
+                return {};
+        }
+    }
+    auto port = positive_decimal(line);
+    if (!port || port > UINT16_MAX)
+        return {};
+    return {host, port};
+}
+
+string ensure_iroh_daemon(const string &dir, int ssh_port, const string &host = "127.0.0.1")
+{
     const double end = now() + 3;
     auto reply = iroh_request(dir, "ID", end);
-    if (!reply.empty() || !iroh_enabled())
+    if (!reply.empty())
         return local_id(reply, ssh_port);
+    auto program = iroh_program();
+    if (program.empty())
+        return {};
     try {
         Fd sink(check(open("/dev/null", O_WRONLY | O_CLOEXEC)));
-        Process daemon({iroh_program(), "serve", "--ssh-addr", "127.0.0.1:" + to_string(ssh_port)});
+        Process daemon({program, "serve", "--ssh-addr", host + ":" + to_string(ssh_port)});
         daemon.daemon = true;
         daemon.dup_fds.emplace_back(sink, STDERR_FILENO);
         PendingViewer starter;
@@ -207,6 +263,17 @@ string ensure_iroh_daemon(int ssh_port)
         // Direct SSH pairing also works without the optional executable.
     }
     return {};
+}
+} // namespace
+
+void restore_iroh_daemon()
+{
+    const string runtime = env("XDG_RUNTIME_DIR");
+    if (env("N2T_IROH_AUTO") == "0" || !fs::path(runtime).is_absolute())
+        return;
+    auto [host, port] = saved_iroh_address();
+    if (port)
+        ensure_iroh_daemon(runtime + "/n2t", port, host);
 }
 
 namespace
@@ -370,6 +437,8 @@ void ssh_defaults(PairCard &card, const Env &flags)
     if (card.fingerprint.size() != 50 || card.fingerprint.compare(0, 7, "SHA256:") ||
         card.fingerprint.find_first_not_of(string(alnum) + "+/", 7) != string::npos)
         throw runtime_error("expected an OpenSSH SHA256 fingerprint");
+    if (flags.count("--iroh") && !valid_iroh(flags.at("--iroh")))
+        throw runtime_error("expected a canonical 52-character z-base-32 Iroh endpoint ID");
 }
 
 volatile sig_atomic_t interrupted;
@@ -626,22 +695,73 @@ size_t select_hosts(vector<PairCard> &cards, PairCard card, const Env &flags, bo
     return tail ? cards.size() - 1 : 0;
 }
 
+// Never infer ownership of a remote address from DNS or a wildcard dual listener.
+bool local_host(const string &host)
+{
+    if (!strcasecmp(host.c_str(), "localhost"))
+        return true;
+    in_addr v4{};
+    in6_addr v6{};
+    unsigned scope = 0;
+    bool ipv4 = inet_pton(AF_INET, host.c_str(), &v4) == 1;
+    if (ipv4) {
+        if ((ntohl(v4.s_addr) >> 24) == 127)
+            return true;
+    } else {
+        auto pos = host.find('%');
+        if (inet_pton(AF_INET6, host.substr(0, pos).c_str(), &v6) != 1)
+            return false;
+        if (pos != string::npos) {
+            auto zone = host.substr(pos + 1);
+            scope = zone.find_first_not_of("0123456789") == string::npos
+                        ? positive_decimal(zone) : if_nametoindex(zone.c_str());
+            if (!scope)
+                return false;
+        } else if (IN6_IS_ADDR_LINKLOCAL(&v6))
+            return false;
+        else if (IN6_IS_ADDR_LOOPBACK(&v6))
+            return true;
+    }
+    ifaddrs *list = nullptr;
+    if (getifaddrs(&list))
+        return false;
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> guard(list, freeifaddrs);
+    for (auto *it = list; it; it = it->ifa_next) {
+        auto *addr = it->ifa_addr;
+        if (!addr || !(it->ifa_flags & IFF_UP))
+            continue;
+        if (ipv4 && addr->sa_family == AF_INET &&
+            reinterpret_cast<sockaddr_in *>(addr)->sin_addr.s_addr == v4.s_addr)
+            return true;
+        if (!ipv4 && addr->sa_family == AF_INET6 &&
+            IN6_ARE_ADDR_EQUAL(&reinterpret_cast<sockaddr_in6 *>(addr)->sin6_addr, &v6) &&
+            (!scope || (it->ifa_name && if_nametoindex(it->ifa_name) == scope)))
+            return true;
+    }
+    return false;
+}
+
 // Only register enrollment with a daemon serving the advertised ID and SSH port.
 string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, bool live)
 {
     if (flags.count("--no-iroh"))
         return {};
+    const auto &card = cards.front();
     string id, dir;
-    if (flags.count("--iroh")) {
+    if (flags.count("--iroh"))
         id = flags.at("--iroh");
-        if (!valid_iroh(id))
-            throw runtime_error("expected a canonical 52-character z-base-32 Iroh endpoint ID");
+    else {
+        if (env("N2T_IROH_AUTO") == "0")
+            return {};
+        if (flags.count("--host") && (!local_host(card.host) || (!card.alt.empty() && !local_host(card.alt))))
+            return {};
     }
     const string runtime = env("XDG_RUNTIME_DIR");
-    const int port = cards.front().port;
+    const int port = card.port;
     if (fs::path(runtime).is_absolute() && (live || id.empty())) {
         dir = runtime + "/n2t";
-        auto local = live && id.empty() ? ensure_iroh_daemon(port) : local_id(iroh_request(dir, "ID"), port);
+        auto local = live && id.empty() ? ensure_iroh_daemon(dir, port)
+                                        : local_id(iroh_request(dir, "ID"), port);
         if (id.empty())
             id = local;
         if (local != id)
@@ -818,7 +938,7 @@ struct PairEnrollServer {
         warn("Iroh enrollment unavailable, use a direct address to enroll");
     }
 
-    void start(const Env &flags, const PairCard &card)
+    void listen_direct(const Env &flags, const PairCard &card)
     {
         if (flags.count("--authorized-keys"))
             path = flags.at("--authorized-keys");
@@ -861,8 +981,14 @@ struct PairEnrollServer {
         }
         if (listener < 0)
             check(-1, "cannot bind enrollment address (use --host or --no-enroll)");
+    }
+
+    void start(const string &dir)
+    {
         randombytes_buf(token, sizeof token);
         deadline = now() + 120;
+        if (!dir.empty())
+            register_iroh(dir);
     }
 
     bool authenticated(const string &key) const
@@ -1139,11 +1265,18 @@ struct Import {
     }
 };
 
+string proxy_program()
+{
+    const auto &program = iroh_program();
+    return printable(program) && program.find_first_of("%'") == string::npos ? program : "";
+}
+
 string iroh_proxy(const string &id)
 {
-    auto program = iroh_program();
-    if (!printable(program) || program.find_first_of("%'") != string::npos)
-        throw runtime_error("unsupported n2t-iroh path");
+    auto program = proxy_program();
+    // Keep previously saved Iroh-only aliases behind a proxy even if uninstalled.
+    if (program.empty())
+        program = "n2t-iroh";
     return "'" + program + "' dial " + id;
 }
 
@@ -1294,7 +1427,7 @@ void save_host(const fs::path &dir, J &hosts, const Import &pair, const string &
                   "\n    IdentityFile \"" + dir.string() + "/id_ed25519\"\n    IdentitiesOnly yes"
                   "\n    UserKnownHostsFile \"" + dir.string() + "/known_hosts\""
                   "\n    GlobalKnownHostsFile none\n    StrictHostKeyChecking yes\n    UpdateHostKeys no\n";
-        if (!card.iroh.empty()) {
+        if (!card.iroh.empty() && (card.host.empty() || !proxy_program().empty())) {
             config += "    ProxyCommand " + iroh_proxy(card.iroh);
             for (const auto &host : {card.host, card.alt})
                 if (!host.empty())
@@ -1334,6 +1467,10 @@ int import_pair(const Args &args)
         pair.parse_uri(PrivateLine<Import::max_uri>{}.read_line("Pairing URI"));
     else
         pair.parse_uri(uri);
+    auto &c = pair.card;
+    const bool can_dial = !c.iroh.empty() && !proxy_program().empty();
+    if (c.host.empty() && !can_dial)
+        throw runtime_error("this pairing URI requires n2t-iroh or a direct SSH address");
     auto dir = fs::path(config_path()).parent_path();
     if (!dir.is_absolute() || !printable(dir) || dir.string().find_first_of("%$\\\"'") != string::npos)
         throw runtime_error("unsupported SSH pairing directory");
@@ -1351,13 +1488,12 @@ int import_pair(const Args &args)
     auto hosts = preflight_host(dir, pair);
     string key = desktop_key(dir);
 
-    auto &c = pair.card;
     Args routes;
     if (!c.host.empty())
         routes.push_back(c.host);
     if (!c.alt.empty())
         routes.push_back(c.alt);
-    if (!c.iroh.empty())
+    if (can_dial)
         routes.emplace_back();
     bool matched = false;
     for (const auto &host : routes) {
@@ -1368,12 +1504,18 @@ int import_pair(const Args &args)
             continue;
         }
         Ed25519Blob blob;
-        if (!decode_key(encoded, blob) || fingerprint_of(blob) != c.fingerprint)
+        if (!decode_key(encoded, blob) || fingerprint_of(blob) != c.fingerprint) {
+            // A reachable host with the wrong key would preempt Iroh on every dial.
+            if (host == c.host)
+                c.host.clear();
+            if (host == c.alt)
+                c.alt.clear();
             continue;
+        }
         matched = true;
         if (!pair.enroll(host, key))
             continue;
-        if (!host.empty() && host == c.alt)
+        if (c.host.empty() || (!host.empty() && host == c.alt))
             std::swap(c.host, c.alt);
         save_host(dir, hosts, pair, encoded);
         std::cout << "Paired! Connect with n2t --host " << pair.name << "\n";
@@ -1648,6 +1790,11 @@ int pair_command(const Args &args)
                 !flags.count("--uri") && !flags.count("--json");
     bool toggle = flags.count("--gui") || (live && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO));
     auto selected = select_hosts(cards.items, base, flags, toggle);
+    PairEnrollServer enrollment;
+    // Validate the listener before starting a persistent helper. Give enrollment
+    // its full time window even if the helper takes a while to become ready.
+    if (live)
+        enrollment.listen_direct(flags, cards.items[selected]);
     string iroh_dir;
     if (base.transport == "ssh")
         iroh_dir = add_iroh(cards.items, flags, toggle, live);
@@ -1671,12 +1818,9 @@ int pair_command(const Args &args)
             warn("keep this URI private, it contains the TCP PSK");
         std::cout << PairUri(card, psk).text << "\n";
     } else {
-        PairEnrollServer enrollment;
         std::function<bool()> step;
         if (live) {
-            enrollment.start(flags, card);
-            if (!iroh_dir.empty())
-                enrollment.register_iroh(iroh_dir);
+            enrollment.start(iroh_dir);
             step = [&] { return enrollment.step(); };
         }
         for (auto &item : cards.items)

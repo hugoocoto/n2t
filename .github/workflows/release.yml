@@ -149,6 +149,9 @@ jobs:
           cd "$RUNNER_TEMP"
           mkdir payload assets
           tar -xzf ghostty-vt.tar.gz -C payload
+          # Trixie's default rustc predates Iroh's Rust 1.91 minimum.
+          rustup toolchain install 1.95.0 --profile minimal
+          rust_root=$(rustc +1.95.0 --print sysroot)
           # Build Debian first so Alpine can include shared license texts.
           for abi in gnu musl; do
             target=linux-$(uname -m)-$abi
@@ -157,6 +160,7 @@ jobs:
               musl) image=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf ;;
             esac
             docker run --rm -v "$GITHUB_WORKSPACE:/src" -v /src/build -w /src \
+              -v "$rust_root:/opt/rust:ro" \
               -v "$PWD/payload:/payload:ro" -v "$PWD/assets:/assets" \
               -v /etc/ssl/certs/ca-certificates.crt:/ca.crt:ro \
               "$image" sh .github/build-linux.sh "$target"
@@ -179,6 +183,7 @@ jobs:
                 runtime=$(sha256sum < "/assets/n2t-runtime-$1.tar.gz" | cut -d" " -f1)
                 /assets/n2t --help
                 test -x "$app-$runtime/n2t"
+                "$app-$runtime/n2t-iroh" --help
                 test "$(readlink "$app-$runtime/runtime")" = "../$runtime"
                 /assets/n2t config init
                 /assets/n2t plugins --viewers | grep -E "^local[[:space:]]+sdl[[:space:]]+viewer.*[[:space:]]selected$"
@@ -230,8 +235,8 @@ jobs:
           echo "N2T_GHOSTTY_BUNDLE=$payload" >> "$GITHUB_ENV"
           echo "N2T_BINARY_DIR=$N2T_BINARY_DIR" >> "$GITHUB_ENV"
           for target in linux-{x86_64,aarch64}-{gnu,musl}; do
-            tar -tzf "$N2T_BINARY_DIR/n2t-$target.tar.gz" n2t n2t-server n2t-term n2t-connect plugins/n2t-sdl LICENSE LICENSE.LGPL LICENSING.md
-            tar -tzf "$N2T_BINARY_DIR/n2t-runtime-$target.tar.gz" lib/libghostty-vt.so.1 bin/lua
+            tar -tzf "$N2T_BINARY_DIR/n2t-$target.tar.gz" n2t n2t-server n2t-term n2t-connect n2t-iroh plugins/n2t-sdl LICENSE LICENSE.LGPL LICENSING.md
+            tar -tzf "$N2T_BINARY_DIR/n2t-runtime-$target.tar.gz" lib/libghostty-vt.so.1 bin/lua licenses/iroh-crates.txt licenses/NOTICE-iroh.txt
           done
           read -ra targets <<< "$GHOSTTY_TARGETS"
           N2T_BINARY_TAG="${VERSION_TAG:-nightly}" make package

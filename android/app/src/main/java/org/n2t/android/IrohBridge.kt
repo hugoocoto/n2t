@@ -44,8 +44,10 @@ internal class IrohBridge(private val dial: IrohDial = ::startDial) : Closeable 
             context = application.applicationContext
         }
 
+        val supported = BuildConfig.IROH_ENABLED
+
         val available by lazy {
-            BuildConfig.IROH_ENABLED && try {
+            supported && try {
                 System.loadLibrary("n2t_iroh")
                 nativeInit(checkNotNull(context))
                 true

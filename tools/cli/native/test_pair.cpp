@@ -615,7 +615,7 @@ with terminal(live + ['--host', address, '--authorized-keys', str(kitty_keys)]) 
     assert kitty_keys.read_bytes() == key+b'\n'
 
 def discovery_tests():
-    # Supply two discovery addresses to these children only, leaving the
+    # Supply discovery addresses to these children only, leaving the
     # listener and PTY on their real OS paths.
     cc = shutil.which('cc')
     if not sys.platform.startswith('linux') or not cc:
@@ -631,17 +631,27 @@ def discovery_tests():
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <string.h>
+
+unsigned if_nametoindex(const char *name)
+{
+    return !strcmp(name, "eth0") ? 7 : !strcmp(name, "tailscale0") ? 8 : 0;
+}
 
 int getifaddrs(struct ifaddrs **list)
 {
     static struct sockaddr_in lan = {.sin_family = AF_INET}, tail = {.sin_family = AF_INET};
+    static struct sockaddr_in6 link = {.sin6_family = AF_INET6, .sin6_scope_id = 7};
     static struct ifaddrs interfaces[] = {
         {.ifa_next = &interfaces[1], .ifa_name = "eth0", .ifa_flags = IFF_UP,
          .ifa_addr = (struct sockaddr *)&lan},
-        {.ifa_name = "tailscale0", .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&tail}
+        {.ifa_next = &interfaces[2], .ifa_name = "tailscale0", .ifa_flags = IFF_UP,
+         .ifa_addr = (struct sockaddr *)&tail},
+        {.ifa_name = "eth0", .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&link}
     };
     inet_pton(AF_INET, "192.0.2.1", &lan.sin_addr);
     inet_pton(AF_INET, "100.64.0.1", &tail.sin_addr);
+    inet_pton(AF_INET6, "fe80::1", &link.sin6_addr);
     *list = interfaces;
     return 0;
 }
@@ -727,9 +737,11 @@ def iroh_tests(control):
             return match.groups()
 
     args = [binary, 'pair', *live, '--host', address]
-    def output(mode, reply=identity, *extra):
-        with subprocess.Popen([*args, mode, *extra], stdout=subprocess.PIPE,
-                              env=env, text=True) as proc:
+    automatic = env.copy()
+    del automatic['N2T_IROH_AUTO']
+    def output(mode, reply=identity, *extra, settings=automatic, host=address):
+        with subprocess.Popen([*args[:-1], host, mode, *extra], stdout=subprocess.PIPE,
+                              env=settings, text=True) as proc:
             if reply:
                 exchange(reply)
             out, _ = proc.communicate(timeout=3)
@@ -739,7 +751,29 @@ def iroh_tests(control):
     expected = dict(transport='ssh', host=address, port=22, user='alice', hostkey=fingerprint)
     assert json.loads(output('--json')) == dict(expected, iroh=endpoint)
     assert json.loads(output('--json', None, '--no-iroh')) == expected
-    assert json.loads(output('--json', None, '--iroh', 'y'*52)) == dict(expected, iroh='y'*52)
+    assert json.loads(output('--json', None, settings=env)) == expected
+    for host in ('192.0.2.99', 'remote.example', '2001:db8::1', '::1%missing-zone'):
+        assert json.loads(output('--json', None, host=host)) == dict(expected, host=host)
+    fixture = home / 'pair-networks.so'
+    if fixture.exists():
+        scoped = dict(automatic, LD_PRELOAD=str(fixture))
+        for host in ('fe80::1%eth0', 'fe80::1%7'):
+            assert json.loads(output('--json', settings=scoped, host=host)) == dict(expected, host=host, iroh=endpoint)
+        for host in ('fe80::1', 'fe80::1%tailscale0', 'fe80::1%8', 'fe80::1%0', 'fe80::1%unknown'):
+            assert json.loads(output('--json', None, settings=scoped, host=host)) == dict(expected, host=host)
+    assert json.loads(output('--json', None, '--iroh', 'y'*52, settings=env)) == dict(expected, iroh='y'*52)
+    for settings, flags in [(env, []), (automatic, ['--no-iroh'])]:
+        with terminal(args[2:] + flags, settings=settings, NO_COLOR='1') as tty:
+            tty.read(waiting)
+            tty.proc.send_signal(signal.SIGINT)
+            assert b'&iroh=' not in tty.finish(status=130)
+    assert not select.select([control], [], [], 0)[0]
+    with terminal([*args[2:], '--port', '2222'], settings=automatic, NO_COLOR='1') as tty:
+        exchange(identity)
+        tty.read(waiting)
+        tty.proc.send_signal(signal.SIGINT)
+        assert b'&iroh=' not in tty.finish(status=130)
+    assert not select.select([control], [], [], 0)[0]
     for bad in (identity.replace(b'22', b'2222'), identity[:-1], identity.upper(),
                 identity.replace(b'y 22', b'b 22'), identity + b'junk'):
         assert json.loads(output('--json', bad)) == expected
@@ -765,7 +799,7 @@ def iroh_tests(control):
     alt = '127.0.0.2'
     target = home / 'iroh-keys'
     for success in (False, True):
-        with terminal([*args[2:], '--alt', alt, '--authorized-keys', str(target)]) as tty:
+        with terminal([*args[2:], '--alt', alt, '--authorized-keys', str(target)], settings=automatic) as tty:
             exchange(identity)
             selector, path = exchange(b'OK\n', registration)
             local = pathlib.Path(os.fsdecode(path))
@@ -875,10 +909,15 @@ def desktop_tests():
         path.chmod(0o700)
     script('n2t-iroh', '''
 if sys.argv[1] == 'serve':
-    assert sys.argv[2:] == ['--ssh-addr', '127.0.0.1:2222']
+    assert sys.argv[2] == '--ssh-addr'
     assert os.getsid(0) == os.getpid()
     import signal, time
     mode = os.getenv('STARTER')
+    if mode == 'manager':
+        with open('restored', 'w') as f:
+            print(sys.argv[3], file=f)
+    else:
+        assert sys.argv[3:] == ['127.0.0.1:2222']
     if mode in ('timeout', 'loser'):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         with open('starter.pid', 'w') as f:
@@ -898,8 +937,10 @@ if sys.argv[1] == 'serve':
         control.settimeout(4)
         peer, _ = control.accept()
         assert peer.recv(64) == b'ID\\n'
-        peer.sendall(b'y'*52 + b' 2222\\n')
+        peer.sendall(b'y'*52 + b' ' + sys.argv[3].rsplit(':', 1)[1].encode() + b'\\n')
         peer.close()
+        if mode == 'manager':
+            sys.exit(0)
         peer, _ = control.accept()
         assert peer.recv(512).startswith(b'ENROLL ')
         peer.sendall(b'OK\\n')
@@ -956,8 +997,8 @@ else:
         if expected:
             assert f'&iroh={expected}&enroll_port='.encode() in out
 
-    startup()
-    startup(dict(default, N2T_IROH_AUTO='yes'))
+    startup(starts=True)
+    startup(dict(default, N2T_IROH_AUTO='yes'), starts=True)
     startup(enabled, starts=True)
     startup(dict(enabled, STARTER='timeout'))
     with subprocess.Popen([tools / 'n2t-iroh', 'serve', '--ssh-addr', '127.0.0.1:2222'],
@@ -966,47 +1007,98 @@ else:
         assert winner.wait(timeout=3) == 0
     startup(enabled, '--no-iroh')
     startup(enabled, '--iroh', endpoint, route=endpoint)
+    startup(local, '--iroh', endpoint, route=endpoint)
+    startup(default, '--alt', '192.0.2.99')
+    for invalid in (['--alt', 'example.org'], ['--authorized-keys', 'bad/']):
+        result = subprocess.run([cli, 'pair', *auto, *invalid], env=default, capture_output=True, timeout=5)
+        assert result.returncode == 1 and not socket_path.exists()
+    helper = tools / 'n2t-iroh'
+    helper.rename(home / 'n2t-iroh')
+    startup(dict(default, PATH=str(home)), starts=True)
+    before = time.monotonic()
+    startup(dict(default, PATH=str(tools)))
+    assert time.monotonic() - before < 2
+    (home / 'n2t-iroh').rename(helper)
+
+    def restore(addr=None, settings=default):
+        restored = home / 'restored'
+        managed = dict(settings, STARTER='manager')
+        def server(action):
+            subprocess.run([cli, 'server', action], env=managed, check=True,
+                           stdout=subprocess.PIPE, timeout=8)
+        try:
+            server('start')
+            assert restored.exists() == (addr is not None)
+            if addr is not None:
+                assert restored.read_text() == addr + '\n'
+        finally:
+            server('stop')
+            restored.unlink(missing_ok=True)
+            socket_path.unlink(missing_ok=True)
+
     marker = state / 'n2t/iroh.enabled'
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restore()
     marker.touch(mode=0o600)
-    startup(starts=True)
+    restore('127.0.0.1:22')
+    for addr in ('127.0.0.2:2222', '127.255.255.255:65535', '[::1]:22', '[::1%3]:2222'):
+        marker.write_text(addr + '\n')
+        restore(addr)
+    for bad in (b'0\n', b'65536\n', b'22x\n', b'-1\n', b'22\n3\n', b'22', b'1'*128,
+                b'localhost:22\n', b'192.0.2.1:22\n', b'127.0.0.2:022\n', b'127.0.0.2:22',
+                b'127.0.0.2\0x:22\n', b'127.0.0.2:22\n3\n', b'127.0.0.2:65536\n',
+                b'[::]:22\n', b'[::2]:22\n', b'::1:22\n', b'[::1%bad]:22\n', b'[::1]:0\n'):
+        marker.write_bytes(bad)
+        restore()
+    marker.write_bytes(b'2222\n')
+    restore('127.0.0.1:2222')
+    restore('127.0.0.1:2222', enabled)
+    restore(settings=dict(default, N2T_IROH_AUTO='0'))
     startup(dict(default, N2T_IROH_AUTO='0'))
     for settings in (default, enabled):
         for mode in ('--uri', '--json', '--no-enroll'):
             out = subprocess.check_output([cli, 'pair', *auto, mode], env=settings, timeout=6)
             assert b'iroh' not in out and not socket_path.exists()
     marker.chmod(0o644)
-    startup()
+    restore()
     marker.chmod(0o600)
     marker.parent.chmod(0o755)
-    startup()
+    restore()
     marker.parent.chmod(0o700)
+    os.link(marker, state / 'link')
+    restore()
+    (state / 'link').unlink()
     marker.rename(state / 'file')
     marker.symlink_to(state / 'file')
-    startup()
+    restore()
     marker.unlink()
     os.mkfifo(marker, 0o600)
-    startup()
+    restore()
     marker.unlink()
     fallback = home / '.local/state/n2t'
     fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
     (fallback / 'iroh.enabled').touch(mode=0o600)
     marker.parent.rename(state / 'old')
     marker.parent.symlink_to(fallback)
-    startup()
-    startup(dict(default, XDG_STATE_HOME='relative'), starts=True)
+    restore()
+    restore('127.0.0.1:22', dict(default, XDG_STATE_HOME='relative'))
     script('ssh-keyscan', '''
 port = int(sys.argv[sys.argv.index('-p')+1])
 if port != 22:
     sys.exit(1)
+if sys.argv[-1].startswith('wrong-'):
+    print('test', open('n2t/id_ed25519.pub').read())
+    sys.exit(0)
 print('# 127.0.0.1:22 SSH-2.0-OpenSSH_10.6')
 print('  # ssh-ed25519 ignored')
 print('test', ''' + repr(public.strip()) + ')')
-    def pair(*args, ok=True, input=None):
-        result = subprocess.run([cli, 'pair', *args], env=local, input=input,
+    def pair(*args, ok=True, input=None, settings=local):
+        result = subprocess.run([cli, 'pair', *args], env=settings, input=input,
                                 capture_output=True, timeout=15, text=True)
         assert (result.returncode == 0) == ok, (result.returncode, result.stderr)
         assert 'n2t://pair?' not in result.stdout+result.stderr
         assert 'ab'*32 not in result.stdout+result.stderr
+        return result
     def uri(**fields):
         params = dict(v=1, host=address, user='alice', port=22, transport='ssh', hostkey=fingerprint)
         params.update(fields)
@@ -1100,9 +1192,13 @@ sys.exit(255)
     pair(uri(**dict(info, host=None, alt=None)))
     pair(uri(v=3, host=address, alt=ssh_host, iroh=endpoint), '--name', 'primary')
     pair(uri(v=3, host='', iroh=endpoint), '--name', 'remote')
+    pair(uri(v=3, host='wrong-primary', alt='wrong-alt', iroh=endpoint), '--name', 'verified')
+    pair(uri(v=3, host='wrong-primary', alt=address, iroh=endpoint), '--name', 'verified-alt')
     pair(uri(v=3, host=None, alt=ssh_host, iroh=endpoint), '--name', 'scoped')
     hosts = json.loads((config / 'hosts.json').read_text())
     assert hosts[endpoint]['host'] == hosts['remote']['host'] == ''
+    assert hosts['verified']['host'] == hosts['verified']['alt'] == ''
+    assert hosts['verified-alt']['host'] == address and hosts['verified-alt']['alt'] == ''
     assert hosts['scoped']['host'] == ssh_host and hosts['scoped']['alt'] == ''
     for file in ('hosts.json', 'known_hosts', 'ssh_config', 'id_ed25519', 'id_ed25519.pub'):
         path = config / file
@@ -1118,7 +1214,7 @@ sys.exit(255)
         assert 'GlobalKnownHostsFile none' in block and 'UpdateHostKeys no' in block
         assert f'HostKeyAlias n2t-{name}\n' in block
         assert f'n2t-{name} ' + public.split(' test')[0] in known
-        if name in (endpoint, 'remote'):
+        if name in (endpoint, 'remote', 'verified'):
             assert 'dial ' + endpoint in block and '--lan' not in block
         if name == 'alternate':
             assert block.rstrip().endswith(f'dial {endpoint} --lan 127.0.0.1:22 --lan 127.0.0.2:22')
@@ -1128,6 +1224,34 @@ sys.exit(255)
             assert block.rstrip().endswith(f"dial {endpoint} --lan 192.0.2.1:2222 --lan '[fe80::1%%eth0]':2222")
     assert 'HostName fe80::1%%eth0\n' in ssh
     assert "dial " + endpoint + " --lan '[fe80::1%%eth0]':22" in ssh
+
+    # Importing without the helper must leave direct hosts usable and Iroh-only aliases protected.
+    helper.rename(tools / 'disabled')
+    (tools / 'ssh-keygen').symlink_to(shutil.which('ssh-keygen'))
+    missing = dict(local, PATH=str(tools))
+    result = pair(uri(v=3, host='', iroh=endpoint), '--name', 'only', settings=missing, ok=False)
+    assert 'n2t-iroh' in result.stderr
+    pair(uri(v=3, iroh=endpoint), '--name', 'direct', settings=missing)
+    ssh = (config / 'ssh_config').read_text()
+    for name in ('direct', 'primary', 'remote'):
+        block = ssh.split('Host ' + name + '\n')[1].split('\nHost ')[0]
+        assert ('ProxyCommand' in block) == (name == 'remote')
+        assert 'StrictHostKeyChecking yes' in block
+    assert 'Host only\n' not in ssh
+
+    for char, name in [('%', 'percent'), ("'", 'quote')]:
+        directory = home / ('tools' + char)
+        directory.mkdir()
+        (directory / 'n2t-iroh').symlink_to(tools / 'disabled')
+        settings = dict(local, PATH=str(directory) + os.pathsep + str(tools))
+        pair(uri(v=3, host=None, iroh=endpoint), '--name', 'only', settings=settings, ok=False)
+        authorized = home / (name + '-keys')
+        with pairing('--authorized-keys', str(authorized)) as (proc, attempt):
+            live_uri = proc.uri.replace('v=1', 'v=3') + '&iroh=' + endpoint
+            pair('--import', '-', '--name', name, input=live_uri, settings=settings)
+        assert authorized.read_text() == (config / 'id_ed25519.pub').read_text()
+        block = (config / 'ssh_config').read_text().split('Host ' + name + '\n')[1].split('\nHost ')[0]
+        assert 'ProxyCommand' not in block and 'HostName 127.0.0.1\n' in block
 
     # Reject unsafe destinations without redirecting output or accepting a new host.
     victim = home / 'victim'

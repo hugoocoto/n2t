@@ -13,7 +13,9 @@ inputs=(
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}
     plugins/keymap.h plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
-    contrib/{foot,nvim-yank,tmux}.lua
+    contrib/{foot,nvim-yank,tmux}.lua contrib/n2t-iroh.service
+    iroh/{.gitignore,Cargo.toml,Cargo.lock,transport.rs}
+    iroh/daemon/{Cargo.toml,src/main.rs,src/tests.rs} iroh/android/{Cargo.toml,src/lib.rs}
     site/assets/favicon.svg site/assets/app-icon.svg
     video/{main.c,README.md}
     {gui,gui/wasm,libn2t,server}/*.{c,h}

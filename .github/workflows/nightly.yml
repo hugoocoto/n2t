@@ -530,7 +530,7 @@ jobs:
       - name: Test the Iroh workspace and build the CLI and daemon
         run: |
           rustup default stable
-          cargo test --manifest-path iroh/Cargo.toml
+          cargo test --locked --manifest-path iroh/Cargo.toml
           make -j4 build/n2t n2t-iroh
       - name: Test SSH enrollment and login over Iroh
         run: N2T_IROH_SSH_REQUIRED=1 tests/native/iroh_ssh.sh

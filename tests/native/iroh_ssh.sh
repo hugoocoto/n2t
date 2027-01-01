@@ -9,9 +9,11 @@ import hashlib
 import os
 import pwd
 import re
+import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -133,9 +135,44 @@ def reject(selector):
     assert re.search(rb'\b(?:closed|reset) by peer\b', err, re.I), 'Expected peer rejection'
 
 
+def live_pair(scope):
+    log = home / 'pair.out'
+    with log.open('wb') as output:
+        pair = scope.enter_context(process(n2t, 'pair', '--host', '127.0.0.1', '--port', str(port),
+                                           '--hostkey', fingerprint, '--authorized-keys', authorized,
+                                           stdout=output))
+    uri_line = re.compile(rb'^(n2t://pair\?\S+)\n', re.M)
+    match = wait_for(pair, lambda: uri_line.search(log.read_bytes()), 'live URI')
+    uri = match[1].decode()
+    fields = parse_qs(urlsplit(uri).query)
+    assert fields['v'] == ['3'] and fields['iroh'] == [identity.read_text().strip()]
+    assert fields['host'] == ['127.0.0.1'] and 'alt' not in fields and fields['port'] == [str(port)]
+    assert marker.read_bytes() == f'{port}\n'.encode() and marker.stat().st_mode & 0o7777 == 0o600
+    assert any(runtime.glob('enroll-*.sock')), 'Missing Iroh enrollment socket'
+    return pair, uri, fields
+
+
+def stop_auto_daemon():
+    # The helper detached from pair's process group. Only signal the peer of our private socket.
+    if not control.is_socket():
+        return
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.connect(str(control))
+        pid, uid, _ = struct.unpack('iII', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        assert pid > 1 and uid == os.getuid()
+        fd = os.pidfd_open(pid)
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if not select.select([fd], [], [], 5)[0]:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            sys.exit('Auto-started Iroh daemon failed to shut down cleanly')
+    finally:
+        os.close(fd)
+
+
 with tempfile.TemporaryDirectory(prefix='n2t-ssh-', dir='/tmp') as tmp, ExitStack() as stack:
     home = Path(tmp)
-    env = dict(PATH=path, HOME=tmp, LC_ALL='C', N2T_IROH_AUTO='0',
+    env = dict(PATH=path, HOME=tmp, LC_ALL='C',
                XDG_CONFIG_HOME=tmp+'/config', XDG_RUNTIME_DIR=tmp+'/run', XDG_STATE_HOME=tmp+'/state')
     user = pwd.getpwuid(os.getuid()).pw_name
     authorized = home / 'authorized_keys'
@@ -148,22 +185,25 @@ with tempfile.TemporaryDirectory(prefix='n2t-ssh-', dir='/tmp') as tmp, ExitStac
     address = f'127.0.0.1:{port}'
     server = start_sshd(home / 'host')
     fingerprint = run('ssh-keygen', '-l', '-E', 'sha256', '-f', home / 'host.pub').split()[1].decode()
-    daemon = stack.enter_context(process(iroh, 'serve', '--ssh-addr', address))
     control = runtime / 'iroh.sock'
-    wait_for(daemon, control.is_socket, 'Iroh control socket')
-    endpoint = (home / 'state/n2t/iroh.id').read_text().strip()
+    identity = home / 'state/n2t/iroh.id'
+    marker = identity.with_name('iroh.enabled')
+    assert not any(file.exists() for file in (control, identity, marker))
+    with ExitStack() as first:
+        first.callback(stop_auto_daemon)
+        pair, _, fields = live_pair(first)
+        endpoint = fields['iroh'][0]
+        pair.send_signal(signal.SIGINT)
+        assert wait_for_exit(pair) == 130, 'First pairing did not cancel cleanly'
+        assert not authorized.exists() and not any(runtime.glob('enroll-*.sock'))
+        assert control.is_socket(), 'Auto-started daemon did not survive pairing'
+    assert not control.exists(), 'Auto-started daemon left its socket behind'
+    print('PASS: first live pair started Iroh and canceled cleanly')
 
-    log = home / 'pair.out'
-    with log.open('wb') as output:
-        pair = stack.enter_context(process(n2t, 'pair', '--host', '127.0.0.1', '--port', str(port),
-                                           '--hostkey', fingerprint, '--authorized-keys', authorized,
-                                           stdout=output))
-    uri_line = re.compile(rb'^(n2t://pair\?\S+)\n', re.M)
-    match = wait_for(pair, lambda: uri_line.search(log.read_bytes()), 'live URI')
-    uri = match[1].decode()
-    fields = parse_qs(urlsplit(uri).query)
-    assert fields['v'] == ['3'] and fields['iroh'] == [endpoint]
-    assert fields['host'] == ['127.0.0.1'] and 'alt' not in fields and fields['port'] == [str(port)]
+    daemon = stack.enter_context(process(iroh, 'serve', '--ssh-addr', address))
+    wait_for(daemon, control.is_socket, 'Iroh control socket')
+    pair, uri, fields = live_pair(stack)
+    assert fields['iroh'] == [endpoint], 'Explicit daemon changed endpoint identity'
     token = fields['enroll_token'][0]
     selector = hashlib.sha256(b'n2t-iroh-enroll:' + token.encode()).hexdigest()
     reject('0' * 64)

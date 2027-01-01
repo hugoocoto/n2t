@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Insets
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -241,6 +242,18 @@ internal class N2tTheme(private val context: Context) {
         const val LABEL = 14f
         const val CAPTION = 12f
         private const val MOTION_MS = 200L
+
+        // Shared, read-only Bevel Cut geometry from site/assets/logo.svg.
+        const val MARK_WIDTH = 240
+        const val MARK_HEIGHT = 88
+        val letters by lazy {
+            requireNotNull(PathParser.createPathFromPathData("M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z " +
+                "M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z"))
+        }
+        val two by lazy {
+            requireNotNull(PathParser.createPathFromPathData(
+                "M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z"))
+        }
     }
 
     enum class Role { PRIMARY, TONAL, SECONDARY, DESTRUCTIVE }
@@ -578,18 +591,14 @@ internal class N2tTheme(private val context: Context) {
     }
 
     fun wordmark(): ImageView {
-        // Bevel Cut paths from site/assets/logo.svg.
-        fun shape(data: String, color: Int) =
-            ShapeDrawable(PathShape(requireNotNull(PathParser.createPathFromPathData(data)), 240f, 88f)).apply {
+        fun shape(path: Path, color: Int) =
+            ShapeDrawable(PathShape(path, MARK_WIDTH.toFloat(), MARK_HEIGHT.toFloat())).apply {
                 paint.color = color
-                intrinsicWidth = 240
-                intrinsicHeight = 88
+                intrinsicWidth = MARK_WIDTH
+                intrinsicHeight = MARK_HEIGHT
             }
-        val letters = shape("M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z " +
-            "M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z", sand)
-        val two = shape("M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z", rose)
         return ImageView(context).apply {
-            setImageDrawable(LayerDrawable(arrayOf(letters, two)))
+            setImageDrawable(LayerDrawable(arrayOf(shape(letters, sand), shape(two, rose))))
             scaleType = ImageView.ScaleType.FIT_START
             contentDescription = "n2t"
         }

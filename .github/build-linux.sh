@@ -4,6 +4,8 @@ set -eu
 id=$1
 export GHOSTTY=/payload/$id
 test -s "$GHOSTTY/lib/libghostty-vt.so"
+export N2T_LICENSE_DIR=/notices
+mkdir -p "$N2T_LICENSE_DIR"
 
 if [ -f /etc/alpine-release ]; then
     # Stable v3.24 package updates are reflected in the runtime archive digest.
@@ -11,9 +13,10 @@ if [ -f /etc/alpine-release ]; then
         lua5.4 lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev sdl3-dev sdl3_ttf-dev \
         libpng-dev poppler-dev cairo-dev fontconfig-dev wayland-dev wayland-protocols \
         libxkbcommon-dev pixman-dev mesa-dev libdrm-dev libx11-dev libxdamage-dev \
-        libxtst-dev libxrandr-dev libxext-dev xvfb
+        libxtst-dev libxrandr-dev libxext-dev xvfb ca-certificates cargo rust
+    # Keep the helper dynamically linked for patchelf and the bundled runtime.
+    export RUSTFLAGS="-C target-feature=-crt-static"
 
-    export N2T_LICENSE_DIR=/notices
     mkdir -p "$N2T_LICENSE_DIR/debian-trixie"
     tar -xzf "/assets/n2t-runtime-linux-$(uname -m)-gnu.tar.gz" \
         -C "$N2T_LICENSE_DIR/debian-trixie" --strip-components=1 licenses
@@ -40,8 +43,26 @@ SOURCES
         libzstd-dev libsodium-dev libjsoncpp-dev libsdl3-dev libsdl3-ttf-dev libpng-dev \
         libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
         libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
-        libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev xvfb
+        libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev xvfb ca-certificates
+    export PATH="/opt/rust/bin:$PATH"
 fi
 
-make -j3 programs
+# Keep Cargo artifacts on the per-ABI build volume, outside the shared checkout.
+export CARGO_TARGET_DIR=/src/build/iroh-target
+make -j3 programs IROH=1
+
+# These crates are linked into the helper and won't appear in ldd.
+cargo tree --locked --offline --manifest-path iroh/Cargo.toml -p n2t-iroh \
+    --edges normal --prefix none --format '{p} {l} {r}' > /tmp/iroh-tree
+export LC_ALL=C
+sed '/^n2t-iroh /d; / (\*)$/d' /tmp/iroh-tree | sort -u > "$N2T_LICENSE_DIR/iroh-crates.txt"
+while read -r name version _; do
+    for file in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-${version#v}"/LICENSE* \
+                "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$name-${version#v}"/NOTICE*; do
+        [ -f "$file" ] || continue
+        printf '\n%s %s %s\n' "$name" "$version" "${file##*/}"
+        cat "$file"
+    done
+done < "$N2T_LICENSE_DIR/iroh-crates.txt" > "$N2T_LICENSE_DIR/NOTICE-iroh.txt"
+test -s "$N2T_LICENSE_DIR/NOTICE-iroh.txt"
 bash tools/package-binaries.sh "$id" /assets

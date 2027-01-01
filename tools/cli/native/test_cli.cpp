@@ -93,16 +93,17 @@ struct Sandbox {
 };
 struct Errors {
     Fd saved{check(dup(2))};
-    std::unique_ptr<FILE, int (*)(FILE *)> file{tmpfile(), fclose};
+    Fd fd;
     Errors()
     {
-        REQUIRE(file);
-        check(dup2(fileno(file.get()), 2));
+        auto tmp = (fs::temp_directory_path() / "n2t-errors-XXXXXX").string();
+        fd = Fd(check(mkstemp(tmp.data())));
+        check(unlink(tmp.c_str()));
+        check(dup2(fd, 2));
     }
     ~Errors() { dup2(saved, 2); }
     string text()
     {
-        auto fd = fileno(file.get());
         string s(lseek(fd, 0, SEEK_END), 0);
         REQUIRE(pread(fd, s.data(), s.size(), 0) == ssize_t(s.size()));
         return s;

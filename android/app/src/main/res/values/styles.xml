@@ -1,6 +1,8 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <style name="N2tTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/n2t_bg</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/n2t_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@android:color/transparent</item>
         <item name="android:colorBackground">@color/n2t_bg</item>
         <item name="android:colorAccent">@color/n2t_rose</item>
         <item name="android:colorError">@color/n2t_destructive</item>

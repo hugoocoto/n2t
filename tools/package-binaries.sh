@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run after make programs, with GHOSTTY pointing at the matching release payload.
+# Run after make programs IROH=1, with GHOSTTY pointing at the matching release payload.
 set -euo pipefail
 export LC_ALL=C
 unset TAR_OPTIONS
@@ -29,7 +29,7 @@ install -m644 LICENSE LICENSE.LGPL LICENSING.md "$app/"
 install -m644 thirdparty/{README.md,flag.h,conf.h,cum.h,fstr.h,fstr.LICENSE,utf8proc/LICENSE.md} "$app/licenses/"
 install -m644 thirdparty/qrcodegen/LICENSE "$app/licenses/qrcodegen.LICENSE"
 install -m644 "$build/n2t_config.lua" "$app/"
-install -m755 "$build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-gui,n2t-picker,n2t-demo,n2t-layout} "$app/"
+install -m755 "$build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-iroh,n2t-gui,n2t-picker,n2t-demo,n2t-layout} "$app/"
 make install-release-plugins BUILD_DIR="$build" DESTDIR="$app/plugins"
 strip --strip-debug "$app"/n2t "$app"/n2t-* "$app"/plugins/n2t-*
 for exe in "$app"/n2t "$app"/n2t-*; do
@@ -88,7 +88,7 @@ ln -s ../runtime "$app/runtime"
 
 # Collect the font stack and language runtimes. Display, GPU and audio backends
 # and the optional X11/Wayland plugins still use the host's system services.
-for exe in "$app"/{n2t,n2t-gui,n2t-term} "$runtime/bin/lua"; do
+for exe in "$app"/{n2t,n2t-gui,n2t-term,n2t-iroh} "$runtime/bin/lua"; do
     ldd "$exe"
 done > "$stage/deps"
 awk '$2 == "=>" {print $1, $3}' "$stage/deps" | sort -u |

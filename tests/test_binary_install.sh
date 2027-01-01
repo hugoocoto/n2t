@@ -14,6 +14,14 @@ app=n2t-linux-x86_64-gnu.tar.gz
 runtime=n2t-runtime-linux-x86_64-gnu.tar.gz
 mkdir -p "$assets" "$root"/{bin,app,runtime/lib}
 
+# Keep the ordinary source build usable without a Rust installation.
+unset IROH
+make -n programs PKG_CONFIG=false > "$root/plain"
+if grep -E '^cargo |^for t in .* cargo rustc;' "$root/plain"; then exit 1; fi
+make -n programs IROH=1 PKG_CONFIG=false > "$root/iroh"
+grep -q '^cargo build --locked .*--package n2t-iroh' "$root/iroh"
+echo 'PASS only IROH=1 adds the locked helper build to programs'
+
 # Exercise the packager's install step with a mixed development build.
 required=(sdl tui term tabs default-picker commands board image)
 staged=$root/build/plugins
@@ -63,15 +71,35 @@ echo 'PASS release plugin pairs and platform exclusions'
 mkdir -p "$root/tools" "$root/ghostty/lib" "$root/licenses"
 touch "$root/build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-gui,n2t-picker,n2t-demo,n2t-layout,n2t_config.lua}
 touch "$root/NOTICE-ghostty.txt" "$root/ghostty/lib/libghostty-vt.so.1"
-for tool in strip ldd lua; do
+for tool in strip lua; do
     ln -s /bin/true "$root/tools/$tool"
 done
+cat > "$root/tools/ldd" <<'EOF'
+#!/bin/sh
+if [ "${1##*/}" = n2t-iroh ]; then
+    echo "libgcc_s.so.1 => $BUILD_DIR/libgcc_s.so.1 (0x1234)"
+fi
+EOF
 printf '%s\n' '#!/bin/sh' 'if [ "$1" = --print-interpreter ]; then echo /lib/ld-musl-test.so.1; fi' > "$root/tools/patchelf"
 printf '%s\n' '#!/bin/sh' 'echo /usr/local/bin/lua' > "$root/tools/realpath"
-chmod +x "$root/tools"/{patchelf,realpath}
+chmod +x "$root/tools"/{ldd,patchelf,realpath}
 target=linux-$(uname -m)-musl
-PATH="$root/tools:$PATH" BUILD_DIR="$root/build" GHOSTTY="$root/ghostty" \
-    N2T_VIDEO=0 N2T_LICENSE_DIR="$root/licenses" tools/package-binaries.sh "$target" "$root/release"
+package_binaries() {
+    PATH="$root/tools:$PATH" BUILD_DIR="$root/build" GHOSTTY="$root/ghostty" \
+        N2T_VIDEO=0 N2T_LICENSE_DIR="$root/licenses" tools/package-binaries.sh "$target" "$root/release"
+}
+if package_binaries 2>"$root/error"; then
+    echo 'Packaged a release without n2t-iroh' >&2
+    exit 1
+fi
+grep -Fq n2t-iroh "$root/error"
+cp /bin/true "$root/build/n2t-iroh"
+touch "$root/build/libgcc_s.so.1"
+package_binaries
+tar -xzf "$root/release/n2t-$target.tar.gz" -C "$root/release" n2t-iroh
+[[ -x $root/release/n2t-iroh ]]
+tar -tzf "$root/release/n2t-runtime-$target.tar.gz" lib/libgcc_s.so.1
+echo 'PASS release requires the Iroh helper and bundles its runtime dependencies'
 tar -tzf "$root/release/n2t-$target.tar.gz" | grep '^plugins/.' | sort > "$root/archive-plugins"
 for name in "${required[@]}" wl x11; do
     printf 'plugins/%s.n2t.json\nplugins/n2t-%s\n' "$name" "$name"
@@ -237,10 +265,13 @@ for tag in "" v2 v3; do
     N2T_BINARY_DIR="$assets" N2T_BINARY_TAG="$tag" tools/dist.sh package "$root/pkg"
     app_sha=$(sha256sum < "$assets/$app" | cut -d' ' -f1)
     if [[ $version == nightly ]]; then
-        for file in LICENSE LICENSE.LGPL LICENSING.md site/assets/favicon.svg site/assets/app-icon.svg; do
+        for file in LICENSE LICENSE.LGPL LICENSING.md site/assets/favicon.svg site/assets/app-icon.svg \
+            contrib/n2t-iroh.service iroh/{Cargo.lock,Cargo.toml,transport.rs} \
+            iroh/{android,daemon}/Cargo.toml iroh/{android,daemon}/src/*.rs; do
             unzip -p "$root/pkg/n2t-source.zip" "n2t-source/$file" | cmp - "$file"
         done
-        echo 'PASS source package license texts, scope, favicon and desktop icon'
+        if unzip -Z1 "$root/pkg/n2t-source.zip" 'n2t-source/iroh/target/*' 2>/dev/null; then exit 1; fi
+        echo 'PASS source package Iroh workspace, license texts, favicon and desktop icon'
         # A partial next upload must leave the published launcher usable on a cold cache.
         cp "$assets/$app" "$assets/${app%.tar.gz}-$app_sha.tar.gz"
         cp "$assets/$runtime" "$assets/${runtime%.tar.gz}-$runtime_sha.tar.gz"

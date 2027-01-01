@@ -8,7 +8,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    net::{Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -290,6 +290,20 @@ async fn ssh_banner(tcp: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
     Ok(banner)
 }
 
+fn save_ssh_addr(state: &Path, ssh: SocketAddr) -> Result<()> {
+    let mut marker = NamedTempFile::new_in(state)?;
+    marker
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    if ssh.ip() == Ipv4Addr::LOCALHOST {
+        writeln!(marker, "{}", ssh.port())?;
+    } else {
+        writeln!(marker, "{ssh}")?;
+    }
+    marker.persist(state.join("iroh.enabled"))?;
+    Ok(())
+}
+
 async fn serve(
     endpoint: &Endpoint,
     control: UnixListener,
@@ -299,11 +313,7 @@ async fn serve(
     let routes = Arc::new(Routes::new(endpoint, ssh));
     let mut term = signal(SignalKind::terminate())?;
     let mut tasks = JoinSet::new();
-    let marker = NamedTempFile::new_in(state)?;
-    marker
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    marker.persist(state.join("iroh.enabled"))?;
+    save_ssh_addr(state, ssh)?;
     loop {
         tokio::select! {
             _ = term.recv() => break,

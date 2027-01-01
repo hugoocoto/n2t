@@ -17,6 +17,10 @@ The CLI uses Project Nayuki's qrcodegen under the MIT license. Its notice
 is in `thirdparty/qrcodegen/LICENSE` in the source tree and
 `licenses/qrcodegen.LICENSE` in binary archives.
 
+Precompiled Linux releases include `n2t-iroh`. The runtime archive lists its
+Rust dependencies in `licenses/iroh-crates.txt` and collects license and notice
+files distributed with the crates in `licenses/NOTICE-iroh.txt`.
+
 Public archives omit the prebuilt `n2t-video` helper. Run `n2t install video`
 to build it locally. See video/README.md for prerequisites and private builds.
 

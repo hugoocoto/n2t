@@ -8,7 +8,7 @@ n2t keeps terminals, browsers and Linux GUI apps together in one native workspac
 
 ## Quick start
 
-Run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker. Linux downloads prebuilt binaries; macOS and BSD build from the embedded source.
+Run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker. The launcher downloads [prebuilt binaries](docs/guide.md#linux-builds) for compatible `x86_64` and `aarch64` Linux systems using GNU libc (glibc) or musl. macOS and BSD build from the embedded source.
 
 ```sh
 curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t

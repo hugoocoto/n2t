@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -154,10 +153,6 @@ private fun HostNotice(message: String, onDismiss: () -> Unit) {
 @Composable
 private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("Pick up where you left off.", Modifier.semantics { heading() },
-            style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-        Text("Scan a QR code or add a host to connect.", Modifier.padding(top = 8.dp, bottom = 24.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Button(onScan, Modifier.heightIn(min = 48.dp)) { ActionLabel(R.drawable.ic_qr, "Scan QR") }
         TextButton(onAdd, Modifier.heightIn(min = 48.dp)) { Text("Add host") }
     }
@@ -200,7 +195,7 @@ private fun HostRow(profile: HostProfile, profiles: List<HostProfile>, recent: B
         else -> "Browse standalone sessions on"
     }
     val transport = when {
-        profile.irohId != null -> "SSH · P2P"
+        profile.irohId != null -> if (IrohBridge.supported) "SSH · P2P" else "SSH · P2P unavailable"
         ssh -> "SSH"
         else -> "TCP"
     }
@@ -338,7 +333,8 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
     val name = Field(saved?.name.orEmpty())
     val host = Field(saved?.host.orEmpty())
     val altHost = Field(saved?.altHost.orEmpty())
-    val irohId = Field(saved?.irohId.orEmpty())
+    val irohId = if (ssh && saved != null) Field(saved.irohId.orEmpty()) else null
+    var advanced by mutableStateOf(false)
     val port = Field((saved?.port ?: if (ssh) 22 else 7420).toString())
     val login = Field(saved?.sshUser.orEmpty())
     val psk = Field()
@@ -346,6 +342,13 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
     val savedPin = saved?.let { it.sshHostKey ?: it.pin }
     val needsPin = savedPin == null || placeholderFingerprint.matches(savedPin)
     var replace by mutableStateOf(needsPin)
+
+    fun validP2p(): Boolean {
+        val field = irohId ?: return true
+        if (field.value.isEmpty() || PairUri.irohId.matches(field.value)) return true
+        field.invalid("Enter a 52-character lowercase z-base-32 ID")
+        return false
+    }
 
     fun verify(submit: (HostProfile) -> Unit) {
         val address = host.value
@@ -360,9 +363,8 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
                 val alternate = altHost.value.ifEmpty { null }
                 if (alternate != null && !PairUri.validAlternate(address, alternate))
                     return altHost.invalid("Enter a different host name or IP address")
-                val endpoint = irohId.value.ifEmpty { null }
-                if (endpoint != null && !PairUri.irohId.matches(endpoint))
-                    return irohId.invalid("Enter a 52-character lowercase z-base-32 ID")
+                if (!validP2p()) return
+                val endpoint = irohId?.value?.ifEmpty { null }
                 val user = login.value
                 if (!HostProfile.validHost(user) || user.startsWith('-'))
                     return login.invalid("Enter a valid SSH user")
@@ -415,9 +417,19 @@ internal fun HostEditorScreen(
             draft.name.Input("Profile name", busy, hint = "Optional. Defaults to the host address.")
             draft.host.Input("Host", busy)
             if (ssh) draft.altHost.Input("Alternate host", busy, hint = "Optional second address, such as a Tailscale name.")
-            if (ssh) draft.irohId.Input("Iroh P2P ID", busy, hint = "Optional. Leave blank to disable P2P.")
             draft.port.Input("Port", busy, KeyboardType.Number)
             if (ssh) draft.login.Input("SSH user", busy, last = !draft.replace)
+            draft.irohId?.let { field ->
+                if (!draft.advanced) ReviewRow("P2P", p2pStatus(field.value.ifEmpty { null }, saved?.irohId))
+                TextButton({
+                    // Keep invalid input visible so validation can always focus the field.
+                    if (!draft.advanced || draft.validP2p()) draft.advanced = !draft.advanced
+                }, actionSize.semantics {
+                    stateDescription = if (draft.advanced) "Expanded" else "Collapsed"
+                }, enabled = !busy) { Text(if (draft.advanced) "Hide advanced" else "Advanced") }
+                if (draft.advanced) field.Input("Iroh P2P ID", busy, last = !draft.replace,
+                    hint = "Optional. Leave blank to disable P2P.")
+            }
         }
         Section("Host identity") {
             if (!ssh) draft.psk.Input(if (saved == null) "PSK" else "New PSK",
@@ -455,9 +467,25 @@ internal fun HostEditorScreen(
     }
 }
 
-internal fun HostProfile.addresses() = "Host · $host\n" +
+private fun p2pStatus(id: String?, savedId: String?, keepSaved: Boolean = false,
+                      available: Boolean = IrohBridge.supported): String {
+    if (id == null && !keepSaved) return if (savedId == null) "Not configured" else "Saved route will be removed"
+    val availability = if (available) "Available" else "Unavailable on this device"
+    return when {
+        savedId == null -> availability
+        keepSaved -> "$availability · keeping saved route"
+        id != savedId -> "$availability · replaces saved route"
+        else -> "$availability · matches saved route"
+    }
+}
+
+internal fun HostProfile.p2pStatus(saved: HostProfile?, fromScan: Boolean, available: Boolean = IrohBridge.supported) =
+    p2pStatus(irohId, saved?.irohId,
+        fromScan && irohId == null && saved?.irohId != null && canMergeScan(saved), available)
+
+internal fun HostProfile.addresses(saved: HostProfile? = null, fromScan: Boolean = false) = "Host · $host\n" +
     altHost?.let { "Alternate host · $it\n" }.orEmpty() +
-    irohId?.let { "Iroh P2P ID · $it\n" }.orEmpty() + "Port · $port"
+    "Port · $port" + if (sshUser != null) "\nP2P · ${p2pStatus(saved, fromScan)}" else ""
 
 @Composable
 private fun ReviewRow(label: String, value: String) {
@@ -485,12 +513,9 @@ internal fun PairingReviewScreen(
     onVerify: (HostProfile, HostProfile?) -> Unit, onCancel: () -> Unit
 ) {
     val ssh = incoming.sshUser != null
-    val iroh = remember(incoming) { if (ssh) Field(incoming.irohId.orEmpty()) else null }
-    val endpoint = iroh?.value?.ifEmpty { null }
-    val validId = endpoint == null || PairUri.irohId.matches(endpoint)
-    val candidate = if (validId && endpoint != incoming.irohId) incoming.copy(irohId = endpoint) else incoming
-    val matches = profiles.filter(candidate::sameEndpoint)
-    val saved = matches.firstOrNull { candidate.irohId == null && it.irohId != null }
+    val matches = profiles.filter(incoming::sameEndpoint)
+    val savedRoute = incoming.savedP2pRoute(profiles)
+    val saved = savedRoute?.takeIf { incoming.irohId == null }
         ?: matches.firstOrNull { sameHost(it.host, incoming.host) } ?: matches.firstOrNull()
     val conflict = matches.size > 1 &&
         (incoming.altHost == null || matches.any { it.sshHostKey != saved?.sshHostKey } ||
@@ -499,15 +524,14 @@ internal fun PairingReviewScreen(
     Form("Review pairing") {
         Section(if (ssh) "SSH host" else "TCP host") {
             ReviewAddresses(incoming)
-            iroh?.Input("Iroh P2P ID", busy, last = true, hint = "Optional. Leave blank to skip P2P for this scan.")
             incoming.sshUser?.let { ReviewRow("User", it) }
+            if (ssh && !conflict) ReviewRow("P2P", incoming.p2pStatus(savedRoute, fromScan = true))
             N2tHairline()
             val label = if (ssh) "Fingerprint" else "Server pin"
             ReviewRow(label, incoming.sshHostKey ?: incoming.pin)
             for (match in matches) {
                 Text("Saved identity for ${match.name}", color = MaterialTheme.colorScheme.secondary)
                 ReviewRow(label, match.sshHostKey ?: match.pin)
-                match.irohId?.let { ReviewRow("Saved Iroh P2P ID", it) }
             }
         }
         if (conflict || incoming.sshHostKey?.matches(placeholderFingerprint) == true) {
@@ -517,7 +541,7 @@ internal fun PairingReviewScreen(
             return@Form
         }
         if (matches.size > 1) Text("Saving will merge these profiles into ${saved?.name}.")
-        if (saved != null && candidate.keepsSavedRoutes(saved)) {
+        if (saved != null && incoming.keepsSavedRoutes(saved)) {
             Section("Keeping both saved addresses") { ReviewAddresses(saved) }
         }
         Text("Verify the identity through a trusted channel before saving.")
@@ -525,8 +549,7 @@ internal fun PairingReviewScreen(
         else if (ssh) DeviceKey(publicKey, busy, onCopyKey)
         Status(status)
         Button({
-            if (!validId) iroh?.invalid("Enter a 52-character lowercase z-base-32 ID")
-            else onVerify(if (saved == null) candidate else candidate.copy(name = saved.name), saved)
+            onVerify(if (saved == null) incoming else incoming.copy(name = saved.name), saved)
         }, actionSize, enabled = !busy) { Text(if (enrolling) "Pair & Connect" else "Verify and save") }
         TextButton(onCancel, actionSize) { Text("Cancel") }
     }

@@ -10,7 +10,7 @@
 namespace cli
 {
 // The native CLI test programs link the manager without the pairing module.
-__attribute__((weak, noinline)) string ensure_iroh_daemon(int) { return {}; }
+__attribute__((weak, noinline)) void restore_iroh_daemon() {}
 
 namespace
 {
@@ -391,7 +391,7 @@ void stop_signal(int)
 
 void start_iroh()
 try {
-    ensure_iroh_daemon(22);
+    restore_iroh_daemon();
 } catch (const exception &) {
     // The local server is ready even if the optional daemon failed.
 }

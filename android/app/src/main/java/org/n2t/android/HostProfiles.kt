@@ -44,12 +44,17 @@ internal data class HostProfile(
 
     private fun hasHost(address: String) = sameHost(host, address) || (altHost != null && sameHost(altHost, address))
 
+    fun canMergeScan(saved: HostProfile) = sshHostKey == saved.sshHostKey && sameEndpoint(saved)
+
+    // A two-address scan can match a named profile and a second profile with the P2P route.
+    fun savedP2pRoute(profiles: List<HostProfile>) = profiles.firstOrNull { it.irohId != null && sameEndpoint(it) }
+
     // A single-address QR can renew access without discarding the other route or changing the workspace key.
     fun keepsSavedRoutes(saved: HostProfile) = altHost == null && saved.altHost != null &&
-        saved.hasHost(host) && sshHostKey == saved.sshHostKey && sameEndpoint(saved)
+        saved.hasHost(host) && canMergeScan(saved)
 
     fun mergeScan(saved: HostProfile): HostProfile {
-        if (sshHostKey != saved.sshHostKey || !sameEndpoint(saved)) return this
+        if (!canMergeScan(saved)) return this
         val addresses = if (keepsSavedRoutes(saved)) saved else this
         return addresses.copy(irohId = irohId ?: saved.irohId)
     }

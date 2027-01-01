@@ -46,7 +46,7 @@ All GNU builds, including plain and [H.264 builds](../video/README.md), use the 
 
 - **Offline install.** Copy `n2t-<target>.tar.gz` and `n2t-runtime-<target>.tar.gz` beside `n2t` before first use. For example, use `n2t-linux-x86_64-gnu.tar.gz` and `n2t-runtime-linux-x86_64-gnu.tar.gz` on x86-64 glibc Linux. Versioned releases use these filenames. Nightly downloads include a SHA-256 suffix before `.tar.gz`. Run `grep -a 'linux-x86_64-gnu) app_sha=' ./n2t` with your target ID to find the matching app and runtime hashes, then remove the hash suffixes from the downloaded filenames.
 - **Verification and updates.** The launcher checks each archive against its embedded SHA-256 before extraction. A mismatch stops installation. If the rolling nightly changed, fetch a matching set of files. To update n2t, replace the launcher. Under `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/bin/`, each app directory is keyed by both hashes and links to a runtime keyed by its own hash. An unchanged runtime needs no new download.
-- **System requirements.** The app archive includes the CLI, server, helpers and plugins. The runtime supplies Lua, Ghostty, SDL3, SDL3_ttf and supporting libraries. The host supplies libc, fonts, graphics drivers and desktop display and audio libraries. PDF needs system Poppler GLib and Cairo. The X11 bridge uses Xvfb. CEF is separate.
+- **System requirements.** The app archive includes the CLI, server, plugins and `n2t-iroh` for [SSH pairing](#ssh-pairing-and-iroh) on all four Linux targets. The runtime supplies Lua, Ghostty, SDL3, SDL3_ttf and supporting libraries. The host supplies libc, fonts, graphics drivers and desktop display and audio libraries. PDF needs system Poppler GLib and Cairo. The X11 bridge uses Xvfb. CEF is separate.
 - **Source fallback.** If the target or libc is unsupported or an archive cannot be downloaded, the launcher uses the embedded source. Run `N2T_FROM_SOURCE=1 ./n2t` to force a local build. Setting `GHOSTTY=/path/to/ghostty-vt ./n2t` also selects source and supplies a library prefix.
 
 ### Platform Support
@@ -202,6 +202,8 @@ The CLI uses the `lua` executable for optional configuration. The native picker 
 make -j4 programs
 build/n2t
 ```
+
+Plain `make programs` and the launcher's source fallback need no Rust. For [Iroh](#ssh-pairing-and-iroh), install Rust 1.91 or newer with Cargo, a C toolchain and CA certificates. Run `make programs IROH=1` to include `build/n2t-iroh`, or `make n2t-iroh` to add just the helper. Cargo uses `iroh/Cargo.lock` and needs access to the locked crates on the first build. Keep the helper next to `n2t` or in a directory listed by absolute path in `PATH`.
 
 Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL viewer starts in **All**. Choose an app or session to open it in the same window. Run `n2t APP --help` for launch arguments.
 
@@ -574,6 +576,18 @@ Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host.
 - Only a writer closing the last view of an active temporary app saves a relaunch recipe. Continuing runs the command again with its saved options and working directory. It gets a new `launch_id` and fresh process state. Commands can repeat side effects.
 - A spectator closing the last view stops a temporary app without recording history or a recipe. Viewer loss and grace expiry also save no recipe. **Explicitly stopped apps stay stopped.** Continuation rejects a replacement even if it reuses the same name or ID.
 
+#### SSH pairing and Iroh
+
+On the host you want to reach, enable SSH and run `n2t pair` or `n2t pair --gui`. Use `n2t pair --port 2222` if SSH listens on port 2222. Scan the live QR code on the other device or run `n2t pair --import -` on a second desktop and paste the URI at the hidden prompt. Keep the QR and URI private. A live card can authorize one device's SSH key within 120 seconds.
+
+The first live local SSH pairing automatically starts `n2t-iroh` when available. It needs an absolute `XDG_RUNTIME_DIR` and forwards to `127.0.0.1` on the selected SSH port (default 22). A running helper on that port can be reused. The v3 card includes the endpoint ID alongside direct addresses. If the helper is unavailable, pairing can still use direct SSH. `--uri`, `--json` and `--no-enroll` never start the daemon. For a different machine, supply its own ID with `--iroh Z32` or use `--no-iroh`.
+
+**Network privacy.** The daemon advertises its endpoint on the LAN using mDNS. Iroh also uses N0 discovery and relay services, so starting it can contact external servers even for local pairing. Discovery exposes endpoint information and relays can observe connection metadata. Peers that know the ID can reach the forwarded SSH service. SSH still checks the host key, authenticates the user and encrypts the session. Verify the host fingerprint independently.
+
+After startup the helper saves the SSH destination in `${XDG_STATE_HOME:-$HOME/.local/state}/n2t/iroh.enabled`. For `127.0.0.1` it saves just the port. For other loopback addresses it saves the full address and port, such as `[::1]:2222`. The local manager restores that destination on later starts. Keep the `n2t` directory private (`0700`) and the marker a regular file (`0600`) with a single link, both owned by your user. The manager ignores unsafe or malformed markers. An older empty marker means `127.0.0.1:22`. Keep `iroh.key` private.
+
+Use `n2t pair --no-iroh` for one pairing without Iroh. To disable automatic startup and automatic inclusion of the endpoint ID, export `N2T_IROH_AUTO=0` in the environment of both the pairing command and the manager before they start. This also omits a running daemon's ID unless you explicitly supply `--iroh Z32`. Neither setting stops an existing daemon or removes previously enrolled SSH keys.
+
 #### SSH connections and recovery
 
 To display a shell from Termux or another host on your laptop, enable SSH on the laptop, put `n2t` on its noninteractive PATH and run `n2t server start` there. SSH runs `n2t bridge` on the laptop to relay data to the local server socket. On the sending host, install OpenSSH (`pkg install openssh` on Termux) and run the following command.
@@ -842,7 +856,7 @@ Motion can look lossy. One video commit may await acknowledgment while updates c
 
 For an offline single-file Linux build with optional H.264, see the [video packaging instructions](../video/README.md). Set `N2T_VIDEO=1` when staging private archives. Rebuild both archives and the launcher together. The highest glibc requirement across staged binaries and libraries sets their shared minimum and can exceed the table above. GPU drivers still come from the host.
 
-In a fresh private copy of the checkout, use the [Debian build environment](https://github.com/hugoocoto/n2t/blob/main/.github/build-linux.sh) for the target architecture. A newer build host can introduce dependencies above the launcher’s ABI minimum. Set `payload` to the absolute path of the extracted pinned Ghostty archive containing the native target and `NOTICE-ghostty.txt`. On x86-64, you can reuse `payload` from the previous example. Use Bash, Info-ZIP, GNU tar, gzip, binutils, patchelf and the desktop build dependencies.
+In a fresh private copy of the checkout, use the [Debian build environment](https://github.com/hugoocoto/n2t/blob/main/.github/build-linux.sh) for the target architecture. A newer build host can introduce dependencies above the launcher’s ABI minimum. Set `payload` to the absolute path of the extracted pinned Ghostty archive containing the native target and `NOTICE-ghostty.txt`. On x86-64, you can reuse `payload` from the previous example. Use Bash, Info-ZIP, GNU tar, gzip, binutils, patchelf and the [desktop and Iroh build dependencies](#building-from-source). The packager requires a dynamically linked `n2t-iroh`. On musl, use `RUSTFLAGS="-C target-feature=-crt-static"` when building it.
 
 ```sh
 (
@@ -850,7 +864,7 @@ In a fresh private copy of the checkout, use the [Debian build environment](http
   id=linux-$(uname -m)-gnu
   test -s "${payload:?Set payload to the extracted Ghostty directory}/$id/lib/libghostty-vt.so"
   export GHOSTTY="$payload/$id"
-  make -j3 programs
+  make -j3 programs IROH=1
   export N2T_BINARY_DIR="$PWD/build/candidate"
   bash tools/package-binaries.sh "$id" "$N2T_BINARY_DIR"
   N2T_GHOSTTY_BUNDLE="$payload" N2T_BINARY_TAG=nightly make package BUILD_DIR=build/candidate

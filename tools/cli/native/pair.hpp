@@ -26,7 +26,7 @@ struct PairCard {
     }
 };
 
-std::string ensure_iroh_daemon(int ssh_port);
+void restore_iroh_daemon();
 int pair_command(const Args &args); // Excludes the "pair" subcommand
 int pair_gui(const std::vector<PairCard> &cards, std::size_t selected,
              const std::function<bool()> &enroll);

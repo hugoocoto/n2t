@@ -123,6 +123,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var screen: ComposeView
     private var pageGeneration = 0
     private var content by mutableStateOf<@Composable () -> Unit>({})
+    private var starting by mutableStateOf(false)
     private var reporting by mutableStateOf(false)
     private var sheet: N2tTheme.Sheet? = null
     private var viewer: Viewer? = null
@@ -130,6 +131,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        starting = savedInstanceState == null
         IrohBridge.setContext(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 29)
@@ -140,7 +142,7 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(ui.bg)
             setContent {
                 DarkMirrorTheme {
-                    content()
+                    Startup(starting, { starting = false }) { content() }
                     if (reporting) Report()
                 }
             }
@@ -282,7 +284,10 @@ class MainActivity : ComponentActivity() {
                 result.onSuccess {
                     profiles = it
                     done()
-                }.onFailure { storageError() }
+                }.onFailure {
+                    starting = false
+                    storageError()
+                }
             }
         }
     }
@@ -356,6 +361,7 @@ class MainActivity : ComponentActivity() {
             else -> return@registerForActivityResult
         }
         // A recreated activity can receive the result before the encrypted profiles load.
+        starting = false
         if (hostsLoaded) scan() else pendingScan = scan
     }
 
@@ -474,7 +480,9 @@ class MainActivity : ComponentActivity() {
             return
         }
         val savedLabel = previous?.let { "Saved fingerprint\n$it\n\n" }.orEmpty()
-        confirm("Trust this SSH host key?", "${profile.addresses()}\nSSH user · ${profile.sshUser}\n\n" +
+        val savedRoute = if (pair != null) profile.savedP2pRoute(profiles) else saved
+        val addresses = profile.addresses(savedRoute, fromScan = pair != null)
+        confirm("Trust this SSH host key?", "$addresses\nSSH user · ${profile.sshUser}\n\n" +
             savedLabel + "Fingerprint\n$fingerprint\n\nVerify it through a trusted channel first.",
             if (previous != null) "Replace pin" else "Trust and verify") {
             verifyAndSave(profile, saved, pair)
@@ -910,6 +918,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        starting = false
         resumed = false
         viewer?.surface?.updateFocus(false, false)
         viewer?.scheduleRetry()

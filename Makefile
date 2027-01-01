@@ -166,7 +166,7 @@ check-deps: check-lua
 PROGRAM_PKGS := $(N2T_PACKAGES) jsoncpp sdl3 sdl3-ttf libpng poppler-glib cairo
 check-program-deps: check-deps
 	@missing_tools=""; missing_pkgs=""; \
-	for t in $(CC) $(CXX); do \
+	for t in $(CC) $(CXX) $(if $(filter 1,$(IROH)),cargo rustc); do \
 		command -v "$$t" >/dev/null 2>&1 || missing_tools="$$missing_tools $$t"; \
 	done; \
 	if [ ! -f "$(VT_LIB)" ] && ! command -v zig >/dev/null 2>&1; then \
@@ -458,11 +458,15 @@ endif
 
 all: $(TESTS) programs
 
+ifeq ($(IROH),1)
+programs: n2t-iroh
+endif
+
 .PHONY: n2t-iroh
 n2t-iroh:
-	cargo build --manifest-path iroh/Cargo.toml --release --package n2t-iroh
+	cargo build --locked --manifest-path iroh/Cargo.toml --release --package n2t-iroh
 	@mkdir -p "$(BUILD_DIR)"
-	cp iroh/target/release/n2t-iroh "$(BUILD_DIR)/n2t-iroh"
+	cp "$(or $(CARGO_TARGET_DIR),iroh/target)/release/n2t-iroh" "$(BUILD_DIR)/n2t-iroh"
 
 .PHONY: core term headless-apps programs
 CORE_PROGRAMS := $(BUILD_DIR)/n2t-server

@@ -75,6 +75,33 @@ class HostProfilesTest {
         assertEquals(listOf(ssh), listOf(saved).replacing(saved, ssh))
     }
 
+    @Test fun p2pReviewAndTrustDescribeTheVerifiedRouteWithoutExposingIds() {
+        val saved = ssh.copy(irohId = "y".repeat(52))
+        val changed = ssh.copy(irohId = "b".repeat(51) + "o")
+        val newKey = ssh.copy(sshHostKey = "SHA256:" + "B".repeat(43))
+        assertEquals("Not configured", ssh.p2pStatus(null, fromScan = true))
+        assertEquals(if (BuildConfig.IROH_ENABLED) "Available" else "Unavailable on this device",
+            saved.p2pStatus(null, fromScan = true))
+        assertEquals("Available", saved.p2pStatus(null, fromScan = true, available = true))
+        assertEquals("Available · matches saved route", saved.p2pStatus(saved, fromScan = true, available = true))
+        assertEquals("Unavailable on this device · replaces saved route",
+            changed.p2pStatus(saved, fromScan = true, available = false))
+        assertEquals("Available · keeping saved route", ssh.p2pStatus(saved, fromScan = true, available = true))
+        assertEquals("Saved route will be removed", newKey.p2pStatus(saved, fromScan = true, available = true))
+        assertEquals("Saved route will be removed", ssh.p2pStatus(saved, fromScan = false, available = true))
+
+        val scan = changed.copy(altHost = "tail")
+        val secondary = saved.copy(host = "tail")
+        val route = scan.savedP2pRoute(listOf(ssh, saved.copy(sshUser = "bob"), secondary))
+        assertEquals(secondary, route)
+        val trust = scan.addresses(route, fromScan = true)
+        assertTrue(trust.contains("Host · desk.local\nAlternate host · tail\nPort · 22\nP2P · "))
+        assertTrue(trust.contains("replaces saved route"))
+        assertFalse(trust.contains(requireNotNull(saved.irohId)))
+        assertFalse(trust.contains(requireNotNull(changed.irohId)))
+        assertFalse(profile.addresses().contains("P2P"))
+    }
+
     @Test fun encryptedJsonRoundTrip() {
         val id = "b".repeat(51) + "o"
         val profiles = listOf(profile, ssh.copy(altHost = "100.64.1.2", irohId = id),

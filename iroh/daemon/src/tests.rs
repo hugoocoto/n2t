@@ -5,6 +5,24 @@ use tokio::net::{TcpListener, TcpSocket};
 const BANNER: &[u8] = b"SSH-2.0-n2t_test\r\n";
 
 #[test]
+fn ssh_address_marker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (addr, expected) in [
+        ("127.0.0.1:2222", "2222\n"),
+        ("127.0.0.2:22", "127.0.0.2:22\n"),
+        ("[::1]:65535", "[::1]:65535\n"),
+        ("[::1%3]:22", "[::1%3]:22\n"),
+    ] {
+        save_ssh_addr(dir.path(), addr.parse()?)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("iroh.enabled"))?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn dial_arguments() -> Result<()> {
     let id = SecretKey::generate().public();
     let text = id.to_z32();
@@ -591,11 +609,15 @@ async fn iroh_repeated_dial_close_releases_listeners() -> Result<()> {
             serve(&server, control, backend.local_addr()?, &state),
             cycles
         )?;
-        let meta = fs::symlink_metadata(marker)?;
+        let meta = fs::symlink_metadata(&marker)?;
         assert!(meta.is_file());
         assert_eq!(meta.uid(), uid());
         assert_eq!(meta.nlink(), 1);
         assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(
+            fs::read_to_string(marker)?,
+            format!("{}\n", backend.local_addr()?.port())
+        );
         assert_eq!(fs::read(target)?, b"untouched");
         drop(server);
         wait_for_udp_release(server_addr)
