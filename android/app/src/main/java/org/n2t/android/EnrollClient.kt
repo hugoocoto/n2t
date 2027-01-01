@@ -30,7 +30,7 @@ internal class EnrollClient(host: String, private val enrollment: PairUri.Enroll
             }
         }
         val selector = MessageDigest.getInstance("SHA-256")
-            .digest("n2t-iroh-enroll:${enrollment.token}".toByteArray(Charsets.US_ASCII))
+            .digest("n2t-iroh-enroll:${enrollment.token.lowercase()}".toByteArray(Charsets.US_ASCII))
         return checkNotNull(bridge).openSocket(checkNotNull(irohId), "n2t/enroll/1", selector, 5_000).first
     }
 

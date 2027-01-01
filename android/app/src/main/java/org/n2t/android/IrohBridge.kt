@@ -5,9 +5,10 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicReference
 
-internal typealias IrohDial = (String, String, ByteArray?, Int) -> Pair<Int, Closeable>
+internal typealias IrohDial = (String, String, ByteArray?, Int, ByteArray) -> Pair<Int, Closeable>
 
 // One bridge per attempt. Native lookup and QUIC setup run behind the loopback listener.
 internal class IrohBridge(private val dial: IrohDial = ::startDial) : Closeable {
@@ -18,11 +19,13 @@ internal class IrohBridge(private val dial: IrohDial = ::startDial) : Closeable 
         require(PairUri.irohId.matches(endpointId))
         if (socket.isClosed) throw IOException("P2P connection cancelled.")
         try {
-            val (port, cancellation) = dial(endpointId, alpn, preface, timeoutMs)
+            val token = ByteArray(32).also(SecureRandom()::nextBytes)
+            val (port, cancellation) = dial(endpointId, alpn, preface, timeoutMs, token)
             handle.set(cancellation)
-            // close() may have raced with nativeDial before it returned the handle.
+            // close() may have raced with dial before it returned the handle.
             if (socket.isClosed) throw IOException("P2P connection cancelled.")
             socket.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
+            socket.getOutputStream().write(token)
             return socket to this
         } catch (failure: Throwable) {
             close()
@@ -53,9 +56,10 @@ internal class IrohBridge(private val dial: IrohDial = ::startDial) : Closeable 
             }
         }
 
-        fun startDial(id: String, alpn: String, preface: ByteArray?, timeoutMs: Int): Pair<Int, Closeable> {
+        fun startDial(id: String, alpn: String, preface: ByteArray?, timeoutMs: Int,
+                      token: ByteArray): Pair<Int, Closeable> {
             if (!available) throw IOException("Iroh P2P is unavailable.")
-            val result = nativeDial(id, alpn, preface, timeoutMs)
+            val result = nativeDialAuthenticated(id, alpn, preface, timeoutMs, token)
             if (result.size != 2 || result[1] !in 1L..65535L) {
                 result.firstOrNull()?.let { nativeClose(it) }
                 throw IOException("Invalid P2P listener.")
@@ -64,7 +68,8 @@ internal class IrohBridge(private val dial: IrohDial = ::startDial) : Closeable 
         }
 
         @JvmStatic private external fun nativeInit(context: Context)
-        @JvmStatic private external fun nativeDial(id: String, alpn: String, preface: ByteArray?, timeoutMs: Int): LongArray
+        @JvmStatic private external fun nativeDialAuthenticated(id: String, alpn: String, preface: ByteArray?,
+                                                                timeoutMs: Int, token: ByteArray): LongArray
         @JvmStatic private external fun nativeClose(handleId: Long)
     }
 }

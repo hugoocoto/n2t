@@ -16,6 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -108,11 +109,13 @@ class SshTransportTest {
             val cancelled = CountDownLatch(1)
             val reading = CountDownLatch(1)
             val connection = Closeable {}
-            val setup = SshTransport.Setup { endpoint, alpn, preface, timeout ->
+            lateinit var expectedToken: ByteArray
+            val setup = SshTransport.Setup { endpoint, alpn, preface, timeout, token ->
                 assertEquals(id, endpoint)
                 assertEquals("n2t/ssh/1", alpn)
                 assertEquals(null, preface)
                 assertTrue(timeout > 0)
+                expectedToken = token.copyOf()
                 server.localPort to Closeable { cancelled.countDown() }
             }
             setup.use {
@@ -136,7 +139,9 @@ class SshTransportTest {
                 assertEquals(0L, cancelled.count)
                 server.accept().use { peer ->
                     peer.soTimeout = 2_000
-                    assertEquals(-1, peer.getInputStream().read())
+                    val input = DataInputStream(peer.getInputStream())
+                    assertTrue(expectedToken.contentEquals(ByteArray(32).also(input::readFully)))
+                    assertEquals(-1, input.read())
                 }
             }
         }
@@ -145,7 +150,7 @@ class SshTransportTest {
     @Test fun irohCanWinAfterTcpFailuresAndItsHandleLivesUntilClose() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             var closes = 0
-            SshTransport.Setup { _, _, _, _ -> server.localPort to Closeable { closes++ } }.use { setup ->
+            SshTransport.Setup { _, _, _, _, _ -> server.localPort to Closeable { closes++ } }.use { setup ->
                 val winner = setup.authenticate(triple, byteArrayOf(42)) { route, _, attempt ->
                     if (route is Route.Tcp) throw SshTransport.AuthenticationException()
                     attempt.createSocket("lan", 22)
@@ -162,7 +167,7 @@ class SshTransportTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val closed = CountDownLatch(1)
-        SshTransport.Setup { _, _, _, _ ->
+        SshTransport.Setup { _, _, _, _, _ ->
             entered.countDown()
             release.await(5, TimeUnit.SECONDS)
             1 to Closeable { closed.countDown() }
