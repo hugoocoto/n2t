@@ -230,7 +230,9 @@ static void activity_test(void)
     static tabs_state s;
     s.count = 2;
     s.active = s.rows[0].member.id = (tabs_id){1, {1}};
+    s.rows[0].member.mode = N2T_VIEW_MODE_WRITER;
     s.rows[1].member.id = (tabs_id){2, {2}};
+    s.rows[1].member.mode = N2T_VIEW_MODE_WRITER;
     uint8_t data[17] = {1};
     n2t_event_publish event = {{N2T_ACTIVITY_TOPIC, sizeof N2T_ACTIVITY_TOPIC - 1},
                                {data, sizeof data}};
@@ -269,6 +271,34 @@ static void activity_test(void)
     assert(tabs_activity(&s, 1, event));
     data[16] = N2T_ACTIVITY_IDLE;
     assert(tabs_activity(&s, 1, event) && !s.rows[0].activity);
+
+    /* Spectators and read only viewers must not clear attention badges locally. */
+    data[16] = N2T_ACTIVITY_DONE;
+    assert(tabs_activity(&s, 1, event));
+    s.rows[0].member.mode = N2T_VIEW_MODE_SPECTATOR;
+    assert(tabs_focus(&s, 1) && tabs_focus(&s, 0));
+    assert(s.rows[0].activity == N2T_ACTIVITY_DONE && !s.rows[0].ack_pending);
+    s.rows[0].member.mode = N2T_VIEW_MODE_WRITER;
+    s.readonly = true;
+    assert(tabs_focus(&s, 1) && tabs_focus(&s, 0));
+    assert(s.rows[0].activity == N2T_ACTIVITY_DONE && !s.rows[0].ack_pending);
+    s.readonly = false;
+
+    /* Switching away or transferring out before sending an ACK restores the badge. */
+    assert(tabs_focus(&s, 1) && tabs_focus(&s, 0));
+    assert(s.rows[0].activity == N2T_ACTIVITY_IDLE && s.rows[0].ack_pending);
+    assert(tabs_focus(&s, 1));
+    assert(s.rows[0].activity == N2T_ACTIVITY_DONE && !s.rows[0].ack_pending);
+    assert(tabs_focus(&s, 0));
+    assert(s.rows[0].activity == N2T_ACTIVITY_IDLE && s.rows[0].ack_pending);
+    tabs_transfer(&s, 0, 1, 0);
+    size_t moved = tabs_find(&s, (tabs_id){1, {1}});
+    assert(moved < s.count && s.rows[moved].activity == N2T_ACTIVITY_DONE &&
+           !s.rows[moved].ack_pending);
+    s = (tabs_state){0};
+    s.count = 2;
+    s.active = s.rows[0].member.id = (tabs_id){1, {1}};
+    s.rows[1].member.id = (tabs_id){2, {2}};
     n2t_draw_builder_free(&draw);
 
     s.count = 5;

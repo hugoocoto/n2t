@@ -348,6 +348,7 @@ static int load(desktop *d)
             break;
         }
     }
+    if (d->attaching) p.message = old->message;
     p.frame = old->frame;
     p.guard_frame = replaced || (old->confirm && !p.confirm) || (old->renaming && !p.renaming)
                         ? p.frame + 1 : old->guard_frame;

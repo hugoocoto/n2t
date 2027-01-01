@@ -108,6 +108,17 @@ static ssize_t viewer_send(int fd, const void *buf, size_t len, int flags)
     return send(fd, buf, len, flags);
 }
 
+/* Force one short write or error without relying on socket buffer sizes. */
+static ssize_t next_upload_write;
+static ssize_t viewer_write(n2t_transport *t, const void *buf, size_t len)
+{
+    ssize_t limit = next_upload_write;
+    next_upload_write = 0;
+    if (limit < 0) return limit;
+    if (limit && (size_t)limit < len) len = (size_t)limit;
+    return n2t_transport_write(t, buf, len);
+}
+
 static int viewer_wait(struct pollfd *fds, nfds_t count, int timeout)
 {
     if (close_wait_fd < 0 || count != 1 || fds->fd != close_wait_fd)
@@ -323,12 +334,14 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
 #define SDL_GetRenderOutputSize viewer_output_size
 #define n2t_client_step viewer_step
 #define n2t_client_poll_frame viewer_poll
+#define n2t_transport_write viewer_write
 #define send viewer_send
 #define poll viewer_wait
 #define SDL_AppIterate n2t_gui_iterate
 #include "../gui/main.c"
 #undef poll
 #undef send
+#undef n2t_transport_write
 #undef n2t_video_trace
 #undef SDL_AppIterate
 #include "../tools/cli/native/desktop_title.c"
@@ -395,6 +408,10 @@ static void test_origin(void)
     CHECK(!strcmp(n2t_origin_parse("ssh://me@dev:22/cmd", false).label, "SSH me@dev:22"));
     CHECK(!strcmp(n2t_origin_parse("tcp://[::1]:7420", false).label, "TCP [::1]:7420"));
     CHECK(!strcmp(n2t_origin_parse("tcp://100.64.0.1:42", false).label, "TCP 100.64.0.1:42"));
+    CHECK(!strcmp(n2t_origin_parse("ssh://::1/cmd", false).label, "SSH ::1"));
+    CHECK(!strcmp(n2t_origin_parse("ssh://user@::1/cmd", false).label, "SSH user@::1"));
+    CHECK(!strcmp(n2t_origin_parse("ssh://bad:1:2/cmd", false).label, "? UNKNOWN"));
+    CHECK(!strcmp(n2t_origin_parse("tcp://::1", false).label, "? UNKNOWN"));
 }
 
 static void test_viewer_caps(void)
@@ -1643,8 +1660,20 @@ static void test_transport_recovery(app *a)
     CHECK(SDL_AppIterate(a) == SDL_APP_FAILURE);
     CHECK(a->client && !a->retry && !a->attempts);
     step_error = -EPIPE;
+    n2t_transport *upload_peer = NULL;
+    CHECK(!n2t_transport_socketpair(&a->upload.ssh, &upload_peer));
+    a->upload.data = SDL_malloc(4);
+    CHECK(a->upload.data);
+    a->upload.size = 4;
+    strcpy(a->upload.name, "1-test");
+    next_upload_write = 2;
+    CHECK(upload_start(&a->upload, NULL) && a->upload.header_sent == 2);
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(!a->client && !a->ready && a->retry && a->attempts == 1);
+    CHECK(!a->upload.ssh && !a->upload.data && !a->upload.deadline);
+    CHECK(!a->upload.header_len && !a->upload.header_sent && !*a->notice.text);
+    poll_upload(a);
+    n2t_transport_destroy(upload_peer);
     step_error = 0;
 
     n2t_transport *viewer, *server;
@@ -2059,9 +2088,39 @@ static void test_upload_receipt(void)
     n2t_transport_destroy(remote);
 }
 
+static void test_upload_header(void)
+{
+    gui_upload nb = {.name = "1-a.txt", .data = (Uint8 *)"hi", .size = 2};
+    n2t_transport *remote;
+    CHECK(!n2t_transport_socketpair(&nb.ssh, &remote));
+    next_upload_write = -EAGAIN;
+    CHECK(upload_start(&nb, NULL) && nb.deadline && !nb.header_sent);
+    next_upload_write = 3;
+    CHECK(!upload_step(&nb) && nb.header_sent == 3 && !nb.sent);
+    next_upload_write = -EAGAIN;
+    CHECK(!upload_step(&nb) && nb.header_sent == 3 && !nb.sent);
+    CHECK(!upload_step(&nb) && nb.header_sent == nb.header_len && !nb.sent);
+    CHECK(!upload_step(&nb) && nb.sent == nb.size);
+    const char expected[] = "2 1-a.txt\nhi";
+    char wire[sizeof expected];
+    CHECK(n2t_transport_read(remote, wire, sizeof wire) == sizeof expected - 1);
+    CHECK(!memcmp(wire, expected, sizeof expected - 1));
+    const char receipt[] = "/tmp/n2t.0123456789\n";
+    CHECK(n2t_transport_write(remote, receipt, sizeof receipt - 1) == sizeof receipt - 1);
+    CHECK(upload_step(&nb) == 1 && !strcmp(nb.directory, "/tmp/n2t.0123456789"));
+    /* Once any header bytes arrive, a broken pipe must fail without replay. */
+    nb.deadline = 0;
+    next_upload_write = 2;
+    CHECK(upload_start(&nb, NULL) && nb.header_sent == 2);
+    n2t_transport_destroy(remote);
+    CHECK(upload_step(&nb) == -EIO && nb.header_sent == 2 && !nb.sent);
+    upload_close(&nb);
+}
+
 static void test_upload(app a, n2t_client *peer)
 {
     test_upload_receipt();
+    test_upload_header();
     char remote[sizeof a.upload.directory + sizeof a.upload.name], quoted[4 * sizeof remote + 2];
     CHECK(shell_quote(quoted, sizeof quoted, "a b'c$HOME`id`\nx"));
     CHECK(!strcmp(quoted, "'a b'\\''c$HOME`id`\nx'"));
@@ -2205,6 +2264,23 @@ static void test_upload(app a, n2t_client *peer)
     has_text = true;
     upload_close(&a.upload);
     CHECK(stat(a.upload.directory, &st) && errno == ENOENT);
+
+    /* The helper can exit before the idle poll or race the first write. */
+    for (int i = 0; i < 2; ++i) {
+        gui_upload probe = {.name = "respawn"};
+        n2t_transport *other;
+        CHECK(!n2t_transport_socketpair(&probe.ssh, &other));
+        if (i) next_upload_write = -EPIPE;
+        else n2t_transport_destroy(other);
+        CHECK(upload_start(&probe, "me@dev"));
+        if (i) n2t_transport_destroy(other);
+        int rc;
+        while (!(rc = upload_step(&probe))) SDL_Delay(1);
+        CHECK(rc == 1 && !strncmp(probe.directory, preferred, strlen(preferred)));
+        probe.deadline = 0;
+        upload_close(&probe);
+        CHECK(stat(probe.directory, &st) && errno == ENOENT);
+    }
     CHECK(!rmdir(preferred));
     for (int i = 0; i < 2; ++i) {
         gui_upload probe = {.name = "probe"};

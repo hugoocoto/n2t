@@ -257,7 +257,7 @@ void terminal_and_enrollment_tests(const fs::path &binary, const fs::path &root,
 {
     // Independent phone implementation. Read the actual QR without a token export or test hook.
     constexpr char script[] = R"python(
-import base64, contextlib, errno, fcntl, hmac, os, pathlib, pty, re, select, shutil
+import base64, contextlib, errno, fcntl, hmac, json, os, pathlib, pty, re, select, shutil
 import signal, socket, stat, struct, subprocess, sys, termios, time
 from urllib.parse import parse_qsl, urlsplit
 
@@ -538,12 +538,13 @@ with terminal(live + ['--host', address, '--authorized-keys', str(kitty_keys)]) 
     deleted(cleanup, image)
     assert kitty_keys.read_bytes() == key+b'\n'
 
-def replacement():
-    # The explicit host path produces one card. Supply two discovery addresses
-    # to this child only, leaving the listener and PTY on their real OS paths.
+def discovery_tests():
+    # Supply two discovery addresses to these children only, leaving the
+    # listener and PTY on their real OS paths.
     cc = shutil.which('cc')
     if not sys.platform.startswith('linux') or not cc:
-        print('Skipping Kitty LAN/Tailscale replacement (requires Linux and cc)', file=sys.stderr)
+        print('Skipping TCP discovery and Kitty LAN/Tailscale replacement (requires Linux and cc)',
+              file=sys.stderr)
         return
     fixture = home / 'pair-networks.so'
     subprocess.run([cc, '-shared', '-fPIC', '-x', 'c', '-', '-o', str(fixture), '-ldl'],
@@ -584,6 +585,15 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
     return system_connect(fd, addr, len);
 }
 ''', check=True, timeout=15)
+    config = home / 'pair-bind.lua'
+    for bind, expected in [('0.0.0.0', '192.0.2.1'), ('::ffff:0.0.0.0', '192.0.2.1'),
+                           ('::ffff:192.0.2.7', '::ffff:192.0.2.7')]:
+        config.write_text("return {Config={server={tcp_bind='%s'}}}\n" % bind)
+        result = subprocess.run([binary, 'pair', '--tcp', '--config', str(config), '--json',
+                                 '--pin', 'a'*64], env=dict(env, LD_PRELOAD=str(fixture)),
+                                stdout=subprocess.PIPE, check=True, timeout=10)
+        assert json.loads(result.stdout)['host'] == expected, bind
+
     with terminal(live, LD_PRELOAD=str(fixture)) as tty:
         end = probe(tty, True)
         tty.read(waiting, end)
@@ -607,7 +617,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
         deleted(cleanup, second)
         assert credentials[1].encode() not in output
 
-replacement()
+discovery_tests()
 
 for invalid in ([b'restrict '+key, key+b'\r', key+b'\n'+key],
                 [key.replace(b'AAAA', b'BAAA', 1), key.replace(b'AAAA', b'!!!!', 1),
@@ -716,7 +726,7 @@ void tcp_tests(const fs::path &binary, const fs::path &root)
         rejected(run(binary, root, args), {"n2t://pair?", psk, config_psk, scalar});
     }
 
-    for (const string bind : {"", "tcp_bind='127.0.0.1'"}) {
+    for (const string bind : {"", "tcp_bind='127.0.0.1'", "tcp_bind='::ffff:127.0.0.1'"}) {
         write_file(config, "return {Config={server={" + bind + "}}}\n");
         auto result = run(binary, root, {"--tcp", "--config", config.string(), "--json", "--pin", pin});
         rejected(result);

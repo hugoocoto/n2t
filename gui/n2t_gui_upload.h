@@ -16,8 +16,9 @@ typedef struct {
     char directory[4096];
     unsigned serial;
     char name[256];
+    char header[288];
     Uint8 *data;
-    size_t size, sent, received;
+    size_t header_len, header_sent, size, sent, received;
     Uint64 deadline;
     bool target_lost;
     SDL_Scancode consumed;
@@ -64,40 +65,65 @@ static void upload_name(gui_upload *u, const char *base)
         if (!SDL_isalnum((unsigned char)*p) && !strchr("._-", *p)) *p = '_';
 }
 
+static void upload_drop(gui_upload *u)
+{
+    n2t_transport_destroy(u->ssh);
+    u->ssh = NULL;
+}
+
 static void upload_close(gui_upload *u)
 {
+    u->header_len = u->header_sent = 0;
     if (!u->ssh) return;
     if (!u->deadline && n2t_transport_write(u->ssh, "\n", 1) == 1) {
         struct pollfd fd = {n2t_transport_get_fd(u->ssh), POLLIN, 0};
         poll(&fd, 1, 500);
     }
-    n2t_transport_destroy(u->ssh);
-    u->ssh = NULL;
+    upload_drop(u);
+}
+
+static int upload_write(gui_upload *u, const void *data, size_t len, size_t *sent)
+{
+    ssize_t n = n2t_transport_write(u->ssh, (const Uint8 *)data + *sent, len - *sent);
+    if (n == -EAGAIN) return 0;
+    if (n <= 0) return -EIO;
+    *sent += (size_t)n;
+    u->deadline = SDL_GetTicks() + 30000;
+    return 0;
 }
 
 static bool upload_start(gui_upload *u, const char *host)
 {
-    if (!u->ssh) u->ssh = n2t_transport_ssh_spawn(host, upload_command);
-    if (!u->ssh) return false;
-    char header[288];
-    int n = snprintf(header, sizeof header, "%zu %s\n", u->size, u->name);
-    u->sent = u->received = 0;
+    int n = snprintf(u->header, sizeof u->header, "%zu %s\n", u->size, u->name);
+    if (n <= 0 || (size_t)n >= sizeof u->header) return false;
+    u->header_len = (size_t)n;
+    u->header_sent = u->sent = u->received = 0;
     u->deadline = SDL_GetTicks() + 30000;
-    return n2t_transport_write(u->ssh, header, n) == n;
+    if (u->ssh) {
+        struct pollfd fds[2] = {
+            {n2t_transport_get_fd(u->ssh), POLLIN, 0},
+            {n2t_transport_get_write_fd(u->ssh), 0, 0},
+        };
+        int prc;
+        do {
+            prc = poll(fds, 2, 0);
+        } while (prc < 0 && errno == EINTR);
+        /* Only replace a cached helper before it accepts any header bytes. */
+        if (!prc && !upload_write(u, u->header, u->header_len, &u->header_sent)) return true;
+        upload_drop(u);
+    }
+    u->ssh = n2t_transport_ssh_spawn(host, upload_command);
+    return u->ssh && !upload_write(u, u->header, u->header_len, &u->header_sent);
 }
 
 /* Nonblocking SSH pipes. Never type arbitrary stdout into the terminal. */
 static int upload_step(gui_upload *u)
 {
     if (SDL_GetTicks() >= u->deadline) return -ETIMEDOUT;
-    if (u->sent < u->size) {
-        ssize_t n = n2t_transport_write(u->ssh, u->data + u->sent, u->size - u->sent);
-        if (n == -EAGAIN) return 0;
-        if (n <= 0) return -EIO;
-        u->sent += n;
-        u->deadline = SDL_GetTicks() + 30000;
-        return 0;
-    }
+    if (u->header_sent < u->header_len)
+        return upload_write(u, u->header, u->header_len, &u->header_sent);
+    if (u->sent < u->size)
+        return upload_write(u, u->data, u->size, &u->sent);
     ssize_t n = n2t_transport_read(u->ssh, u->directory + u->received, sizeof u->directory - u->received);
     if (n == -EAGAIN) return 0;
     if (n <= 0) return -EIO;

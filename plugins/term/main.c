@@ -254,7 +254,7 @@ static int run(app *a)
             received++;
             if (h.opcode == N2T_OP_EVENT_PUBLISH && h.target_id == a->session) {
                 DECODE(event_publish, event);
-                if (n2t_term_acknowledge(a->term, event)) published = N2T_ACTIVITY_IDLE;
+                if (n2t_term_acknowledge(a->term, event)) published = UINT8_MAX;
                 continue;
             }
             if (h.target_id == a->surface && (rc = dispatch(a, h.opcode, p, n))) return rc;

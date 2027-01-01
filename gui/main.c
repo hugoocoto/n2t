@@ -1584,6 +1584,8 @@ static int connect_viewer(app *a)
 static void reset_viewer(app *a)
 {
     invalidate_target(a);
+    upload_close(&a->upload);
+    if (a->upload.data || a->upload.deadline) upload_status(a, "");
     a->clipboard.outstanding = 0;
     a->clipboard.host_changed = false;
     cancel_handshake(a);

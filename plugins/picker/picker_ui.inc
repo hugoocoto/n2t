@@ -131,7 +131,7 @@ static void move_overview(picker_ui *p, int dx, int dy)
     }
 }
 
-void picker_match(picker_ui *p)
+static int match_rows(picker_ui *p)
 {
     n2t_key_event clear = {
         .action = N2T_KEY_ACTION_PRESS, .hid_usage = 24, .modifiers = N2T_MODIFIER_CTRL};
@@ -141,16 +141,10 @@ void picker_match(picker_ui *p)
     if (p->overview) p->clicked_key = NULL;
     if (*p->inputs[SEARCH].text) {
         char *key = n2t_utf8_search_key(p->inputs[SEARCH].text);
-        if (!key) {
-            p->message = "Could not prepare search";
-            return;
-        }
+        if (!key) return -ENOMEM;
         n2t_picker_action action = n2t_picker_insert_text(p->core, (n2t_string){key, strlen(key)});
         free(key);
-        if (action == N2T_PICKER_NONE) {
-            p->message = "Search text too long";
-            return;
-        }
+        if (action == N2T_PICKER_NONE) return -EINVAL;
     }
     for (size_t i = 0; i < n2t_picker_count(p->core); ++i) {
         row *r = p->rows + n2t_picker_at(p->core, i)->index;
@@ -174,16 +168,28 @@ void picker_match(picker_ui *p)
         }
         p->groups[p->group_count] = p->hits;
     }
+    return 0;
 }
 
-void picker_rematch(picker_ui *p)
+void picker_match(picker_ui *p)
 {
-    picker_match(p);
+    int rc = match_rows(p);
+    if (rc) p->message = rc == -ENOMEM ? "Could not prepare search" : "Search text too long";
+}
+
+static void reselect(picker_ui *p)
+{
     row *r = p->current;
     if (r && r->match < p->hits && p->matches[r->match] == r) return;
     picker_select(p, p->hits ? p->matches[0] : NULL);
     p->renaming = false;
     if (p->frame && p->current != r) p->guard_frame = p->frame + 1;
+}
+
+void picker_rematch(picker_ui *p)
+{
+    picker_match(p);
+    reselect(p);
 }
 
 static void filter_rows(picker_ui *p)
@@ -1070,6 +1076,14 @@ void picker_scroll(picker_ui *p, float dy)
     }
 }
 
+static int init_index(picker_ui *p)
+{
+    if (p->count && !(p->matches = calloc(p->count, sizeof(row *)))) return -ENOMEM;
+    if ((p->overview || p->tree) && !(p->groups = calloc(p->count + 1, sizeof(size_t))))
+        return -ENOMEM;
+    return picker_index(p);
+}
+
 int picker_init(picker_ui *p, FILE *input)
 {
     if ((p->overview || p->tree) && !p->origin.label[0])
@@ -1087,10 +1101,7 @@ int picker_init(picker_ui *p, FILE *input)
             sprintf(r->caption, "[local] %s", r->value[LABEL]);
         }
     }
-    if (!rc) rc = picker_index(p);
-    if (!rc && p->count && !(p->matches = calloc(p->count, sizeof(row *)))) rc = -ENOMEM;
-    if (!rc && (p->overview || p->tree) && !(p->groups = calloc(p->count + 1, sizeof(size_t))))
-        rc = -ENOMEM;
+    if (!rc) rc = init_index(p);
     if (!rc) rc = n2t_draw_builder_init(&p->draw);
     if (rc) return rc;
     p->searching = !p->groups;
@@ -1107,46 +1118,54 @@ int picker_init(picker_ui *p, FILE *input)
     return 0;
 }
 
+static void free_rows(picker_ui *p, size_t first)
+{
+    n2t_picker_destroy(p->core);
+    for (size_t i = first; i < p->count; ++i) {
+        row *r = p->rows + i;
+        for (int j = 0; j < COLUMNS; ++j) free(r->value[j]);
+        for (size_t j = 0; j < r->fields; j++) free(r->options[j]);
+        free(r->options);
+        free(r->caption);
+    }
+    free(p->groups);
+    free(p->matches);
+    free(p->rows);
+}
+
 int picker_merge(picker_ui *p, FILE *input)
 {
-    /* Appending can relocate rows while the user is editing a launch form. */
     size_t selected = p->current ? (size_t)(p->current - p->rows) : SIZE_MAX;
-    bool form = p->form != NULL;
-    int rc = read_rows(p, input);
-    if (rc) return rc;
-    p->current = selected == SIZE_MAX ? NULL : p->rows + selected;
-    if (form) p->form = p->current;
-    row **matches = realloc(p->matches, p->capacity * sizeof *matches);
-    if (!matches) return -ENOMEM;
-    p->matches = matches;
-    if (p->groups) {
-        size_t *groups = realloc(p->groups, (p->count + 1) * sizeof *groups);
-        if (!groups) return -ENOMEM;
-        p->groups = groups;
+    size_t form = p->form ? (size_t)(p->form - p->rows) : SIZE_MAX;
+    /* Borrow existing row contents until the replacement index and matches are ready. */
+    picker_ui next = *p;
+    next.core = NULL;
+    next.matches = NULL;
+    next.groups = NULL;
+    next.rows = p->capacity ? malloc(p->capacity * sizeof(row)) : NULL;
+    if (p->capacity && !next.rows) return -ENOMEM;
+    if (p->count) memcpy(next.rows, p->rows, p->count * sizeof(row));
+    int rc = read_rows(&next, input);
+    if (!rc) rc = init_index(&next);
+    if (!rc) rc = match_rows(&next);
+    if (rc) {
+        free_rows(&next, p->count);
+        return rc;
     }
-    rc = picker_index(p);
-    if (rc) return rc;
-    picker_rematch(p);
+    next.current = selected == SIZE_MAX ? NULL : next.rows + selected;
+    next.form = form == SIZE_MAX ? NULL : next.rows + form;
+    free_rows(p, p->count);
+    *p = next;
+    reselect(p);
     return 0;
 }
 
 void picker_free(picker_ui *p)
 {
     n2t_draw_builder_free(&p->draw);
-    n2t_picker_destroy(p->core);
-    for (size_t i = 0; i < p->count; ++i)
-        for (int j = 0; j < COLUMNS; ++j) free(p->rows[i].value[j]);
-    for (size_t i = 0; i < p->count; ++i) {
-        row *r = p->rows + i;
-        for (size_t j = 0; j < r->fields; j++) free(r->options[j]);
-        free(r->options);
-        free(r->caption);
-    }
+    free_rows(p, 0);
     free(p->inputs);
     free(p->schema);
-    free(p->groups);
-    free(p->matches);
-    free(p->rows);
 }
 
 int picker_move_tab(picker_ui *p, const char *action)

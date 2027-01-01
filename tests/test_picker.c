@@ -673,6 +673,48 @@ static void grouped_merge(void)
     picker_free(&p);
 }
 
+static void merge_rollback(void)
+{
+    picker_ui p = {.tree = true};
+    assert(picker_append(&p, (const char *[]){"app:term", "Terminal", "", "Apps", "term", "", ""}));
+    for (unsigned i = 1; i < 32; ++i) {
+        char key[16];
+        snprintf(key, sizeof key, "%u", i);
+        assert(picker_append(&p, (const char *[]){key, "Item", "", i < 16 ? "One" : "Two",
+                                                 "term", "", ""}));
+    }
+    assert(p.count == p.capacity && !picker_init(&p, NULL));
+    commit_text(&p, "/");
+    commit_text(&p, "item");
+    picker_select(&p, p.rows + 17);
+    p.form = p.rows;
+    p.focus = NAME;
+    commit_text(&p, "draft");
+    n2t_picker *core = p.core;
+    /* Both replies grow the rows. The second fails during indexing after parsing succeeds. */
+    char truncated[] = "32\0Item\0\0Three\0term\0\0\0" "33\0truncated";
+    char invalid[] = "32\0Item\0\0Three\0term\0\0\0" "33\0\xff\0\0Three\0term\0\0";
+    for (int i = 0; i < 2; ++i) {
+        FILE *input = i ? fmemopen(invalid, sizeof invalid, "r")
+                        : fmemopen(truncated, sizeof truncated - 1, "r");
+        assert(input && picker_merge(&p, input) == (i ? -ENOMEM : -EINVAL) && !fclose(input));
+        assert(p.count == 32 && p.core == core && !strcmp(n2t_picker_query(p.core), "item"));
+        assert(p.current == p.rows + 17 && !strcmp(p.current->value[KEY], "17"));
+        assert(p.form == p.rows && p.focus == NAME && !strcmp(p.inputs[NAME].text, "draft"));
+        assert(p.hits == 31 && p.group_count == 2 && !p.groups[0] && p.groups[1] == 15 &&
+               p.groups[2] == 31);
+        for (size_t j = 0; j < p.hits; ++j)
+            assert(p.matches[j] == p.rows + j + 1 && p.matches[j]->match == j);
+        picker_rematch(&p);
+    }
+    char valid[] = "32\0Item\0\0Three\0term\0\0";
+    FILE *input = fmemopen(valid, sizeof valid, "r");
+    assert(input && !picker_merge(&p, input) && !fclose(input));
+    assert(p.count == 33 && p.hits == 32 && p.group_count == 3 && p.groups[3] == 32);
+    assert(p.current == p.rows + 17 && p.form == p.rows && !strcmp(p.inputs[NAME].text, "draft"));
+    picker_free(&p);
+}
+
 static void hosted_tree(void)
 {
     assert(n2t_picker_parse_mode("tree") == PICKER_TREE);
@@ -1057,6 +1099,20 @@ static bool displayed(picker_ui *p, const char *label)
         if (equals(badge_run(&it, cmd.body.cell_grid_delta, p->grid, text).text, label)) return true;
     }
     return false;
+}
+
+static void attach_refresh(void)
+{
+    /* Folder mode exercises load without a manager connection. */
+    desktop d = {.ui.folders = true};
+    assert(!refresh(&d));
+    d.attaching = true;
+    const char *banner = "Connecting to remote session…   Esc Cancel";
+    d.ui.message = banner;
+    assert(!refresh(&d) && displayed(&d.ui, banner));
+    d.attaching = false;
+    assert(!refresh(&d) && !displayed(&d.ui, banner));
+    picker_free(&d.ui);
 }
 
 static void overview_attention(void)
@@ -1716,6 +1772,7 @@ int main(int argc, char **argv)
     hosted_clicks(PICKER_TREE);
     hosted_card_clicks(false);
     hosted_card_clicks(true);
+    attach_refresh();
     overview_attention();
     pid_t pid = fork();
     assert(pid >= 0);
@@ -1739,6 +1796,7 @@ int main(int argc, char **argv)
     hosted_origin();
     assert(!unsetenv("N2T_PICKER_COLORS") && !unsetenv("N2T_THEME"));
     grouped_merge();
+    merge_rollback();
     hosted_tree();
     hosted_overview();
     ranking();

@@ -709,16 +709,8 @@ static n2t_bytes term_message(n2t_client *sender, n2t_client *peer, uint32_t tar
     return (n2t_bytes){p, len};
 }
 
-static void kitty_graphics_test(unsigned pad)
+static void plugin_handshake_reply(n2t_client *peer, uint64_t caps)
 {
-    char value[12];
-    snprintf(value, sizeof value, "%u", pad);
-    assert(!setenv("N2T_TERM_PADDING", value, 1));
-    n2t_transport *a, *b;
-    assert(!n2t_transport_socketpair(&a, &b));
-    n2t_client *sender = n2t_client_from_transport(a), *peer = n2t_client_from_transport(b);
-    assert(sender && peer);
-    uint64_t caps = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE;
     n2t_frame_writer reply;
     assert(!n2t_frame_writer_init(&reply, 128));
     uint8_t bytes[32];
@@ -730,6 +722,19 @@ static void kitty_graphics_test(unsigned pad)
     assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_CAPABILITIES, 0, 0, bytes, n));
     assert(write(n2t_client_fd(peer), reply.buf.data, reply.buf.len) == (ssize_t)reply.buf.len);
     n2t_frame_writer_free(&reply);
+}
+
+static void kitty_graphics_test(unsigned pad)
+{
+    char value[12];
+    snprintf(value, sizeof value, "%u", pad);
+    assert(!setenv("N2T_TERM_PADDING", value, 1));
+    n2t_transport *a, *b;
+    assert(!n2t_transport_socketpair(&a, &b));
+    n2t_client *sender = n2t_client_from_transport(a), *peer = n2t_client_from_transport(b);
+    assert(sender && peer);
+    uint64_t caps = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE;
+    plugin_handshake_reply(peer, caps);
     assert(!n2t_client_handshake(sender, N2T_CLIENT_ROLE_PLUGIN, caps, "term"));
     uint16_t op;
     term_message(sender, peer, 0, &op);
@@ -2423,15 +2428,15 @@ static void cleanup_test(void)
     reaped(pid);
 }
 
-#ifdef __linux__
 static n2t_bytes next_message(n2t_client *viewer, uint16_t op, uint32_t *surface)
 {
+    int64_t end = deadline(3000);
     for (;;) {
         n2t_header h;
         const uint8_t *p;
         size_t len;
         int fd;
-        assert(n2t_client_step(viewer, 3000) == 1);
+        assert(n2t_client_step(viewer, remaining(end)) == 1);
         assert(n2t_client_poll_frame(viewer, &h, &p, &len, &fd) == 1 && fd < 0);
         assert(h.opcode != N2T_OP_ERROR);
         if (h.opcode == N2T_OP_FRAME_COMMIT) {
@@ -2446,6 +2451,68 @@ static n2t_bytes next_message(n2t_client *viewer, uint16_t op, uint32_t *surface
     }
 }
 
+static void expect_activity(n2t_client *peer, uint32_t session, n2t_activity state)
+{
+    uint32_t target;
+    n2t_bytes b = next_message(peer, N2T_OP_EVENT_PUBLISH, &target);
+    n2t_event_publish event;
+    assert(target == session);
+    assert(n2t_decode_event_publish(&event, b.data, b.len) == (int)b.len);
+    assert(event.topic.len == sizeof N2T_ACTIVITY_TOPIC - 1 &&
+           !memcmp(event.topic.data, N2T_ACTIVITY_TOPIC, event.topic.len));
+    assert(event.payload.len == 1 && event.payload.data[0] == state);
+}
+
+static void activity_ack_test(const char *binary)
+{
+    char dir[] = "/tmp/n2t-ack-XXXXXX", path[128], uri[160];
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof path, "%s/n2t.sock", dir);
+    snprintf(uri, sizeof uri, "unix://%s", path);
+    int listener = n2t_transport_unix_listen(path, 1);
+    assert(listener >= 0);
+    pid_t term = fork();
+    assert(term >= 0);
+    if (!term) {
+        execl(binary, binary, "--connect", uri, "--session", "1", "--", "/bin/sh", "-c",
+              "for i in 1 2; do printf '\\033]7501;waiting\\007'; read x; done", (char *)NULL);
+        _exit(127);
+    }
+    assert(poll(&(struct pollfd){listener, POLLIN, 0}, 1, 3000) == 1);
+    n2t_client *peer = n2t_client_from_transport(n2t_transport_unix_accept(listener));
+    assert(peer);
+    close(listener);
+    assert(!unlink(path) && !rmdir(dir));
+    plugin_handshake_reply(peer, N2T_CAP_DRAW_LIST | N2T_CAP_PUBSUB);
+    uint32_t session;
+    n2t_bytes b = next_message(peer, N2T_OP_SURFACE_CREATE, &session);
+    n2t_surface_create surface;
+    assert(session == 1 && n2t_decode_surface_create(&surface, b.data, b.len) == (int)b.len);
+    surface.surface_id = 42;
+    uint8_t bytes[32];
+    int n = n2t_encode_surface_create(bytes, sizeof bytes, &surface);
+    n2t_frame_writer reply;
+    assert(!n2t_frame_writer_init(&reply, 128));
+    assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_SURFACE_CREATE, 0, session, bytes, n));
+    assert(write(n2t_client_fd(peer), reply.buf.data, reply.buf.len) == (ssize_t)reply.buf.len);
+    n2t_frame_writer_free(&reply);
+
+    expect_activity(peer, session, N2T_ACTIVITY_ATTENTION);
+    uint8_t ack[17] = {[16] = N2T_ACTIVITY_ATTENTION};
+    /* Delay the first ACK until another matching report has crossed it in flight. */
+    assert(!n2t_client_send_focus(peer, surface.surface_id, true));
+    expect_activity(peer, session, N2T_ACTIVITY_IDLE);
+    assert(!n2t_client_send_text(peer, surface.surface_id, "\n"));
+    expect_activity(peer, session, N2T_ACTIVITY_ATTENTION);
+    assert(!n2t_client_event_publish(peer, session, N2T_ACTIVITY_ACK, (n2t_bytes){ack, sizeof ack}));
+    expect_activity(peer, session, N2T_ACTIVITY_IDLE);
+    assert(!n2t_client_send_text(peer, surface.surface_id, "\n") && !n2t_client_flush(peer, 1000));
+    int status;
+    assert(waitpid(term, &status, 0) == term && status == 0);
+    n2t_client_destroy(peer);
+}
+
+#ifdef __linux__
 static void clipboard_test(const char *binary, const char *env, const char *flag, bool automatic)
 {
     const char *slash = strrchr(binary, '/');
@@ -2486,6 +2553,7 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
         /* OSC 52 is denied before focus. The later mouse copy must still work. */
         setenv("PS1", "\033]52;c;Y2xpcA==\007READY", 1);
         unsetenv("ENV");
+        assert(!unsetenv("N2T_LIVE_CONFIG"));
         assert(!setenv("N2T_TERM_SELECTION", "123456/000000", 1));
         if (env) setenv("N2T_TERM_COPY_ON_SELECT", env, 1);
         else unsetenv("N2T_TERM_COPY_ON_SELECT");
@@ -2564,13 +2632,7 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
                 assert(event.topic.len == 11 && !memcmp(event.topic.data, "cwd.changed", 11));
                 assert(event.payload.len == 4 && !memcmp(event.payload.data, "/tmp", 4));
             }
-            b = next_message(watch, N2T_OP_EVENT_PUBLISH, &target);
-            assert(target == session.session_id);
-            assert(n2t_decode_event_publish(&event, b.data, b.len) == (int)b.len);
-            assert(event.topic.len == sizeof N2T_ACTIVITY_TOPIC - 1 &&
-                   !memcmp(event.topic.data, N2T_ACTIVITY_TOPIC, event.topic.len));
-            assert(event.payload.len == 1 &&
-                   event.payload.data[0] == (i ? N2T_ACTIVITY_IDLE : N2T_ACTIVITY_ERROR));
+            expect_activity(watch, session.session_id, i ? N2T_ACTIVITY_IDLE : N2T_ACTIVITY_ERROR);
         }
         n2t_client_destroy(watch);
     }
@@ -2656,11 +2718,12 @@ int main(int argc, char **argv)
     concurrent_test();
     title_pressure_test();
     held_slave_test();
+    const char *binary = argc > 1 ? argv[1] : "build/n2t-term";
+    activity_ack_test(binary);
 #ifdef __linux__
     foreground_test();
     group_cleanup_test(true);
     group_cleanup_test(false);
-    const char *binary = argc > 1 ? argv[1] : "build/n2t-term";
     clipboard_test(binary, NULL, NULL, true);
     clipboard_test(binary, NULL, "--publish-cwd", true);
     clipboard_test(binary, "false", NULL, false);
@@ -2670,7 +2733,7 @@ int main(int argc, char **argv)
     clipboard_test(binary, "1", NULL, true);
 #endif
     cleanup_test();
-    help_test(argc > 1 ? argv[1] : "build/n2t-term");
+    help_test(binary);
     assert(fd_count() == count);
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     puts("test_term: ok");

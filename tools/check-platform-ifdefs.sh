@@ -140,7 +140,7 @@ tests/test_server_pressure.c | #ifdef __linux__ | test_gpu_join();
 tests/test_term.c | #ifdef __linux__ | #include <sys/prctl.h>
 tests/test_term.c | #ifdef __linux__ | assert(!strcmp(n2t_term_cwd(t), "/tmp"));
 tests/test_term.c | #ifdef __linux__ | static void group_cleanup_test(bool natural)
-tests/test_term.c | #ifdef __linux__ | static n2t_bytes next_message(n2t_client *viewer, uint16_t op, uint32_t *surface)
+tests/test_term.c | #ifdef __linux__ | static void clipboard_test(const char *binary, const char *env, const char *flag, bool automatic)
 tests/test_term.c | #ifdef __linux__ | foreground_test();
 tests/test_transport.c | #ifdef __linux__ | int seals = fcntl(original.fd, F_GET_SEALS);
 tests/test_transport.c | #ifdef __linux__ | CHECK(n2t_shm_attach(fd, size, 1, &ro) == -EACCES);

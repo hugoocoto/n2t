@@ -64,15 +64,18 @@ static inline n2t_origin n2t_origin_parse(const char *uri, bool read_only)
         host = at + 1;
     }
     const char *port;
-    if (*host == '[') {
-        const char *close = memchr(host, ']', end - host);
+    const char *colon = ssh ? memchr(host, ':', end - host) : NULL;
+    if (*host == '[' || (colon && memchr(colon + 1, ':', end - colon - 1))) {
+        bool bracketed = *host == '[';
+        const char *first = bracketed ? host + 1 : host;
+        const char *last = bracketed ? memchr(first, ']', end - first) : end;
         char address[INET6_ADDRSTRLEN];
         struct in6_addr ip;
-        if (!close || close - host > INET6_ADDRSTRLEN) return unknown;
-        memcpy(address, host + 1, close - host - 1);
-        address[close - host - 1] = 0;
+        if (!last || (size_t)(last - first) >= sizeof address) return unknown;
+        memcpy(address, first, last - first);
+        address[last - first] = 0;
         if (inet_pton(AF_INET6, address, &ip) != 1) return unknown;
-        port = close + 1;
+        port = bracketed ? last + 1 : end;
     } else {
         port = host + strspn(host, name);
         if (port == host || *host == '-' || *host == '.' || port[-1] == '-') return unknown;

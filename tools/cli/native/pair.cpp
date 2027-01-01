@@ -377,7 +377,9 @@ bool wildcard_bind(const string &host)
             return true;
         loopback = (ntohl(v4.s_addr) >> 24) == 127;
     } else if (inet_pton(AF_INET6, host.substr(0, host.find('%')).c_str(), &v6) == 1) {
-        if (IN6_IS_ADDR_UNSPECIFIED(&v6))
+        if (IN6_IS_ADDR_UNSPECIFIED(&v6) ||
+            (IN6_IS_ADDR_V4MAPPED(&v6) && !v6.s6_addr[12] && !v6.s6_addr[13] &&
+             !v6.s6_addr[14] && !v6.s6_addr[15]))
             return true;
         loopback = IN6_IS_ADDR_LOOPBACK(&v6) ||
                    (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127);

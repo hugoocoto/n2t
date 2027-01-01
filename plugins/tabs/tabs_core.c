@@ -89,8 +89,16 @@ bool tabs_focus(tabs_state *s, size_t index)
 {
     if (index >= s->count) return false;
     tabs_row *row = &s->rows[index];
-    bool acknowledge = n2t_needs_attention(row->activity);
     bool changed = !tabs_same(s->active, row->member.id);
+    if (changed) {
+        size_t prev = tabs_find(s, s->active);
+        if (prev < s->count && s->rows[prev].ack_pending) {
+            s->rows[prev].activity = s->rows[prev].reported;
+            s->rows[prev].ack_pending = false;
+        }
+    }
+    bool acknowledge = !s->readonly && row->member.mode == N2T_VIEW_MODE_WRITER &&
+                       n2t_needs_attention(row->activity);
     s->active = s->selected = row->member.id;
     s->attention_only = false;
     if (acknowledge) {
@@ -280,6 +288,10 @@ void tabs_transfer(tabs_state *s, size_t i, uint16_t group, size_t column)
         row.member.mode = 0;
         memset(row.member.lease, 0, sizeof row.member.lease);
         row.timed = false;
+        if (row.ack_pending) {
+            row.activity = row.reported;
+            row.ack_pending = false;
+        }
     }
     memmove(s->rows + i, s->rows + i + 1, (s->count - i - 1) * sizeof row);
     size_t pos = 0;
