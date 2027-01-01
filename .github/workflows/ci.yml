@@ -3,11 +3,21 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &ignored_paths
+      - 'site/**'
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore: *ignored_paths
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   DESKTOP_TESTS: >-

@@ -1,6 +1,7 @@
 #define _FILE_OFFSET_BITS 64
 #include "n2t_scene.h"
 #include "n2t_pixels.h"
+#include "n2t_platform.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -10,9 +11,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+enum { MAX_SIDE = 16384 };
+
 static bool valid_size(uint32_t w, uint32_t h, float scale)
 {
-    return w && h && w <= 16384 && h <= 16384 && isfinite(scale) && scale > 0;
+    return w && h && w <= MAX_SIDE && h <= MAX_SIDE && isfinite(scale) && scale > 0;
 }
 
 int n2t_scene_init(n2t_surface *s, uint32_t id, uint32_t session_id,
@@ -372,13 +375,18 @@ static int copy_damage(n2t_surface *s, n2t_scene_buffer *b, const n2t_shm_damage
     }
     uint8_t *pixels = direct ? base + (size_t)m->y * row_bytes : base;
     uint64_t offset = a->offset + (uint64_t)m->y * a->stride + (uint64_t)m->x * step;
+    uint64_t span = (uint64_t)(m->h - 1) * a->stride + row_bytes;
+    /* A peer can space rows gigabytes apart. Batch up to the widest RGBA stride. */
+    bool per_row = a->stride > MAX_SIDE * 4;
+    size_t chunk = row_bytes == a->stride ? bytes : row_bytes;
     int rc = 0;
-    if (row_bytes == a->stride)
-        rc = read_damage(b->fd, pixels, bytes, offset);
-    else
-        for (uint32_t i = 0; i < m->h && !rc; ++i)
-            rc = read_damage(b->fd, pixels + (size_t)i * row_bytes, row_bytes,
-                             offset + (uint64_t)i * a->stride);
+    for (size_t pos = 0; pos < bytes && !rc; pos += chunk) {
+        if (!pos || per_row)
+            rc = n2t_plat_prepare_shared_read(b->fd, offset, per_row ? row_bytes : span);
+        if (!rc)
+            rc = read_damage(b->fd, pixels + pos, chunk, offset);
+        offset += a->stride;
+    }
     if (direct) {
         if (rc) {
             n2t_pixels_release(base);

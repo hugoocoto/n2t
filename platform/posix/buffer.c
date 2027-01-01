@@ -98,6 +98,30 @@ int n2t_plat_map_shared_buffer(int fd, size_t size, bool writable, n2t_shm *out)
     return 0;
 }
 
+int n2t_plat_prepare_shared_read(int fd, uint64_t offset, uint64_t span)
+{
+#ifdef __OpenBSD__
+    /* Flush shared vnode pages before pread. PROT_NONE prevents accidental
+     * access if the peer truncates the file. */
+    size_t prefix = offset % getpagesize();
+    if (span > PTRDIFF_MAX - prefix || offset > INT64_MAX - span)
+        return -EOVERFLOW;
+    size_t length = prefix + (size_t)span;
+    void *map = mmap(NULL, length, PROT_NONE, MAP_SHARED, fd, (off_t)(offset - prefix));
+    if (map == MAP_FAILED)
+        return -errno;
+    int rc = msync(map, length, MS_SYNC) < 0 ? -errno : 0;
+    if (munmap(map, length) < 0 && !rc)
+        rc = -errno;
+    return rc;
+#else
+    (void)fd;
+    (void)offset;
+    (void)span;
+    return 0;
+#endif
+}
+
 #ifndef N2T_HAVE_SHRINK_SEAL
 int n2t_plat_prevent_buffer_shrink(int fd)
 {

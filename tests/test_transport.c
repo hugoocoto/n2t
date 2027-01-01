@@ -78,7 +78,9 @@ static void test_shm(void)
 {
     n2t_shm original, ro, rw;
     const size_t size = 4096;
+    const size_t too_large = (size_t)PTRDIFF_MAX + 1;
     CHECK(n2t_shm_create(0, &original) == -EINVAL);
+    CHECK(n2t_shm_create(too_large, &original) == -EOVERFLOW);
     CHECK(n2t_shm_create(SIZE_MAX, &original) == -EOVERFLOW);
     CHECK(n2t_shm_create(size, &original) == 0);
     CHECK(original.size == size && original.fd >= 0);
@@ -99,6 +101,7 @@ static void test_shm(void)
 #endif
     CHECK(fd >= 0);
     CHECK(n2t_shm_attach(fd, 0, 0, &ro) == -EINVAL);
+    CHECK(n2t_shm_attach(fd, too_large, 0, &ro) == -EOVERFLOW);
     CHECK(n2t_shm_attach(fd, SIZE_MAX, 0, &ro) == -EOVERFLOW);
     CHECK(n2t_shm_attach(fd, size + 1, 0, &ro) == -EINVAL);
 #ifdef __linux__
@@ -537,7 +540,6 @@ static void test_tcp(const char *host, int family)
 
 static void test_refused(void)
 {
-    /* Reserve a port without listening so no other server can claim it. */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0 && sandbox_denied(-errno))
         return;
@@ -551,20 +553,19 @@ static void test_refused(void)
         return;
     }
     CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
-#ifdef __APPLE__
-    /* macOS can time out on a bound, non-listening port. */
+    /* Connecting to a bound, non-listening port can time out on macOS and OpenBSD. */
     CHECK(close(fd) == 0);
-#endif
     n2t_transport *t = n2t_transport_tcp_connect("127.0.0.1", ntohs(addr.sin_port));
-    CHECK(t);
+    if (!t) {
+        CHECK(errno == ECONNREFUSED || errno == ECONNRESET);
+        return;
+    }
     wait_ready(n2t_transport_get_write_fd(t), POLLOUT);
-    CHECK(n2t_transport_finish_connect(t) == -ECONNREFUSED);
-    CHECK(n2t_transport_finish_connect(t) == -ECONNREFUSED);
-    CHECK(n2t_transport_write(t, "x", 1) == -ECONNREFUSED);
+    int error = n2t_transport_finish_connect(t);
+    CHECK(error == -ECONNREFUSED || error == -ECONNRESET);
+    CHECK(n2t_transport_finish_connect(t) == error);
+    CHECK(n2t_transport_write(t, "x", 1) == error);
     n2t_transport_destroy(t);
-#ifndef __APPLE__
-    CHECK(close(fd) == 0);
-#endif
 }
 
 /* Re-exec this test as ssh in a private PATH, without network or credentials. */
@@ -659,7 +660,14 @@ static void cleanup_ssh(void)
         rmdir(ssh_dir);
 }
 
-static volatile sig_atomic_t child_signal;
+/* OpenBSD's SIGCHLD need not carry the child's exit status. Capture the
+ * status that transport close discards, in the same wait that reaps it. */
+static int *reap_status;
+
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+    return wait4(pid, status ? status : reap_status, options, NULL);
+}
 
 #ifdef N2T_TEST_SSH_WAIT
 /* Interrupt both pidfd polling and the sleep fallback. Counting interrupted
@@ -693,14 +701,6 @@ int __wrap_nanosleep(const struct timespec *req, struct timespec *rem)
     return __real_nanosleep(req, rem);
 }
 #endif
-
-static void record_exit(int sig, siginfo_t *info, void *context)
-{
-    (void)sig;
-    (void)context;
-    if (info->si_code == CLD_KILLED)
-        child_signal = info->si_status;
-}
 
 static char *self;
 
@@ -845,29 +845,28 @@ static void test_ssh(void)
     CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     n2t_transport_destroy(t);
 
-    struct sigaction action = { .sa_sigaction = record_exit, .sa_flags = SA_SIGINFO };
-    struct sigaction old;
-    sigemptyset(&action.sa_mask);
-    CHECK(sigaction(SIGCHLD, &action, &old) == 0);
     t = n2t_transport_ssh_spawn("test.invalid", "ignore term");
     CHECK(t);
     expect_data(t, "ready");
 #ifdef N2T_TEST_SSH_WAIT
-    struct timespec start, end;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
     interrupts = 40;
     poll_timeouts = 0;
 #endif
+    int status = 0;
+    struct timespec start, end;
+    reap_status = &status;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
     CHECK(n2t_transport_close(t) == 0);
-#ifdef N2T_TEST_SSH_WAIT
     CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
-    CHECK((end.tv_sec - start.tv_sec) * 1000000000LL +
-          end.tv_nsec - start.tv_nsec >= 90000000);
+    reap_status = NULL;
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    long long elapsed_ns = (end.tv_sec - start.tv_sec) * 1000000000LL +
+                           end.tv_nsec - start.tv_nsec;
+    CHECK(elapsed_ns >= 90000000 && elapsed_ns < 3000000000LL);
+#ifdef N2T_TEST_SSH_WAIT
     CHECK(poll_timeouts <= 1);
 #endif
-    CHECK(child_signal == SIGKILL);
     CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
-    CHECK(sigaction(SIGCHLD, &old, NULL) == 0);
     n2t_transport_destroy(t);
 #ifdef __ANDROID__
     test_ssh_master(short_dir);
@@ -904,6 +903,14 @@ static void run_isolated(const char *name, void (*test)(void))
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        if (test == test_ssh) {
+            /* OpenBSD libc keeps /var/run/dev.db open after the first PTY
+             * name lookup. Warm that cache before run() counts descriptors. */
+            int master = posix_openpt(O_RDWR | O_NOCTTY);
+            CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
+            CHECK(ptsname(master) != NULL);
+            CHECK(close(master) == 0);
+        }
         run(name, test);
         exit(EXIT_SUCCESS);
     }

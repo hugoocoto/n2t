@@ -180,9 +180,13 @@ int n2t_plat_prevent_buffer_shrink(int fd);
  * 0, set FD_CLOEXEC and transfer fd to the unused *out on success. Release
  * both with n2t_shm_destroy. On failure leave *out and ownership unchanged
  * and return negative errno (-EINVAL for NULL out, zero size, non-regular or
- * undersized file, -EOVERFLOW for size outside the range of off_t). */
+ * undersized file, -EOVERFLOW if size exceeds PTRDIFF_MAX or cannot fit in off_t). */
 struct n2t_shm;
 int n2t_plat_map_shared_buffer(int fd, size_t size, bool writable, struct n2t_shm *out);
+
+/* Make shared mapping writes visible to pread on a borrowed fd.
+ * Call for each validated range before reading. Return 0 or negative errno. */
+int n2t_plat_prepare_shared_read(int fd, uint64_t offset, uint64_t span);
 
 /* Return true if the build headers enable sealed SHM snapshots, false otherwise.
  * The running kernel may still reject snapshot creation or sealing. */
@@ -190,7 +194,8 @@ bool n2t_plat_can_seal_snapshot(void);
 
 /* All three return -ENOTSUP without build support, otherwise negative errno
  * on failure. Create returns a caller-owned close-on-exec fd of the requested
- * size, initially zero-filled (-EINVAL for zero, -EOVERFLOW if outside off_t).
+ * size, initially zero-filled (-EINVAL for zero, -EOVERFLOW if size exceeds
+ * PTRDIFF_MAX or cannot fit in off_t).
  * Seal and check borrow fd and return 0 on success. Check returns -EPERM for
  * missing write, growth or shrink seals, then -EINVAL for a non-regular file
  * or a size mismatch. */

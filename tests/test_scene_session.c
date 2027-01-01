@@ -346,16 +346,18 @@ static void test_shm(void)
     memset(producer.data, 0x7f, producer.size);
     CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
     CHECK(s.pending.rgba[4] == 0x7f && s.pending.rgba[16] == 0x7f);
-    n2t_shm_destroy(&producer);
     n2t_scene_discard(&s);
     CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 17);
     CHECK(fcntl(replacement, F_GETFD) == -1 && errno == EBADF);
     CHECK(!n2t_scene_take_release(&s, &release));
-    CHECK(fd_count() == before);
+    CHECK(fd_count() == before + 1);
 
-    int pending = make_buffer(), idle = make_buffer();
+    int pending = dup(producer.fd), idle = make_buffer();
     CHECK(n2t_scene_shm_attach(&s, &info, pending) == 0);
+    memset(producer.data, 0x42, producer.size);
     CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
+    CHECK(s.pending.rgba[4] == 0x42 && s.pending.rgba[16] == 0x42);
+    n2t_shm_destroy(&producer);
     info.buffer_id = 18;
     CHECK(n2t_scene_shm_attach(&s, &info, idle) == 0);
     n2t_scene_destroy(&s);
@@ -1227,10 +1229,15 @@ static void test_viewer_raster_damage(uint32_t limit)
     /* A genuinely dense crop crosses high water at the smaller limit.
      * Replace the scene before draining and check the trailing region. */
     n2t_scene_rect dense = {100, 1, 405, 405}, first = {1, 1, 1, 1};
-    for (unsigned y = dense.y; y < dense.y + dense.h; ++y)
+    /* Keep the entire upload from sharing the commit barrier's timeout. */
+    for (unsigned y = dense.y; y < dense.y + dense.h; ++y) {
         for (unsigned x = dense.x; x < dense.x + dense.w; x += 9)
             replay_patch(owner, id, large, BIG, (n2t_scene_rect){x, y, 9, 1}, x + y);
+        if ((y - dense.y + 1) % 32 == 0)
+            CHECK(n2t_client_flush(owner, REPLAY_TIMEOUT) == 0);
+    }
     replay_patch(owner, id, large, BIG, first, 93);
+    CHECK(n2t_client_flush(owner, REPLAY_TIMEOUT) == 0);
     CHECK(n2t_client_frame_commit(owner, id, 18) == 0);
     replay_barrier(owner);
     replay_patch(owner, id, large, BIG, first, 94);

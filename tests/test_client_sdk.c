@@ -931,7 +931,8 @@ static void test_descriptor_reconnect(void)
             CHECK(read(data[0], &byte, 1) == 1 && byte == 'X');
         }
         struct pollfd p = {data[0], POLLIN, 0};
-        CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLHUP));
+        /* OpenBSD can defer closing unread SCM_RIGHTS descriptors. */
+        CHECK(poll(&p, 1, stage == IN_FLIGHT ? TIMEOUT : 0) == 1 && (p.revents & POLLHUP));
         CHECK(close(data[0]) == 0);
     }
 }

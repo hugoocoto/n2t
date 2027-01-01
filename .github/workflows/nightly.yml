@@ -365,10 +365,15 @@ jobs:
               gmake check-ci-features CI_REQUIRE_TESTS="$*"
               # OpenBSD lacks fexecve, which the native CLI requires.
               gmake -j2 build/n2t-server "$@"
+              failed=
               for t do
                 echo "Running $t"
-                "$t"
+                "$t" || failed="$failed $t (exit $?)"
               done
+              if [ -n "$failed" ]; then
+                echo "Failed tests:$failed" >&2
+                exit 1
+              fi
             ) > ci-logs/test.log 2>&1
             status=$?
             set -e
@@ -422,10 +427,14 @@ jobs:
           export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
           make check-ci-features CI_REQUIRE_TESTS="$*"
           make -j4 headless-apps "$@"
+          failed=
           for t in "$@"; do
             echo "Running $t"
-            "$t"
+            "$t" || failed="$failed $t (exit $?)"
           done
+          if [ -n "$failed" ]; then
+            echo "Failed tests:$failed" >&2
+          fi
 
           check_cli() {
             echo "Checking CLI runtime directories under $1"
@@ -449,6 +458,7 @@ jobs:
           check_cli "$XDG_RUNTIME_DIR"
           unset XDG_RUNTIME_DIR TMPDIR
           check_cli "$PREFIX/tmp"
+          test -z "$failed"
           ' bash "$ARCH" "${tests[@]}"
       - *docker_logs
       - *upload_logs
@@ -494,10 +504,15 @@ jobs:
           export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
           make check-ci-features CI_REQUIRE_TESTS="$*"
           make -j4 core "$@"
+          failed=
           for t in "$@"; do
             echo "Running $t"
-            "$t"
+            "$t" || failed="$failed $t (exit $?)"
           done
+          if [ -n "$failed" ]; then
+            echo "Failed tests:$failed" >&2
+            exit 1
+          fi
           ' sh "${tests[@]}"
       - *docker_logs
       - *upload_logs

@@ -148,8 +148,6 @@ tests/test_transport.c | #ifdef __linux__ | CHECK(n2t_shm_seal_shrink(fd) == 0);
 tests/test_transport.c | #ifdef __ANDROID__ | static char prefix_tmp[PATH_MAX];
 tests/test_transport.c | #if defined(__APPLE__) || defined(__ANDROID__) | CHECK(!strcmp(path, "/private/temp/n2t.sock"));
 tests/test_transport.c | #ifdef __ANDROID__ | char expected[sizeof tmp + sizeof "/n2t.sock"];
-tests/test_transport.c | #ifdef __APPLE__ | CHECK(close(fd) == 0);
-tests/test_transport.c | #ifndef __APPLE__ | CHECK(close(fd) == 0);
 tests/test_transport.c | #ifdef __ANDROID__ | int runtime = open(ssh_dir, O_RDONLY | O_DIRECTORY);
 tests/test_transport.c | #ifdef __ANDROID__ | test_ssh_master(short_dir);
 tools/cli/native/capabilities.cpp | #ifdef __linux__ | static const unsigned char idr[] = {

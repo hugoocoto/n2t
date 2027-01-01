@@ -831,8 +831,7 @@ static void check_buffer_descriptors(void)
     assert(close(dir) == 0);
     assert(n2t_plat_map_shared_buffer(fd, 1, false, NULL) == -EINVAL);
     assert(n2t_plat_map_shared_buffer(fd, 0, false, &map) == -EINVAL);
-    if ((off_t)SIZE_MAX < 0)
-        assert(n2t_plat_map_shared_buffer(fd, SIZE_MAX, false, &map) == -EOVERFLOW);
+    assert(n2t_plat_map_shared_buffer(fd, SIZE_MAX, false, &map) == -EOVERFLOW);
     assert(n2t_plat_map_shared_buffer(fd, 2, false, &map) == -EINVAL);
     assert(map.fd == -1 && !map.data && !map.size);
     assert(n2t_plat_map_shared_buffer(fd, 1, false, &map) == 0);
@@ -843,7 +842,8 @@ static void check_buffer_descriptors(void)
     fd = n2t_plat_open_shared_buffer();
     assert(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     assert(fstat(fd, &st) == 0 && st.st_size == 0);
-    assert(ftruncate(fd, 2) == 0);
+    size_t boundary = 2 * getpagesize();
+    assert(ftruncate(fd, boundary + 1) == 0);
     int rc = n2t_plat_prevent_buffer_shrink(fd);
     assert(rc == 0 || rc == -ENOTSUP);
     if (rc == 0) {
@@ -851,11 +851,12 @@ static void check_buffer_descriptors(void)
         assert(ftruncate(fd, 1) == -1 && errno == EPERM);
     }
     assert(fcntl(fd, F_SETFD, 0) == 0);
-    assert(n2t_plat_map_shared_buffer(fd, 2, true, &map) == 0);
-    assert(map.fd == fd && map.size == 2 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
-    *(char *)map.data = 'b';
-    char byte;
-    assert(pread(fd, &byte, 1, 0) == 1 && byte == 'b');
+    assert(n2t_plat_map_shared_buffer(fd, boundary + 1, true, &map) == 0);
+    assert(map.fd == fd && map.size == boundary + 1 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    memcpy((char *)map.data + boundary - 1, "bc", 2);
+    assert(n2t_plat_prepare_shared_read(fd, boundary - 1, 2) == 0);
+    char bytes[2];
+    assert(pread(fd, bytes, 2, boundary - 1) == 2 && !memcmp(bytes, "bc", 2));
     n2t_shm_destroy(&map);
     assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 }
@@ -864,8 +865,7 @@ static void check_snapshots(void)
 {
     bool supported = n2t_plat_can_seal_snapshot();
     assert(n2t_shm_snapshot_fd(0) == (supported ? -EINVAL : -ENOTSUP));
-    if ((off_t)SIZE_MAX < 0)
-        assert(n2t_plat_create_snapshot(SIZE_MAX) == (supported ? -EOVERFLOW : -ENOTSUP));
+    assert(n2t_plat_create_snapshot(SIZE_MAX) == (supported ? -EOVERFLOW : -ENOTSUP));
     assert(n2t_plat_seal_snapshot(-1) == (supported ? -EBADF : -ENOTSUP));
     assert(n2t_plat_is_sealed_snapshot(-1, 1) == (supported ? -EBADF : -ENOTSUP));
     int fd = n2t_plat_create_snapshot(1);

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -55,6 +56,13 @@ int n2t_signal_child_watch(int fd, int sig);
 #define N2T_URL_NEEDS_DISPLAY 1
 #endif
 
+#ifdef __OpenBSD__
+/* sockargs caps control data at MCLBYTES (2 KiB in sys/mbuf.h).
+ * A short buffer makes unp_externalize discard the rights with
+ * EMSGSIZE before soreceive consumes the payload. */
+#define N2T_UNIX_CONTROL_SIZE 2048
+#endif
+
 #ifndef N2T_UNIX_CONTROL_SIZE
 #define N2T_UNIX_CONTROL_SIZE CMSG_SPACE(sizeof(int))
 #endif
@@ -88,7 +96,10 @@ static inline int n2t_check_buffer_size(size_t size)
 {
     if (!size)
         return -EINVAL;
-    if ((off_t)size < 0 || (size_t)(off_t)size != size)
+    if (size > PTRDIFF_MAX)
+        return -EOVERFLOW;
+    off_t length = (off_t)size;
+    if (length < 0 || (size_t)length != size)
         return -EOVERFLOW;
     return 0;
 }
