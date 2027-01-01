@@ -37,8 +37,10 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -94,7 +96,8 @@ internal class SshTransport private constructor(
     }
 
     class HostKeyMismatchException : IllegalStateException("SSH host key does not match the saved fingerprint.")
-    class LoginException(message: String) : IllegalStateException(message)
+    open class LoginException(message: String) : IllegalStateException(message)
+    class AuthenticationException : LoginException("SSH authentication failed. Check the user and add this device’s public key to ~/.ssh/authorized_keys on the host.")
 
     internal class PinnedHostKeys(private val pin: String) : HostKeyRepository {
         override fun check(host: String, key: ByteArray): Int {
@@ -113,6 +116,7 @@ internal class SshTransport private constructor(
 
     class Setup : SocketFactory, Closeable {
         private val socket = Socket()
+        @Volatile private var cancelRace: (() -> Unit)? = null
 
         fun checkActive() {
             if (socket.isClosed) throw CancellationException()
@@ -127,10 +131,71 @@ internal class SshTransport private constructor(
 
         override fun close() {
             runCatching { socket.close() }
+            cancelRace?.invoke()
+        }
+
+        internal fun <T : Closeable> authenticate(profile: HostProfile, key: ByteArray,
+                                                  login: (String, ByteArray, Setup) -> T): T {
+            checkActive()
+            val alt = profile.altHost ?: return login(profile.host, key, this)
+            val primary = Setup()
+            val alternate = Setup()
+            val primaryDone = CountDownLatch(1)
+            val winner = CompletableFuture<Result<Pair<Setup, T>>>()
+            val firstFailure = AtomicReference<Throwable>()
+            cancelRace = {
+                winner.cancel(false)
+                primaryDone.countDown()
+                primary.close()
+                alternate.close()
+            }
+
+            fun start(host: String, attempt: Setup) {
+                // A losing worker can outlive withKey and its zeroed buffer.
+                val copy = key.copyOf()
+                thread(name = "n2t-ssh-login", isDaemon = true) {
+                    val result = try {
+                        runCatching {
+                            attempt.checkActive()
+                            login(host, copy, attempt)
+                        }
+                    } finally {
+                        copy.fill(0)
+                    }
+                    result.onSuccess {
+                        if (!winner.complete(Result.success(attempt to it))) it.close()
+                    }.onFailure { failure ->
+                        attempt.close()
+                        val first = firstFailure.getAndSet(failure)
+                        if (first != null) {
+                            val errors = listOf(first, failure)
+                            val reason = errors.firstOrNull { it is HostKeyMismatchException }
+                                ?: errors.firstOrNull { it is AuthenticationException }
+                                ?: first
+                            winner.complete(Result.failure(reason))
+                        }
+                    }
+                    primaryDone.countDown()
+                }
+            }
+
+            try {
+                checkActive()
+                start(profile.host, primary)
+                primaryDone.await(250, TimeUnit.MILLISECONDS)
+                if (!winner.isDone) start(alt, alternate)
+                val (attempt, connection) = winner.join().getOrThrow()
+                if (attempt === primary) alternate.close() else primary.close()
+                return connection
+            } catch (failure: Throwable) {
+                close()
+                if (!winner.isCancelled) winner.join().getOrNull()?.second?.close()
+                throw failure
+            }
         }
     }
 
-    private class Connection(private val session: Session, private val setup: Setup) : Closeable {
+    private class Connection(val session: Session, private val setup: Setup) : Closeable {
         override fun close() {
             // Interrupt a blocked network write before JSch tries to send channel close.
             setup.close()
@@ -214,9 +279,22 @@ internal class SshTransport private constructor(
 
         private fun authenticate(profile: HostProfile, key: ByteArray, setup: Setup,
                                  onAuthenticated: (Session) -> Unit = {}): Closeable {
-            setup.checkActive()
+            val connection = setup.authenticate(profile, key) { host, identity, attempt ->
+                login(profile, host, identity, attempt)
+            }
+            try {
+                setup.checkActive()
+                onAuthenticated(connection.session)
+                return connection
+            } catch (failure: Throwable) {
+                connection.close()
+                throw loginFailure(failure)
+            }
+        }
+
+        private fun login(profile: HostProfile, host: String, key: ByteArray, setup: Setup): Connection {
             val jsch = JSch()
-            val session = jsch.getSession(requireNotNull(profile.sshUser), profile.host, profile.port)
+            val session = jsch.getSession(requireNotNull(profile.sshUser), host, profile.port)
             val connection = Connection(session, setup)
             try {
                 session.setSocketFactory(setup)
@@ -232,19 +310,22 @@ internal class SshTransport private constructor(
                 } finally {
                     jsch.removeAllIdentity()
                 }
-                onAuthenticated(session)
                 return connection
             } catch (failure: Throwable) {
                 connection.close()
-                if (failure is JSchChangedHostKeyException) throw HostKeyMismatchException()
-                if (failure is JSchException && failure.message?.startsWith("Auth fail") == true)
-                    throw LoginException("SSH authentication failed. Check the user and add this device’s public key to ~/.ssh/authorized_keys on the host.")
-                if (generateSequence(failure) { it.cause }.any {
-                        it is SocketException || it is SocketTimeoutException || it is UnknownHostException
-                    }) throw LoginException("Cannot reach the SSH host. Check the address, port and network.")
-                if (failure is Exception) throw LoginException("Unable to establish SSH connection.")
-                throw failure
+                throw loginFailure(failure)
             }
+        }
+
+        private fun loginFailure(failure: Throwable): Throwable {
+            if (failure is CancellationException || failure !is Exception) return failure
+            if (failure is JSchChangedHostKeyException) return HostKeyMismatchException()
+            if (failure is JSchException && failure.message?.startsWith("Auth fail") == true)
+                return AuthenticationException()
+            if (generateSequence<Throwable>(failure) { it.cause }.any {
+                    it is SocketException || it is SocketTimeoutException || it is UnknownHostException
+                }) return LoginException("Cannot reach the SSH host. Check the address, port and network.")
+            return LoginException("Unable to establish SSH connection.")
         }
 
         fun publicKey(keyDirectory: File): String = publicKey(keyDirectory, ::wrappingKey)

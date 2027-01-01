@@ -10,11 +10,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -22,17 +26,21 @@ class ViewerChromeTest {
     @get:Rule val compose = createComposeRule()
 
     private val state = mutableStateOf(ViewerChromeState(DesktopStamp(1, 1), imeVisible = false))
+    private val focused = mutableStateOf(true)
     private val actions = mutableListOf<ViewerAction>()
     private val pulses = mutableListOf<HapticFeedbackType>()
 
     private fun show() {
+        val window = object : WindowInfo {
+            override val isWindowFocused get() = focused.value
+        }
         val feedback = object : HapticFeedback {
             override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
                 pulses.add(hapticFeedbackType)
             }
         }
         compose.setContent {
-            CompositionLocalProvider(LocalHapticFeedback provides feedback) {
+            CompositionLocalProvider(LocalHapticFeedback provides feedback, LocalWindowInfo provides window) {
                 DarkMirrorTheme {
                     Box(Modifier.width(320.dp)) {
                         ViewerChrome(state.value, { actions.add(it) }) {
@@ -44,29 +52,75 @@ class ViewerChromeTest {
         }
     }
 
+    private fun SemanticsNodeInteraction.targetBounds() = assertIsDisplayed()
+        .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInRoot
+
+    @Test fun showKeyboardBesideControlsRequiresAFocusedWritableTarget() {
+        show()
+        val keyboard = compose.onNodeWithContentDescription("Show keyboard")
+        val pill = compose.onNodeWithText("Controls").targetBounds()
+        val button = keyboard.targetBounds()
+        assertTrue(pill.right <= button.left)
+        assertEquals(pill.center.y, button.center.y, 1f)
+        keyboard.assertIsEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Keyboard), actions) }
+        val ready = state.value
+        for (blocked in listOf(ready.copy(ready = false), ready.copy(readOnly = true), ready.copy(stamp = null))) {
+            compose.runOnIdle { state.value = blocked }
+            keyboard.assertIsNotEnabled().performTouchInput { click() }
+        }
+        compose.runOnIdle { state.value = ready.copy(workspace = false, stamp = null) }
+        keyboard.assertIsEnabled().performTouchInput { click() }
+        compose.runOnIdle { focused.value = false }
+        keyboard.assertIsNotEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Keyboard, ViewerCommand.Keyboard), actions) }
+    }
+
     @Test fun dockCyclesWithoutMovingControlsOrResizingTheViewer() {
         state.value = state.value.copy(imeVisible = true)
         show()
+        compose.onNodeWithContentDescription("Show keyboard").assertDoesNotExist()
         val ctrl = compose.onNodeWithText("Ctrl")
         val hide = compose.onNodeWithContentDescription("Hide keyboard")
-        fun bounds() = listOf(ctrl, hide, compose.onNodeWithTag("viewer")).map { it.fetchSemanticsNode().boundsInRoot }
-        val original = bounds()
+        fun bounds(next: String) = listOf(ctrl.targetBounds(), compose.onNodeWithContentDescription(next).targetBounds(),
+            hide.targetBounds(), compose.onNodeWithTag("viewer").fetchSemanticsNode().boundsInRoot)
+        val original = bounds("Arrows")
+        val (toggle, switch, close, viewer) = original
+        assertTrue(toggle.right <= switch.left && switch.right <= close.left)
+        fun checkRow(key: SemanticsNodeInteraction) {
+            val rect = key.targetBounds()
+            assertEquals(viewer.bottom, rect.top, 1f)
+            assertEquals(toggle.bottom, rect.bottom, 1f)
+        }
+        checkRow(ctrl)
+        checkRow(compose.onNodeWithContentDescription("Arrows"))
+        checkRow(hide)
+        val esc = compose.onNodeWithText("Esc")
+        val start = esc.getUnclippedBoundsInRoot().left
+        checkRow(esc)
+        checkRow(compose.onNodeWithText("Tab"))
         ctrl.performClick()
-        compose.onNodeWithText("Esc").performClick()
+        esc.performClick()
         compose.onNodeWithContentDescription("Arrows").performClick()
-        assertEquals(original, bounds())
+        assertEquals(original, bounds("Symbols"))
         ctrl.assertIsOn()
+        checkRow(compose.onNodeWithContentDescription("Left arrow"))
         compose.onNodeWithContentDescription("Left arrow").performClick()
+        checkRow(compose.onNodeWithContentDescription("Right arrow").performScrollTo())
         compose.onNodeWithContentDescription("Symbols").performClick()
-        assertEquals(original, bounds())
+        assertEquals(original, bounds("Basic"))
         ctrl.assertIsOn()
+        assertEquals(start, compose.onNodeWithText("|").getUnclippedBoundsInRoot().left)
+        compose.onNodeWithText("`").assertIsNotDisplayed()
         val symbols = listOf("|", "~", "-", "/", "_", "\\", "`")
         for (symbol in symbols) {
-            compose.onNodeWithText(symbol).assertIsDisplayed()
-                .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+            val key = compose.onNodeWithText(symbol).performScrollTo()
+            checkRow(key)
+            key.performTouchInput { click() }
         }
+        assertEquals(original, bounds("Basic"))
         compose.onNodeWithContentDescription("Basic").performClick()
-        assertEquals(original, bounds())
+        assertEquals(original, bounds("Arrows"))
         ctrl.assertIsOn()
         compose.onNodeWithText("Tab").performClick()
         hide.performClick()
@@ -76,6 +130,32 @@ class ViewerChromeTest {
                 symbols.map { ViewerAction.Symbol(it) } +
                 listOf(ViewerAction.Key(43), ViewerCommand.HideKeyboard, ViewerAction.Ctrl(false)), actions)
         }
+    }
+
+    @Test fun losingWindowFocusReleasesCtrlWhileDockRemainsVisible() {
+        state.value = state.value.copy(imeVisible = true)
+        show()
+        val ctrl = compose.onNodeWithText("Ctrl")
+        ctrl.performClick().assertIsOn()
+        compose.runOnIdle { focused.value = false }
+        ctrl.assertIsOff()
+        compose.runOnIdle { assertEquals(listOf(ViewerAction.Ctrl(true), ViewerAction.Ctrl(false)), actions) }
+    }
+
+    @Test fun firstTabKeepsNextAvailableAndMoreOpensHub() {
+        state.value = state.value.copy(canGoPrevious = false)
+        show()
+        val handle = compose.onNodeWithText("Controls")
+        val labels = handle.fetchSemanticsNode().config[SemanticsActions.CustomActions].map { it.label }
+        assertTrue("Previous tab" !in labels && "Next tab" in labels)
+        handle.performTouchInput { swipeRight() }
+        handle.performTouchInput { swipeLeft() }
+        handle.performClick()
+        compose.onNodeWithText("More").performScrollTo().performClick()
+        compose.onNodeWithText("Previous tab").assertIsNotEnabled()
+        compose.onNodeWithText("Next tab").assertIsEnabled()
+        compose.onNodeWithText("Hub").performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Next, ViewerCommand.Hub), actions) }
     }
 
     @Test fun onlyCommittedHandleActionsGiveFeedbackOnce() {
@@ -88,6 +168,7 @@ class ViewerChromeTest {
         }
         compose.runOnIdle { state.value = state.value.copy(canSwitch = false) }
         handle.performTouchInput { swipeLeft() }
+        handle.performTouchInput { swipeRight() }
         compose.runOnIdle { state.value = state.value.copy(canSwitch = true) }
         handle.performTouchInput { swipeLeft() }
         compose.runOnIdle { state.value = state.value.copy(status = "Updated") }

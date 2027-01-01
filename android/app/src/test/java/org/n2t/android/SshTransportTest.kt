@@ -7,19 +7,124 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.GeneralSecurityException
 import java.util.Base64
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
+import kotlin.concurrent.thread
 
 class SshTransportTest {
     @get:Rule val temporary = TemporaryFolder()
+    private val dual = HostProfile("desk", "lan", 22, "", "", "user", "SHA256:" + "A".repeat(43), "tail")
+
+    @Test fun fastPrimarySkipsAlternateAndFastFailureStartsItImmediately() {
+        val hosts = mutableListOf<String>()
+        val connection = Closeable {}
+        val key = byteArrayOf(42)
+        SshTransport.Setup().use { setup ->
+            assertSame(connection, setup.authenticate(dual, key) { host, _, _ ->
+                hosts.add(host)
+                connection
+            })
+        }
+        assertEquals(listOf("lan"), hosts)
+        hosts.clear()
+        SshTransport.Setup().use { setup ->
+            val start = System.nanoTime()
+            assertSame(connection, setup.authenticate(dual, key) { host, _, _ ->
+                hosts.add(host)
+                if (host == "lan") throw SshTransport.LoginException("unreachable")
+                assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 250)
+                connection
+            })
+        }
+        assertEquals(listOf("lan", "tail"), hosts)
+        assertArrayEquals(byteArrayOf(42), key)
+    }
+
+    @Test fun pendingLoginGivesPrimaryAHeadStartAndClosesEvenALateAuthenticatedLoser() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val connection = Closeable {}
+        lateinit var primary: SshTransport.Setup
+        val start = System.nanoTime()
+        SshTransport.Setup().use { setup ->
+            val winner = setup.authenticate(dual, byteArrayOf(42)) { host, _, attempt ->
+                if (host == "lan") {
+                    primary = attempt
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    Closeable { closed.countDown() }
+                } else {
+                    assertTrue(entered.await(2, TimeUnit.SECONDS))
+                    assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) >= 200)
+                    connection
+                }
+            }
+            assertSame(connection, winner)
+            assertThrows(CancellationException::class.java) { primary.checkActive() }
+            release.countDown()
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun cancellationInterruptsBothPendingSockets() {
+        ServerSocket(0, 2, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 5_000
+            SshTransport.Setup().use { setup ->
+                val pending = FutureTask {
+                    runCatching {
+                        setup.authenticate(dual, byteArrayOf()) { _, _, attempt ->
+                            val socket = attempt.createSocket(server.inetAddress.hostAddress!!, server.localPort)
+                            socket.getInputStream().read()
+                            socket
+                        }
+                    }
+                }
+                thread(isDaemon = true) { pending.run() }
+                server.accept().use { primary ->
+                    server.accept().use { alternate ->
+                        setup.close()
+                        assertTrue(pending.get(2, TimeUnit.SECONDS).exceptionOrNull() is CancellationException)
+                        for (socket in listOf(primary, alternate)) {
+                            socket.soTimeout = 2_000
+                            assertEquals(-1, socket.getInputStream().read())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun failedRacePreservesMismatchAndAuthenticationErrorsInEitherOrder() {
+        val mismatch = SshTransport.HostKeyMismatchException()
+        val auth = SshTransport.AuthenticationException()
+        val network = SshTransport.LoginException("unreachable")
+        for ((reason, other) in listOf(mismatch to network, auth to network, mismatch to auth)) {
+            for (endpoint in listOf("lan", "tail")) {
+                val failure = assertThrows(IllegalStateException::class.java) {
+                    SshTransport.Setup().authenticate<Closeable>(dual, byteArrayOf()) { host, _, _ ->
+                        throw if (host == endpoint) reason else other
+                    }
+                }
+                assertSame(reason, failure)
+            }
+        }
+    }
 
     @Test fun cancelledSetupStopsBeforeKeyLoadingOrAuthentication() {
         val profile = HostProfile("desk", "desk", 22, "", "", "user", "SHA256:" + "A".repeat(43))

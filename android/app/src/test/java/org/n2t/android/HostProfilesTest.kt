@@ -16,13 +16,15 @@ class HostProfilesTest {
     private val profile = HostProfile("Desk \"工作\"", "desk.local", 7420, "a1".repeat(32), "B2".repeat(32))
     private val ssh = HostProfile("Desk SSH", "desk.local", 22, "", "", "alice", "SHA256:" + "A".repeat(43))
 
-    @Test fun previousTcpJsonStillLoads() {
+    @Test fun previousTcpAndSshJsonStillLoad() {
         val json = """{"version":1,"hosts":[{"name":"Desk","host":"desk.local","port":7420,
-            "pin":"${profile.pin}","psk":"${profile.psk}"}]}"""
+            "pin":"${profile.pin}","psk":"${profile.psk}"},
+            {"name":"Desk SSH","host":"desk.local","port":22,"pin":"","psk":"",
+            "sshUser":"alice","sshHostKey":"${ssh.sshHostKey}"}]}"""
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val bytes = cipher.iv + cipher.doFinal(json.toByteArray())
-        assertEquals(listOf(profile.copy(name = "Desk")), HostProfiles.decrypt(bytes, key))
+        assertEquals(listOf(profile.copy(name = "Desk"), ssh), HostProfiles.decrypt(bytes, key))
     }
 
     @Test fun replacementMatchesAddressTransportAndSshAccount() {
@@ -34,8 +36,29 @@ class HostProfilesTest {
         assertTrue(ssh.sameEndpoint(ssh.copy(sshHostKey = "SHA256:" + "B".repeat(43))))
     }
 
+    @Test fun overlappingSshProfilesMergeOnlyForTheSamePortAccountAndSavedPin() {
+        val tail = ssh.copy(name = "Tail", host = "TAIL.example")
+        val dual = ssh.copy(altHost = "tail.example")
+        val otherUser = tail.copy(sshUser = "bob")
+        val otherPort = tail.copy(port = 2222)
+        assertTrue(dual.sameEndpoint(tail))
+        assertTrue(tail.sameEndpoint(dual))
+        assertTrue(dual.sameEndpoint(dual.copy(host = "new")))
+        assertTrue(tail.keepsSavedRoutes(dual))
+        assertTrue(ssh.keepsSavedRoutes(dual))
+        assertFalse(dual.copy(altHost = "new").keepsSavedRoutes(dual))
+        assertFalse(dual.sameEndpoint(otherUser))
+        assertFalse(dual.sameEndpoint(otherPort))
+        val profiles = listOf(tail, otherUser, ssh, otherPort)
+        assertEquals(listOf(otherUser, dual, otherPort), profiles.replacing(ssh, dual))
+        assertEquals(listOf(ssh), listOf(dual).replacing(dual, ssh))
+        val conflict = tail.copy(sshHostKey = "SHA256:" + "B".repeat(43))
+        assertFalse(conflict.keepsSavedRoutes(dual))
+        assertEquals(listOf(dual, conflict), listOf(ssh, conflict).replacing(ssh, dual))
+    }
+
     @Test fun encryptedJsonRoundTrip() {
-        val profiles = listOf(profile, ssh, profile.copy(name = "Laptop", host = "::1", port = 65535))
+        val profiles = listOf(profile, ssh.copy(altHost = "100.64.1.2"), profile.copy(name = "Laptop", host = "::1", port = 65535))
         val bytes = HostProfiles.encrypt(profiles, key)
         assertEquals(profiles, HostProfiles.decrypt(bytes, key))
         assertEquals(emptyList<HostProfile>(), HostProfiles.decrypt(HostProfiles.encrypt(emptyList(), key), key))
@@ -68,5 +91,8 @@ class HostProfilesTest {
         assertThrows(IllegalArgumentException::class.java) { ssh.copy(sshUser = "-bad") }
         assertThrows(IllegalArgumentException::class.java) { ssh.copy(sshHostKey = "unknown") }
         assertThrows(IllegalArgumentException::class.java) { ssh.copy(psk = profile.psk) }
+        assertThrows(IllegalArgumentException::class.java) { profile.copy(altHost = "other") }
+        assertThrows(IllegalArgumentException::class.java) { ssh.copy(altHost = "DESK.local") }
+        assertThrows(IllegalArgumentException::class.java) { ssh.copy(altHost = "bad/host") }
     }
 }

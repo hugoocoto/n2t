@@ -47,10 +47,31 @@ class PairUriTest {
         }
     }
 
-    @Test fun requiresBothEnrollmentFieldsAndOnlyOnVersionOneSsh() {
+    @Test fun versionTwoSshAcceptsOptionalAlternateWithOrWithoutEnrollment() {
+        val v2 = ssh.replace("v=1", "v=2")
+        for (fields in listOf("", "&enroll_port=1234&enroll_token=$token")) {
+            val original = PairUri.parse(ssh + fields) as PairUri.Ssh
+            assertEquals(original, PairUri.parse(v2 + fields))
+            val pair = PairUri.parse("$v2&alt=fd00%3A%3A1$fields")
+            assertEquals(original.copy(altHost = "fd00::1"), pair)
+            assertFalse(pair.toString().contains("fd00"))
+            reject("$ssh&alt=desk$fields")
+            reject("$v2&alt=desk&%61lt=other$fields")
+            reject("$v2&alt=desk&extra=1$fields")
+        }
+        for (alt in listOf("", "fe80%3A%3A1%25eth0", "999.1.1.1", "a..b", "bad%2Fhost")) {
+            reject("$v2&alt=$alt")
+        }
+        reject(v2.replace("fe80%3A%3A1%25eth0", "desk") + "&alt=DESK")
+        reject("$v2&alt=desk&enroll_port=22")
+        reject("$v2&alt=desk&enroll_token=$token")
+        reject(tcp.replace("v=1", "v=2") + "&alt=other")
+    }
+
+    @Test fun requiresBothEnrollmentFieldsAndOnlyOnSsh() {
         val fields = "&enroll_port=1234&enroll_token=$token"
         reject(tcp + fields)
-        reject(ssh.replace("v=1", "v=2") + fields)
+        reject(ssh.replace("v=1", "v=3") + fields)
         reject("$ssh&enroll_port=1234")
         reject("$ssh&enroll_token=$token")
         reject("$ssh&enroll_token=$token&other=1234")

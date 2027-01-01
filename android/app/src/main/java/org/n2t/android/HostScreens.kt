@@ -275,6 +275,7 @@ internal fun PasteUriScreen(message: String, onReview: (String) -> Unit, onCance
 private class HostDraft(private val saved: HostProfile?, private val ssh: Boolean) {
     val name = Field(saved?.name.orEmpty())
     val host = Field(saved?.host.orEmpty())
+    val altHost = Field(saved?.altHost.orEmpty())
     val port = Field((saved?.port ?: if (ssh) 22 else 7420).toString())
     val login = Field(saved?.sshUser.orEmpty())
     val psk = Field()
@@ -293,13 +294,16 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
             !HostProfile.validName(title) -> name.invalid("Enter a valid profile name")
             number == null || number !in 1..65535 -> port.invalid("Use a port from 1 to 65535")
             ssh -> {
+                val alternate = altHost.value.ifEmpty { null }
+                if (alternate != null && !PairUri.validAlternate(address, alternate))
+                    return altHost.invalid("Enter a different host name or IP address")
                 val user = login.value
                 if (!HostProfile.validHost(user) || user.startsWith('-'))
                     return login.invalid("Enter a valid SSH user")
                 if (placeholderFingerprint.matches(key))
                     return pin.invalid("Enter a verified SSH fingerprint instead of the placeholder")
                 val profile = try {
-                    HostProfile(title, address, number, "", "", user, key)
+                    HostProfile(title, address, number, "", "", user, key, alternate)
                 } catch (_: IllegalArgumentException) {
                     return pin.invalid("Enter SHA256: followed by 43 base64 characters")
                 }
@@ -329,6 +333,7 @@ internal fun HostEditorScreen(
         Section("Connection") {
             draft.name.Input("Profile name (optional)", busy)
             draft.host.Input("Host", busy)
+            if (ssh) draft.altHost.Input("Alternate host (e.g. Tailscale)", busy)
             draft.port.Input("Port", busy, KeyboardType.Number)
             if (ssh) draft.login.Input("SSH user", busy, last = !draft.replace)
         }
@@ -371,6 +376,9 @@ internal fun HostEditorScreen(
     }
 }
 
+internal fun HostProfile.addresses() = "Host · $host\n" +
+    altHost?.let { "Alternate host · $it\n" }.orEmpty() + "Port · $port"
+
 // The enrollment token stays in the activity. onVerify gets the candidate and original saved instance.
 @Composable
 internal fun PairingReviewScreen(
@@ -379,22 +387,27 @@ internal fun PairingReviewScreen(
     onVerify: (HostProfile, HostProfile?) -> Unit, onCancel: () -> Unit
 ) {
     val matches = profiles.filter(incoming::sameEndpoint)
-    val saved = matches.singleOrNull()
+    val saved = matches.firstOrNull { sameHost(it.host, incoming.host) } ?: matches.firstOrNull()
+    val conflict = matches.size > 1 &&
+        (incoming.altHost == null || matches.any { it.sshHostKey != saved?.sshHostKey })
     val ssh = incoming.sshUser != null
     require(!enrolling || ssh)
     Form("Review pairing") {
         Section("Host identity") {
             val identity = if (ssh) "SSH user · ${incoming.sshUser}\nHost key fingerprint\n${incoming.sshHostKey}"
                 else "TCP server pin\n${incoming.pin}"
-            Identity("Host · ${incoming.host}\nPort · ${incoming.port}\n$identity")
-            if (saved != null) Identity("Saved identity for ${saved.name}\n${saved.sshHostKey ?: saved.pin}")
+            Identity("${incoming.addresses()}\n$identity")
+            for (match in matches) Identity("Saved identity for ${match.name}\n${match.sshHostKey ?: match.pin}")
         }
-        if (matches.size > 1 || incoming.sshHostKey?.matches(placeholderFingerprint) == true) {
-            Status(if (matches.size > 1) "Several saved profiles match this address. Resolve duplicates before importing."
+        if (conflict || incoming.sshHostKey?.matches(placeholderFingerprint) == true) {
+            Status(if (conflict) "Several saved profiles match this address. Resolve duplicates before importing."
                 else "Replace the placeholder with a verified SSH host key fingerprint. Nothing saved.")
             TextButton(onCancel, actionSize) { Text("Hosts") }
             return@Form
         }
+        if (matches.size > 1) Text("Saving will merge these profiles into ${saved?.name}.")
+        if (saved != null && incoming.keepsSavedRoutes(saved))
+            Identity("Keeping both saved addresses\n${saved.addresses()}")
         Text("Verify the identity through a trusted channel before saving.")
         if (enrolling) Text("Pairing authorizes this device’s SSH key on the host and opens a managed workspace.")
         else if (ssh) DeviceKey(publicKey, busy, onCopyKey)

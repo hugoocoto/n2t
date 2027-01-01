@@ -9,11 +9,21 @@ import java.net.Socket
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-internal class EnrollClient(private val host: String, private val enrollment: PairUri.Enrollment) : Closeable {
-    private val socket = Socket()
+internal class EnrollClient(private val host: String, private val enrollment: PairUri.Enrollment,
+                            private val altHost: String? = null) : Closeable {
+    private val primary = Socket()
+    private val alternate = altHost?.let { Socket() }
 
-    fun enroll(publicKey: String) = socket.use {
-        socket.connect(InetSocketAddress(host, enrollment.port), 5_000)
+    fun enroll(publicKey: String) = use {
+        val socket = try {
+            primary.connect(InetSocketAddress(host, enrollment.port), 5_000)
+            primary
+        } catch (failure: IOException) {
+            if (alternate == null || alternate.isClosed) throw failure
+            primary.close()
+            alternate.connect(InetSocketAddress(altHost, enrollment.port), 5_000)
+            alternate
+        }
         socket.soTimeout = 5_000
         handshake(publicKey, DataInputStream(socket.getInputStream()), socket.getOutputStream())
     }
@@ -31,9 +41,15 @@ internal class EnrollClient(private val host: String, private val enrollment: Pa
         val request = "$proof $keyLine\n".toByteArray()
         require(request.size <= 512)
         output.write(request)
-        val reply = ByteArray(3).also(input::readFully)
-        if (!reply.contentEquals("OK\n".toByteArray())) throw IOException("Enrollment rejected.")
+        // The key may already be installed. Only pinned SSH login can resolve a lost acknowledgment.
+        for (expected in "OK\n") {
+            val byte = try { input.read() } catch (_: IOException) { return }
+            if (byte == -1) return
+            if (byte != expected.code) throw IOException("Enrollment rejected.")
+        }
     }
 
-    override fun close() = socket.close()
+    override fun close() {
+        try { primary.close() } finally { alternate?.close() }
+    }
 }

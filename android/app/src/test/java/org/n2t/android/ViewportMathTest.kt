@@ -72,6 +72,30 @@ class ViewportMathTest {
         ), gesture.events)
     }
 
+    @Test fun trackpadPinchOnlyZoomsEvenWhenTheFingersThenMoveTogether() {
+        val gesture = RecordingGesture(Cursor(100f, 100f))
+        fun pair(radius: Float, y: Float = 200f) = listOf(Cursor(250f - radius, y), Cursor(250f + radius, y))
+        gesture.update(pair(40f))
+        gesture.update(pair(44f))
+        assertTrue(gesture.events.isEmpty())
+        gesture.update(pair(80f))
+        gesture.update(pair(80f, 220f))
+        gesture.update(pair(200f))
+        gesture.update(pair(20f))
+        assertFalse(gesture.release(inTime = true, speed = 900f, minimum = 50))
+        assertEquals(listOf(Zoom(2f), Zoom(2f, panY = 20f), Zoom(4f), Zoom()), gesture.events)
+    }
+
+    @Test fun trackpadScrollStaysScrollWhenTheSpanChanges() {
+        val cursor = Cursor(250f, 200f)
+        val gesture = RecordingGesture(cursor)
+        gesture.update(listOf(Cursor(100f, 200f), Cursor(180f, 200f)))
+        gesture.update(listOf(Cursor(124f, 200f), Cursor(220f, 200f)))
+        gesture.update(listOf(Cursor(100f, 200f), Cursor(244f, 200f)))
+        assertFalse(gesture.release(inTime = true, speed = 0f, minimum = 50))
+        assertEquals(listOf(Scroll(cursor, 1f, 0f), Scroll(cursor, 0f, 0f, STOP_X)), gesture.events)
+    }
+
     @Test fun cancellingFlingStopsOnlyTheUsedAxisAndIgnoresLaterFrames() {
         val cursor = Cursor(250f, 200f)
         val gesture = RecordingGesture(cursor)
@@ -155,19 +179,85 @@ class ViewportMathTest {
         }
     }
 
+    @Test fun threeFingerUpOpensOverviewOnceOnlyForAWorkspace() {
+        val stamp = DesktopStamp(7, 4)
+        for (desktop in listOf(stamp, null)) {
+            val gesture = RecordingGesture(target = Fit(output, 500, 400, stamp = desktop))
+            for (size in 1..3) gesture.update(contacts.take(size))
+            gesture.update(contacts.map { Cursor(it.x, it.y - 47f) })
+            assertTrue(gesture.events.isEmpty())
+            gesture.update(contacts.map { Cursor(it.x, it.y - 48f) })
+            assertEquals(listOfNotNull(desktop), gesture.events)
+            gesture.update(contacts.map { Cursor(it.x, it.y - 80f) })
+            gesture.update(contacts.map { Cursor(it.x + 64f, it.y) })
+            assertFalse(gesture.release(inTime = true, speed = 0f, minimum = 50))
+            assertEquals(listOfNotNull(desktop), gesture.events)
+        }
+    }
+
+    @Test fun lateThirdFingerEndsCommittedInputWithoutSwitchingTabsOrOpeningOverview() {
+        val target = Fit(output, 500, 400, stamp = DesktopStamp(7, 4))
+        val cursor = output.center
+        val moved = contacts.map { Cursor(it.x + 16f, it.y) }
+        fun finish(gesture: RecordingGesture, points: List<Cursor>, up: Boolean) {
+            val chord = points + contacts.drop(points.size)
+            for (size in points.size + 1..3) gesture.update(chord.take(size))
+            gesture.update(chord.map { if (up) Cursor(it.x, it.y - 64f) else Cursor(it.x + 64f, it.y) })
+            assertFalse(gesture.release(inTime = true, speed = 900f, minimum = 50))
+        }
+
+        for (up in listOf(true, false)) {
+            val scroll = RecordingGesture(cursor, target)
+            scroll.update(contacts.take(2))
+            scroll.update(moved.take(2))
+            finish(scroll, moved.take(2), up)
+            assertEquals(listOf(Scroll(cursor, 0.5f, 0f), Scroll(cursor, 0f, 0f, STOP_X)), scroll.events)
+
+            val drag = RecordingGesture(target = target)
+            drag.update(contacts.take(1))
+            assertTrue(drag.arm())
+            drag.update(moved.take(1))
+            finish(drag, moved.take(1), up)
+            assertEquals(listOf(Pointer(contacts.first(), PRESS, LEFT), Pointer(moved.first(), MOVE, LEFT),
+                Pointer(moved.first(), RELEASE, LEFT)), drag.events)
+
+            val pointer = RecordingGesture(cursor, target)
+            pointer.update(contacts.take(1))
+            pointer.update(moved.take(1))
+            finish(pointer, moved.take(1), up)
+            assertEquals(listOf(Pointer(Cursor(cursor.x + 16f, cursor.y), MOVE, 0)), pointer.events)
+
+            val pan = RecordingGesture(target = target.withZoom(Zoom(2f)))
+            pan.update(contacts.take(2))
+            pan.update(moved.take(2))
+            finish(pan, moved.take(2), up)
+            assertEquals(listOf(Zoom(2f, panX = 16f)), pan.events)
+
+            val pinch = RecordingGesture(cursor, target)
+            val spread = listOf(Cursor(70f, 160f), Cursor(190f, 240f))
+            pinch.update(contacts.take(2))
+            pinch.update(spread)
+            finish(pinch, spread, up)
+            assertEquals(2f, (pinch.events.single() as Zoom).factor, 0.001f)
+        }
+    }
+
     @Test fun multiFingerLiftDoesNotClickAfterTimeoutOrTravelPastTapSlop() {
+        val target = Fit(output, 500, 400, stamp = DesktopStamp(7, 4))
         for (count in 2..3) {
-            val gesture = RecordingGesture()
+            val gesture = RecordingGesture(target = target)
             gesture.update(contacts.take(count))
             assertFalse(gesture.release(inTime = false, speed = 0f, minimum = 50))
             assertTrue(gesture.events.isEmpty())
         }
 
-        val gesture = RecordingGesture()
-        gesture.update(contacts)
-        gesture.update(contacts.map { Cursor(it.x + 20f, it.y) })
-        assertFalse(gesture.release(inTime = true, speed = 0f, minimum = 50))
-        assertTrue(gesture.events.isEmpty())
+        for (movement in listOf(Cursor(20f, 0f), Cursor(0f, 64f))) {
+            val gesture = RecordingGesture(target = target)
+            gesture.update(contacts)
+            gesture.update(contacts.map { Cursor(it.x + movement.x, it.y + movement.y) })
+            assertFalse(gesture.release(inTime = true, speed = 0f, minimum = 50))
+            assertTrue(gesture.events.isEmpty())
+        }
     }
 
     @Test fun presetsRoundLogicalPixelsWithoutCollapsingSmallSurfaces() {
@@ -302,6 +392,10 @@ class ViewportMathTest {
 
         override fun switchTab(suffix: Char) {
             events.add(suffix)
+        }
+
+        override fun openOverview(stamp: DesktopStamp) {
+            events.add(stamp)
         }
     }
 

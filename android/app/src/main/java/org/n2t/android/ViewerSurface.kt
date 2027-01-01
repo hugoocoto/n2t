@@ -1,5 +1,6 @@
 package org.n2t.android
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -46,6 +47,22 @@ internal data class Cursor(val x: Float, val y: Float)
 internal data class Zoom(val factor: Float = 1f, val panX: Float = 0f, val panY: Float = 0f)
 
 internal fun normalizePaste(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
+
+internal data class ClipboardTarget(val connection: Any, val writer: Any, val focus: Any,
+                                    val root: Int, val epoch: Long)
+
+internal class ClipboardUpdate(private val target: ClipboardTarget, utf8: ByteArray) {
+    private val text = String(utf8, Charsets.UTF_8)
+
+    fun deliver(current: ClipboardTarget?, focused: Boolean, readOnly: Boolean, write: (String) -> Unit) {
+        if (!focused || readOnly || target != current) return
+        try {
+            write(text)
+        } catch (_: Exception) {
+            // Clipboard service failures must leave the viewer running.
+        }
+    }
+}
 
 internal inline fun handleBeforeIme(deviceId: Int, flags: Int, action: Int, code: Int,
                                     printing: Boolean, onDown: () -> Unit): Boolean {
@@ -152,6 +169,7 @@ internal abstract class ViewerGesture(val target: Fit, cursor: Cursor?, private 
     protected abstract fun scroll(point: Cursor, dx: Float, dy: Float, stops: Int)
     protected abstract fun transform(zoom: Zoom)
     protected abstract fun switchTab(suffix: Char)
+    protected abstract fun openOverview(stamp: DesktopStamp)
 
     private fun stopMotion() {
         if (motion == Motion.DRAG) pointer(point, 2, 1)
@@ -188,17 +206,21 @@ internal abstract class ViewerGesture(val target: Fit, cursor: Cursor?, private 
             span = distance.coerceAtLeast(1f)
             if (!trackpad) point = center
             if (fingers == 2) base = target.withZoom(zoom)
-            if (fingers == 3) swipe = TabSwipe(center, density)
-            return center
-        }
-        if (fingers == 3) {
-            swipe?.update(center)?.let {
-                tap = false
-                switchTab(it)
+            if (fingers == 3 && tap) swipe = TabSwipe(center, density) {
+                target.stamp?.let(::openOverview)
             }
             return center
         }
-        if (fingers == 2 && !trackpad && (motion == Motion.PINCH || abs(distance - span) > 2 * slop)) {
+        if (fingers == 3) {
+            swipe?.update(center)?.let(::switchTab)
+            if (swipe?.finished == true) tap = false
+            return center
+        }
+        val spread = abs(distance - span)
+        // Trackpad locks to the first gesture. Direct touch can transition from pan or scroll to pinch.
+        val startPinch = spread > 2 * slop &&
+            (!trackpad || motion == Motion.WAIT && spread > center.distance(start))
+        if (fingers == 2 && (motion == Motion.PINCH || startPinch)) {
             if (motion == Motion.PAN) {
                 // Clamping may have discarded part of the pan since the second finger landed.
                 base = target.withZoom(zoom)
@@ -304,6 +326,7 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
     }
 
     var onSwitchTab: ((Int, DesktopStamp) -> Boolean)? = null
+    var onOpenOverview: ((DesktopStamp) -> Unit)? = null
     @Volatile var onDesktopStampChanged: (() -> Unit)? = null
     @Volatile var surfaceObserver: ((String, Long) -> Unit)? = null
     @Volatile var probeMarker: String? = null
@@ -349,7 +372,7 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
             client.wake()
         }
     @Volatile private var painted: Fit? = null
-    private var windowGeneration = Any()
+    private var windowGeneration: Any? = null
     private val fit get() = painted?.takeIf { it.output === viewport.output }
     val presentedDesktop: DesktopStamp? get() = fit?.stamp
     private val density = resources.displayMetrics.density
@@ -408,11 +431,11 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
     fun updateFocus(resumed: Boolean, gained: Boolean, openingSheet: Boolean = false) = synchronized(client) {
         if (!resumed) client.thumbnails.clear()
         if (!gained || !resumed) {
-            windowGeneration = Any()
+            windowGeneration = null
             ctrl = false
             // Queue gesture endings while the old viewport still has focus.
             cancelLocalInput()
-        }
+        } else if (windowGeneration == null) windowGeneration = Any()
         val next = viewport.withFocus(resumed, gained, openingSheet)
         if (next !== viewport) viewport = next
     }
@@ -546,6 +569,19 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
         }
     }
 
+    fun clipboardTarget(): ClipboardTarget? {
+        val frame = fit ?: return null
+        if (frame.inputEpoch == 0L || !viewport.focused) return null
+        return ClipboardTarget(client, client.inputGeneration ?: return null, windowGeneration ?: return null,
+            frame.root, frame.inputEpoch)
+    }
+
+    fun receiveClipboard(update: ClipboardUpdate) {
+        update.deliver(clipboardTarget(), isShown && hasWindowFocus(), client.isReadOnly) { text ->
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("n2t", text))
+        }
+    }
+
     fun pasteClipboard(stamp: DesktopStamp? = presentedDesktop) {
         val target = controlTarget(stamp) ?: return
         fun allowed() = target.canReadClipboard(fit, client.inputGeneration, viewport.focus,
@@ -568,7 +604,7 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
         if (value.isEmpty() || '\u0000' in value) return
         val bytes = value.toByteArray(Charsets.UTF_8)
         if (!client.isReadOnly) target.sendControl { stamp ->
-            val window = windowGeneration
+            val window = windowGeneration ?: return@sendControl
             val queued = client.paste(bytes, stamp) { readOnly ->
                 target.canReadClipboard(fit, client.inputGeneration, viewport.focus,
                     window === windowGeneration, readOnly)
@@ -688,6 +724,10 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
                 inputTarget.reset()
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             }
+        }
+
+        override fun openOverview(stamp: DesktopStamp) {
+            if (hasWindowFocus() && target.matches(fit)) onOpenOverview?.invoke(stamp)
         }
 
         fun fling(vx: Int, vy: Int) {

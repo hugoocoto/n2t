@@ -396,7 +396,9 @@ class MainActivity : ComponentActivity() {
         page(sensitive = true) {
             HostEditorScreen(saved, ssh, editor.busy, editor.status, editor.publicKey, ::copyPublicKey,
                 { profile ->
-                    if (ssh) editor.reviewSsh(profile, saved)
+                    if (ssh && profiles.any { it !== saved && profile.sameEndpoint(it) })
+                        editor.status = "This SSH account already has a profile. Edit the existing profile instead."
+                    else if (ssh) editor.reviewSsh(profile, saved)
                     else editor.verifyAndSave(profile, saved)
                 }, { saved?.let(::deleteHost) }, { showHosts() })
         }
@@ -409,19 +411,19 @@ class MainActivity : ComponentActivity() {
             pair = PairUri.parse(input)
             when (pair) {
                 is PairUri.Tcp -> HostProfile(pair.host, pair.host, pair.port, pair.pin, pair.psk)
-                is PairUri.Ssh -> HostProfile(pair.host, pair.host, pair.port, "", "", pair.user, pair.hostKey)
+                is PairUri.Ssh -> HostProfile(pair.host, pair.host, pair.port, "", "", pair.user, pair.hostKey, pair.altHost)
             }
         } catch (_: IllegalArgumentException) {
             pasteQr("Invalid or unsupported pairing QR. Nothing saved.")
             return
         }
-        val enrollment = (pair as? PairUri.Ssh)?.enrollment
+        val ssh = pair as? PairUri.Ssh
         val editor = Editor()
         page(sensitive = true) {
-            PairingReviewScreen(incoming, profiles, enrollment != null, editor.busy, editor.status,
+            PairingReviewScreen(incoming, profiles, ssh?.enrollment != null, editor.busy, editor.status,
                 editor.publicKey, ::copyPublicKey, { profile, saved ->
                     when {
-                        profile.sshUser != null -> editor.reviewSsh(profile, saved, enrollment)
+                        ssh != null -> editor.reviewSsh(profile, saved, ssh)
                         saved == null -> editor.verifyAndSave(profile, null)
                         else -> confirm("Replace the saved credentials for ${saved.name}?", "Replace") {
                             editor.verifyAndSave(profile, saved)
@@ -429,7 +431,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }, { showHosts() })
         }
-        if (incoming.sshUser != null && enrollment == null) loadPublicKey { editor.publicKey = it }
+        if (ssh != null && ssh.enrollment == null) loadPublicKey { editor.publicKey = it }
     }
 
     private fun deleteHost(saved: HostProfile) {
@@ -443,32 +445,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveProfile(profile: HostProfile, saved: HostProfile?, done: () -> Unit) {
-        val updated = if (saved == null) profiles + profile
-            else profiles.map { if (it === saved) profile else it }
-        saveHosts(updated, done)
+        val recent = profiles.getOrNull(lastUsed)
+        saveHosts(profiles.replacing(saved, profile)) {
+            if (recent != null) lastUsed = profiles.indexOfFirst { it === recent }.takeIf { it >= 0 }
+                ?: profiles.indexOfFirst { it === profile }
+            done()
+        }
     }
 
-    private fun Editor.reviewSsh(profile: HostProfile, saved: HostProfile?,
-                                 enrollment: PairUri.Enrollment? = null) {
+    private fun Editor.reviewSsh(profile: HostProfile, saved: HostProfile?, pair: PairUri.Ssh? = null) {
         val fingerprint = requireNotNull(profile.sshHostKey)
         if (placeholderPin.matches(fingerprint)) {
             status = "Replace the placeholder with a verified SSH host key fingerprint. Nothing saved."
             return
         }
-        if (profiles.any { it !== saved && profile.sameEndpoint(it) }) {
-            status = "This SSH account already has a profile. Edit the existing profile instead."
-            return
-        }
         val previous = saved?.sshHostKey?.takeIf { it != fingerprint }
-        if (enrollment != null && previous == null) {
-            verifyAndSave(profile, saved, enrollment)
+        if (pair?.enrollment != null && previous == null) {
+            verifyAndSave(profile, saved, pair)
             return
         }
         val savedLabel = previous?.let { "Saved fingerprint\n$it\n\n" }.orEmpty()
-        confirm("Host · ${profile.host}\nPort · ${profile.port}\nSSH user · ${profile.sshUser}\n\n" +
+        confirm("${profile.addresses()}\nSSH user · ${profile.sshUser}\n\n" +
             savedLabel + "Trust this SSH host key?\n$fingerprint\n\nVerify it through a trusted channel first.",
             if (previous != null) "Replace pin" else "Trust and verify") {
-            verifyAndSave(profile, saved, enrollment)
+            verifyAndSave(profile, saved, pair)
         }
     }
 
@@ -476,15 +476,15 @@ class MainActivity : ComponentActivity() {
         "Check the host, pin and PSK."
     else "Check the SSH host, user, host key fingerprint, authorized_keys and n2t bridge."
 
-    private fun Editor.verifyAndSave(profile: HostProfile, saved: HostProfile?,
-                                     enrollment: PairUri.Enrollment? = null) {
+    private fun Editor.verifyAndSave(profile: HostProfile, saved: HostProfile?, pair: PairUri.Ssh? = null) {
         if (busy) return
+        val enrollment = pair?.enrollment
         hideKeyboard()
         busy = true
         status = if (enrollment == null) "Checking secure connection…" else "Pairing and verifying SSH login…"
         if (profile.sshUser != null) {
             val setup = SshTransport.Setup()
-            val client = enrollment?.let { EnrollClient(profile.host, it) }
+            val client = enrollment?.let { EnrollClient(profile.host, it, profile.altHost) }
             val cancel = {
                 setup.close()
                 runCatching { client?.close() }
@@ -501,8 +501,9 @@ class MainActivity : ComponentActivity() {
                         return@runOnUiThread
                     cancelDiscovery = null
                     result.onSuccess {
-                        saveProfile(profile, saved) {
-                            if (enrollment != null) openWorkspace(profile, ::showHosts) else showHosts()
+                        val verified = saved?.takeIf { pair != null && profile.keepsSavedRoutes(it) } ?: profile
+                        saveProfile(verified, saved) {
+                            if (enrollment != null) openWorkspace(verified, ::showHosts) else showHosts()
                         }
                     }.onFailure {
                         busy = false
@@ -610,7 +611,7 @@ class MainActivity : ComponentActivity() {
         }
         private val client get() = surface.client
         private var chrome by mutableStateOf(ViewerChromeState(null, workspace = session == null, ready = false))
-        private var workspace by mutableStateOf<WorkspacePage?>(null)
+        private val workspace = mutableStateListOf<WorkspacePage>()
         private var rows by mutableStateOf(emptyList<WorkspaceRow>())
 
         @Composable
@@ -634,8 +635,8 @@ class MainActivity : ComponentActivity() {
                     if (controlsOpen) surface.clearFocus() else surface.requestFocus()
                 }
             }
-            workspace?.let { page ->
-                FullScreenDialog({ workspace = null }) {
+            workspace.lastOrNull()?.let { page ->
+                FullScreenDialog(::dismissWorkspace) {
                     WorkspaceScreen(page, rows, send, groups = state.groups,
                         canCreate = state.ready && !state.readOnly, folders = state.folders,
                         thumbnails = connection.thumbnails)
@@ -648,9 +649,12 @@ class MainActivity : ComponentActivity() {
             surface.trackpadMode = preferences.getBoolean("trackpad", false)
             surface.updateFocus(resumed, hasWindowFocus())
             chrome = ViewerChromeState(null, workspace = session == null, ready = false, canSwitch = false,
-                trackpad = surface.trackpadMode, scale = surface.scalePreset, status = "Connecting…")
+                canGoPrevious = false, trackpad = surface.trackpadMode, scale = surface.scalePreset, status = "Connecting…")
             if (session == null) {
                 surface.onSwitchTab = ::switchTab
+                surface.onOpenOverview = { stamp ->
+                    if (canNavigate(stamp)) showWorkspace(WorkspacePage.Overview)
+                }
                 surface.onDesktopStampChanged = {
                     surface.ctrl = false
                     refreshWorkspace()
@@ -667,28 +671,36 @@ class MainActivity : ComponentActivity() {
             val stamp = surface.presentedDesktop?.takeIf(state::matches)
             fun row(item: MobileSession) = item.workspaceRow(tabs[item.key], groups.group(item.key),
                 item.key == state.selected, client.isReadOnly)
-            val active = if (stamp == null) null else state.sessions.find { it.key == state.selected }?.let(::row)
+            val active = state.sessions.find { it.key == state.selected }?.let(::row)
             val index = groups.tabs.indexOfFirst { it.key == state.selected }
-            rows = when (workspace) {
+            rows = when (workspace.lastOrNull()) {
                 null -> emptyList()
+                WorkspacePage.Hub -> listOfNotNull(active)
                 WorkspacePage.Tabs -> {
                     val sessions = state.sessions.associateBy { it.key }
                     groups.tabs.mapNotNull { sessions[it.key]?.let(::row) }
                 }
                 else -> state.sessions.map(::row)
             }
-            chrome = chrome.copy(stamp = stamp, active = active,
-                tabPosition = if (index >= 0) "${index + 1} of ${tabs.size}" else "",
-                canSwitch = stamp != null && tabs.size > 1 && index >= 0,
+            chrome = chrome.copy(stamp = stamp, active = active.takeIf { stamp != null },
+                tabPosition = tabAnnouncement(index, tabs.size),
+                canSwitch = stamp != null && index >= 0, canGoPrevious = stamp != null && index > 0,
                 groups = groups.names, folders = state.folders.associate { it.id to it.label })
         }
 
-        private fun showWorkspace(page: WorkspacePage) {
-            if (client.mobileState == null || !connected) return
+        private fun showWorkspace(page: WorkspacePage): Boolean {
+            if (client.mobileState == null || !connected) return false
+            if (workspace.isNotEmpty() && (workspace.last() != WorkspacePage.Hub || page == WorkspacePage.Hub)) return false
             if (page == WorkspacePage.Overview) client.requestThumbnail()
-            workspace = page
+            workspace.add(page)
             refreshWorkspace()
-            command(MobileAction.REFRESH)
+            if (page != WorkspacePage.Hub) command(MobileAction.REFRESH)
+            return true
+        }
+
+        private fun dismissWorkspace() {
+            workspace.removeLastOrNull()
+            refreshWorkspace()
         }
 
         private fun dispatch(action: ViewerAction, stamp: DesktopStamp?) {
@@ -719,13 +731,14 @@ class MainActivity : ComponentActivity() {
                 ViewerCommand.Report -> reporting = true
                 ViewerCommand.Retry -> runRetry()
                 ViewerCommand.Disconnect -> disconnect()
+                ViewerCommand.Hub -> showWorkspace(WorkspacePage.Hub)
                 ViewerCommand.Overview -> showWorkspace(WorkspacePage.Overview)
                 ViewerCommand.Tree -> showWorkspace(WorkspacePage.Tree)
                 ViewerCommand.Tabs -> showWorkspace(WorkspacePage.Tabs)
                 ViewerCommand.Next, ViewerCommand.Previous ->
                     if (stamp != null) switchTab(if (action == ViewerCommand.Next) 1 else -1, stamp)
                 ViewerCommand.NewTerminal -> if (!client.isReadOnly) command(MobileAction.NEW)
-                WorkspaceAction.Dismiss -> workspace = null
+                WorkspaceAction.Dismiss -> dismissWorkspace()
                 is WorkspaceAction.NewInFolder -> if (!client.isReadOnly)
                     command(MobileAction.NEW, argument = action.folderId)
                 is WorkspaceAction.LocalGroup -> {
@@ -745,7 +758,7 @@ class MainActivity : ComponentActivity() {
             val state = client.mobileState ?: return
             val item = state.find(request.row) ?: return notice("Session is no longer available")
             val key = item.key
-            if (workspace == null && (key != state.selected || !state.matches(stamp) || stamp != surface.presentedDesktop))
+            if (workspace.isEmpty() && (key != state.selected || !state.matches(stamp) || stamp != surface.presentedDesktop))
                 return notice("Active session changed")
             val tab = client.mobileGroups.tabs.find { it.key == key }
             val row = item.workspaceRow(tab, client.mobileGroups.group(key), state.selected == key, client.isReadOnly)
@@ -761,13 +774,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        private fun canNavigate(stamp: DesktopStamp) = workspace.isEmpty() && surface.viewport.focused &&
+            stamp == surface.presentedDesktop && client.mobileState?.matches(stamp) == true
+
         private fun switchTab(offset: Int, stamp: DesktopStamp): Boolean {
-            val state = client.mobileState ?: return false
-            if (!surface.viewport.focused || stamp != surface.presentedDesktop || !state.matches(stamp)) return false
+            if (!canNavigate(stamp)) return false
             val tabs = client.mobileGroups.tabs
-            val index = tabs.indexOfFirst { it.key == state.selected }
-            if (index < 0 || tabs.size < 2) return false
-            val tab = tabs[(index + offset + tabs.size) % tabs.size]
+            val index = tabs.indexOfFirst { it.key == client.mobileState?.selected }
+            val next = workspaceStep(index, tabs.size, offset) ?: return false
+            if (next == tabs.size) return showWorkspace(WorkspacePage.Hub)
+            val tab = tabs[next]
             return command(MobileAction.OPEN, tab.key, mode = if (tab.spectator) 1 else 0)
         }
 
@@ -776,7 +792,7 @@ class MainActivity : ComponentActivity() {
             val accepted = client.mobileCommand(action, key, argument, mode) { result ->
                 if (viewer !== this || client !== connection || result == null) return@mobileCommand
                 when (result.code) {
-                    0 -> if (action == MobileAction.OPEN || action == MobileAction.NEW) workspace = null
+                    0 -> if (action == MobileAction.OPEN || action == MobileAction.NEW) workspace.clear()
                     2 -> notice("Permission denied")
                     3, 4, 16 -> notice("Session is no longer available")
                     12 -> if (action == MobileAction.CLOSE && key != null) {
@@ -813,7 +829,7 @@ class MainActivity : ComponentActivity() {
         private fun lost(failure: String) {
             if (failure == "Disconnected") return disconnect()
             stop()
-            workspace = null
+            workspace.clear()
             hideKeyboard()
             val reason = if (failure == "Cannot reach the SSH host. Check the address, port and network.")
                 "Connection lost" else failure
@@ -826,7 +842,7 @@ class MainActivity : ComponentActivity() {
                 scheduleRetry()
             }
             chrome = chrome.copy(stamp = null, active = null, ready = false, canSwitch = false,
-                disconnected = true, retry = delay != null,
+                canGoPrevious = false, disconnected = true, retry = delay != null,
                 status = if (delay == null) failure else "Reconnecting… Attempt $attempts of 3")
         }
 
@@ -850,6 +866,7 @@ class MainActivity : ComponentActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             surface.onDesktopStampChanged = null
             surface.onSwitchTab = null
+            surface.onOpenOverview = null
             client.onMobileStateChanged = null
             surface.updateFocus(false, false)
             client.stop()

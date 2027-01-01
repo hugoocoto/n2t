@@ -9,6 +9,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -32,6 +34,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -43,7 +46,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import kotlin.math.roundToInt
 
-internal enum class WorkspacePage(val title: String) { Overview("Overview"), Tree("Session tree"), Tabs("Tabs") }
+internal enum class WorkspacePage(val title: String) {
+    Hub("Workspace Hub"), Overview("Overview"), Tree("Session tree"), Tabs("Tabs")
+}
+
+// The Hub follows the last tab at index tabCount and never enters the saved tab list.
+internal fun workspaceStep(index: Int, tabCount: Int, offset: Int): Int? {
+    if (index !in 0 until tabCount || (offset != -1 && offset != 1)) return null
+    return (index + offset).takeIf { it >= 0 }
+}
+
+internal fun tabAnnouncement(index: Int, tabCount: Int): String {
+    if (index !in 0 until tabCount) return ""
+    val position = "${index + 1} of $tabCount"
+    return if (index + 1 == tabCount) "$position · Hub →" else position
+}
 
 // The key identifies a specific session incarnation, including its launch ID when available.
 internal data class WorkspaceRow(
@@ -127,6 +144,12 @@ internal fun WorkspaceScreen(
     folders: Map<String, String> = emptyMap(),
     thumbnails: OverviewThumbnails<Bitmap>? = null
 ) {
+    fun dismiss() = onAction(WorkspaceAction.Dismiss)
+    BackHandler { dismiss() }
+    if (page == WorkspacePage.Hub) {
+        WorkspaceHub(modifier, rows.firstOrNull { it.active }, canCreate, onAction)
+        return
+    }
     var search by remember(page) { mutableStateOf("") }
     var selected by remember(page) { mutableStateOf<String?>(null) }
     var prompt by remember(page) { mutableStateOf<RowAction?>(null) }
@@ -134,13 +157,11 @@ internal fun WorkspaceScreen(
     val query = search.trim()
     val sections = remember(rows, groups, query) { workspaceSections(rows, groups, query) }
     val collapsed = remember(page) { mutableStateMapOf<WorkspaceSection, Boolean>() }
-    fun dismiss() = onAction(WorkspaceAction.Dismiss)
-    BackHandler { dismiss() }
     val motion = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor != 0f
     val entrance = if (!motion) Modifier else when (page) {
         WorkspacePage.Overview -> Modifier.springEntrance(fromBottom = true)
         WorkspacePage.Tree -> Modifier.springEntrance(fromBottom = false)
-        WorkspacePage.Tabs -> Modifier.pageEntrance()
+        WorkspacePage.Tabs, WorkspacePage.Hub -> Modifier.pageEntrance()
     }
     val showNewTerminal = page == WorkspacePage.Overview && canCreate
     Surface(modifier.fillMaxSize()) {
@@ -223,6 +244,50 @@ internal fun WorkspaceScreen(
             row == null || action != null && action !in row.actions -> LaunchedEffect(selected) { closeMenu() }
             action != null -> SessionPrompt(row, action, ::closeMenu, ::send)
             else -> key(row.key) { SessionMenu(row, names, ::closeMenu, { prompt = it }, ::send) }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceHub(modifier: Modifier, active: WorkspaceRow?, canCreate: Boolean, onAction: (ViewerAction) -> Unit) {
+    val send by rememberUpdatedState(onAction)
+    fun dismiss() = send(WorkspaceAction.Dismiss)
+    Surface(modifier.fillMaxSize().pointerInput(Unit) {
+        awaitEachGesture {
+            val first = awaitFirstDown(pass = PointerEventPass.Initial)
+            var swipe: TabSwipe? = null
+            while (true) {
+                val changes = awaitPointerEvent(PointerEventPass.Initial).changes
+                if (changes.size > 3 || changes.any { !it.pressed }) break
+                if (changes.size < 3) {
+                    if ((changes.first().position - first.position).getDistance() > viewConfiguration.touchSlop) break
+                    continue
+                }
+                changes.forEach { it.consume() }
+                val center = (changes[0].position + changes[1].position + changes[2].position) / 3f
+                val point = Cursor(center.x, center.y)
+                if (swipe == null) swipe = TabSwipe(point, density)
+                else if (swipe.update(point) == 'p') {
+                    dismiss()
+                    break
+                }
+            }
+        }
+    }) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)) {
+            PanelTitle(WorkspacePage.Hub.title, ::dismiss)
+            MenuAction("New terminal", R.drawable.ic_add, enabled = canCreate,
+                detail = if (canCreate) null else "Creating a terminal requires write access.") {
+                send(ViewerCommand.NewTerminal)
+            }
+            for (item in listOf(ViewerCommand.Overview, ViewerCommand.Tree)) {
+                MenuAction(item.label, item.icon) { send(item) }
+            }
+            MenuAction("Open tabs", R.drawable.ic_tabs) { send(ViewerCommand.Tabs) }
+            HorizontalDivider()
+            MenuAction("Return to session", R.drawable.ic_left, enabled = active != null,
+                detail = active?.title?.ifBlank { "Unnamed session" } ?: "No active tab", onClick = ::dismiss)
         }
     }
 }
@@ -509,7 +574,7 @@ internal fun PanelTitle(title: String, dismiss: () -> Unit) {
 
 @Composable
 internal fun MenuAction(label: String, icon: Int, enabled: Boolean = true,
-                        destructive: Boolean = false, onClick: () -> Unit) {
+                        destructive: Boolean = false, detail: String? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val color = when {
         !enabled -> colors.onSurface.copy(alpha = .38f)
@@ -520,7 +585,11 @@ internal fun MenuAction(label: String, icon: Int, enabled: Boolean = true,
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(icon), null, tint = color)
-        Text(label, Modifier.padding(start = 16.dp), color = color, style = MaterialTheme.typography.bodyLarge)
+        Column(Modifier.padding(start = 16.dp)) {
+            Text(label, color = color, style = MaterialTheme.typography.bodyLarge)
+            if (detail != null) Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

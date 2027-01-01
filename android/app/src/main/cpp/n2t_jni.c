@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <sodium.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -19,7 +20,7 @@ typedef struct {
     int wake;
     uint32_t session, root;
     bool read_only, desktop;
-    jmethodID configure, draw, raster, embed, remove, destroy, commit, title, policy, caps;
+    jmethodID configure, draw, raster, embed, remove, destroy, commit, title, clipboard, policy, caps;
     jmethodID scene, stream, desktop_error, state, result, pong, flushed;
 #ifndef NDEBUG
     jmethodID probe_receive;
@@ -40,6 +41,7 @@ static bool callbacks(JNIEnv *env, jobject self, viewer *v)
     LOOKUP(destroy, "onDestroy", "(I)V");
     LOOKUP(commit, "onCommit", "(I)V");
     LOOKUP(title, "onTitle", "(I[B)V");
+    LOOKUP(clipboard, "onClipboard", "(I[B)V");
     LOOKUP(policy, "onReadOnly", "(Z)V");
     LOOKUP(caps, "onCapabilities", "(ZI)V");
     LOOKUP(pong, "onPong", "(J)V");
@@ -348,6 +350,23 @@ static int mobile_frame(JNIEnv *env, jobject self, viewer *v, n2t_header h,
     return (*env)->ExceptionCheck(env) ? -ECANCELED : 0;
 }
 
+static int clipboard_set(JNIEnv *env, jobject self, viewer *v, n2t_header h,
+                         const uint8_t *data, size_t len)
+{
+    static const char plain[] = "text/plain", utf8[] = "text/plain;charset=utf-8";
+    const n2t_client_info *info = n2t_client_get_info(v->client);
+    n2t_clipboard_set m;
+    if (!h.target_id || h.flags || len > info->max_payload_len ||
+        n2t_decode_clipboard_set(&m, data, len) != (int)len) return -EPROTO;
+    // The server forwards workspace SET with the focused producer's surface ID.
+    if (info->role != N2T_CLIENT_ROLE_VIEWER || v->read_only || (!v->desktop && h.target_id != v->root))
+        return 0;
+    if (!(m.mime.len == sizeof plain - 1 && !memcmp(m.mime.data, plain, m.mime.len)) &&
+        !(m.mime.len == sizeof utf8 - 1 && !memcmp(m.mime.data, utf8, m.mime.len))) return 0;
+    if (!m.data.len || !n2t_valid_text((n2t_string){(const char *)m.data.data, m.data.len})) return 0;
+    return send_bytes(env, self, v->clipboard, (jint)h.target_id, m.data.data, m.data.len);
+}
+
 static int dispatch(JNIEnv *env, jobject self, viewer *v, n2t_header h,
                     const uint8_t *data, size_t len)
 {
@@ -355,6 +374,8 @@ static int dispatch(JNIEnv *env, jobject self, viewer *v, n2t_header h,
     uint64_t caps = n2t_client_get_info(v->client)->caps;
     if (h.opcode == N2T_OP_MOBILE_STATE || h.opcode == N2T_OP_MOBILE_RESULT)
         return mobile_frame(env, self, v, h, data, len);
+    if (h.opcode == N2T_OP_CLIPBOARD_SET)
+        return clipboard_set(env, self, v, h, data, len);
     if (h.opcode == N2T_OP_PONG) {
         n2t_pong pong;
         if (id || h.flags || n2t_decode_pong(&pong, data, len) != (int)len) return -EPROTO;
@@ -463,7 +484,6 @@ static int dispatch(JNIEnv *env, jobject self, viewer *v, n2t_header h,
         return n2t_client_frame_ack(v->client, h.target_id, m.sequence, 2);
     }
     case N2T_OP_CURSOR_PRESENCE:
-    case N2T_OP_CLIPBOARD_SET:
     case N2T_OP_CLIPBOARD_DATA:
         return 0;
     default:

@@ -619,7 +619,7 @@ internal class NativeClient(
         }
     }
 
-    private fun invalidateWriter() {
+    @Synchronized private fun invalidateWriter() {
         writer = null
         input.clear()
         capture.reset()
@@ -685,6 +685,20 @@ internal class NativeClient(
     private fun onTitle(id: Int, utf8: ByteArray) {
         if (id == scene.root) title = String(utf8, 0, minOf(256, utf8.size), Charsets.UTF_8)
     }
+    private fun onClipboard(id: Int, utf8: ByteArray) {
+        val target = synchronized(this) {
+            if (readOnly || sentFocus !== viewer.viewport.focus || changingInput()) return
+            viewer.clipboardTarget() ?: return
+        }
+        if (target.connection !== this || !desktop && target.root != id) return
+        val update = ClipboardUpdate(target, utf8)
+        main.post {
+            synchronized(this) {
+                if (!changingInput()) viewer.receiveClipboard(update)
+            }
+        }
+    }
+
     private fun onReadOnly(readOnly: Boolean) {
         if (this.readOnly == readOnly) return // Resize policy alone doesn't invalidate queued input.
         this.readOnly = readOnly
@@ -699,8 +713,10 @@ internal class NativeClient(
     private fun presentable() = awaiting == null && retiring == null && scene.desktopHasLayers &&
         snapshot?.matches(scene.desktopStamp) == true && scene.desktopStamp == viewer.presentedDesktop
 
+    private fun changingInput() = requests.values.any { it.changesInput(snapshot?.selected) }
+
     @Synchronized private fun updateWriter() {
-        if (readOnly || !presentable() || requests.values.any { it.changesInput(snapshot?.selected) }) {
+        if (readOnly || !presentable() || changingInput()) {
             if (writable) invalidateWriter()
         } else if (!writable) writer = Any()
     }

@@ -10,6 +10,7 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -49,20 +50,45 @@ class EnrollClientTest {
         assertEquals(0, output.size())
     }
 
-    @Test fun requiresExactAcknowledgment() {
-        for (reply in listOf("", "OK", "ok\n", "OK\r\n", "OK \n", "NO\n")) {
+    @Test fun lostAcknowledgmentDefersToSshButInvalidRepliesFail() {
+        for (reply in listOf("", "O", "OK")) {
+            output.reset()
+            handshake("$nonce\n$reply")
+            assertArrayEquals(request, output.toByteArray())
+        }
+        for (reply in listOf("N", "ON", "ok\n", "OK\r\n", "OK \n", "NO\n")) {
             assertThrows(IOException::class.java) { handshake("$nonce\n$reply") }
         }
     }
 }
 
 class EnrollLoopbackTest {
-    private fun exchange(reply: String): Result<Unit> {
-        val loopback = InetAddress.getLoopbackAddress()
+    @Test fun aConnectedPrimaryNeverRetriesTheChallengeOrProofOnTheAlternate() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { primary ->
+            ServerSocket(primary.localPort, 1, InetAddress.getByName("127.0.0.2")).use { alternate ->
+                primary.soTimeout = 5_000
+                alternate.soTimeout = 200
+                val enrollment = PairUri.Enrollment(primary.localPort, token)
+                EnrollClient("127.0.0.1", enrollment, "127.0.0.2").use { client ->
+                    val result = FutureTask { runCatching { client.enroll(publicKey) } }
+                    thread(isDaemon = true) { result.run() }
+                    primary.accept().use { peer ->
+                        peer.getOutputStream().write("$nonce\nNO\n".toByteArray())
+                        assertTrue(result.get(2, TimeUnit.SECONDS).exceptionOrNull() is IOException)
+                    }
+                    assertThrows(SocketTimeoutException::class.java) { alternate.accept().close() }
+                }
+            }
+        }
+    }
+
+    private fun exchange(reply: String, fallback: Boolean = false): Result<Unit> {
+        val loopback = InetAddress.getByName("127.0.0.1")
         return ServerSocket(0, 1, loopback).use { server ->
             server.soTimeout = 5_000
             val enrollment = PairUri.Enrollment(server.localPort, token)
-            EnrollClient(requireNotNull(loopback.hostAddress), enrollment).use { client ->
+            val host = if (fallback) "127.0.0.2" else "127.0.0.1"
+            EnrollClient(host, enrollment, if (fallback) "127.0.0.1" else null).use { client ->
                 val result = FutureTask { runCatching { client.enroll(publicKey) } }
                 thread(isDaemon = true) { result.run() }
                 server.accept().use { peer ->
@@ -73,6 +99,7 @@ class EnrollLoopbackTest {
                     val input = DataInputStream(peer.getInputStream())
                     assertArrayEquals(request, ByteArray(request.size).also(input::readFully))
                     output.write(reply.toByteArray())
+                    peer.shutdownOutput()
                     assertEquals(-1, input.read())
                 }
                 result.get(6, TimeUnit.SECONDS)
@@ -82,6 +109,8 @@ class EnrollLoopbackTest {
 
     @Test fun pairsOverLoopback() {
         exchange("OK\n").getOrThrow()
+        exchange("OK\n", fallback = true).getOrThrow()
+        exchange("").getOrThrow()
         assertTrue(exchange("NO\n").exceptionOrNull() is IOException)
     }
 }

@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Abc
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.Tag
@@ -31,17 +33,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -60,8 +60,15 @@ internal data class ViewerChromeState(
     val disconnected: Boolean = false,
     val groups: List<String> = emptyList(),
     val folders: Map<String, String> = emptyMap(),
-    val tabPosition: String = ""
+    val tabPosition: String = "",
+    val canGoPrevious: Boolean = true
 )
+
+private val ViewerChromeState.canInput: Boolean
+    get() = ready && !readOnly && (!workspace || stamp != null)
+
+private val ViewerChromeState.previousEnabled: Boolean
+    get() = canSwitch && canGoPrevious
 
 internal sealed interface ViewerAction {
     data class Key(val hid: Int) : ViewerAction
@@ -77,6 +84,7 @@ internal enum class ViewerCommand(val label: String, val icon: Int) : ViewerActi
     NewTerminal("New Tab", R.drawable.ic_terminal),
     Overview("Overview", R.drawable.ic_overview),
     Tree("Session tree", R.drawable.ic_tree),
+    Hub("Hub", R.drawable.ic_workspaces),
     Tabs("Tabs", R.drawable.ic_tabs),
     Previous("Previous tab", R.drawable.ic_left),
     Next("Next tab", R.drawable.ic_right),
@@ -105,8 +113,8 @@ internal fun ViewerChrome(
     var dialog by remember(state.disconnected) { mutableStateOf<WorkspaceAction.Session?>(null) }
     // Resize the remote output once at the IME destination, never on each animation frame.
     val ime = WindowInsets.imeAnimationTarget
-    val dock = (state.imeVisible ?: (ime.getBottom(LocalDensity.current) > 0)) &&
-        !state.readOnly && !state.disconnected && panel == null
+    val imeVisible = state.imeVisible ?: (ime.getBottom(LocalDensity.current) > 0)
+    val dock = imeVisible && !state.readOnly && !state.disconnected && panel == null
     val focused = LocalWindowInfo.current.isWindowFocused
     val motion = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor != 0f
     val dispatch: (ViewerAction) -> Unit = {
@@ -140,7 +148,13 @@ internal fun ViewerChrome(
                 Column(Modifier.align(Alignment.BottomCenter).safeContentPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     TabAnnouncement(state, panel != null)
-                    if (!dock && panel == null) ViewerPill(state, focused, motion, ::handle)
+                    if (!dock && panel == null) {
+                        Row(Modifier.padding(bottom = 28.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ViewerControls(state, focused, motion, imeVisible, ::handle) {
+                                dispatch(ViewerCommand.Keyboard)
+                            }
+                        }
+                    }
                 }
             }
             if (dock) key(state.stamp) { KeyboardDock(focused, onAction) }
@@ -248,9 +262,8 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
     Column(Modifier.verticalScroll(scroll).padding(16.dp)) {
         PanelTitle(if (more) "More" else "Controls", back)
         if (!more) {
-            val input = writable && (!state.workspace || state.stamp != null)
-            command(ViewerCommand.Keyboard, input)
-            command(ViewerCommand.Paste, input)
+            command(ViewerCommand.Keyboard, state.canInput)
+            command(ViewerCommand.Paste, state.canInput)
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.trackpad, role = Role.Switch) {
                 dispatch(ViewerCommand.Trackpad)
             }.semantics { stateDescription = if (state.trackpad) "Trackpad" else "Touch" },
@@ -267,8 +280,9 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
             MenuAction("More", R.drawable.ic_more) { show(Panel.More) }
         } else {
             if (state.workspace) {
+                command(ViewerCommand.Hub, state.ready)
                 command(ViewerCommand.Tabs, state.ready)
-                command(ViewerCommand.Previous, state.canSwitch)
+                command(ViewerCommand.Previous, state.previousEnabled)
                 command(ViewerCommand.Next, state.canSwitch)
                 MenuAction("New terminal in folder", R.drawable.ic_folder, writable) { show(Panel.Folders) }
                 MenuAction("Quick create", R.drawable.ic_add, state.ready) { show(Panel.CreateFromMore) }
@@ -321,12 +335,10 @@ private fun KeyboardDock(focused: Boolean, onAction: (ViewerAction) -> Unit) {
     }
     var page by remember { mutableStateOf(DockPage.Basic) }
     val style = MaterialTheme.typography.labelLarge
-    val measurer = rememberTextMeasurer()
-    val labels = remember(measurer, style) {
-        (symbols.keys + listOf("Esc", "Tab", "Ctrl")).map { measurer.measure(it, style).size }
-    }
+    val target = Modifier.height(48.dp).widthIn(min = 48.dp)
+    val scroll = key(page) { rememberScrollState() }
     @Composable fun text(label: String, action: ViewerAction) {
-        Box(Modifier.clickable(role = Role.Button) { send(action) }, contentAlignment = Alignment.Center) {
+        Box(target.clickable(role = Role.Button) { send(action) }, contentAlignment = Alignment.Center) {
             val description = symbols[label]
             Text(label, Modifier.semantics {
                 if (description != null) contentDescription = description
@@ -334,59 +346,50 @@ private fun KeyboardDock(focused: Boolean, onAction: (ViewerAction) -> Unit) {
         }
     }
     @Composable fun arrow(icon: Int, label: String, hid: Int) {
-        IconButton({ send(ViewerAction.Key(hid)) }) { Icon(painterResource(icon), label) }
+        IconButton({ send(ViewerAction.Key(hid)) }, target) { Icon(painterResource(icon), label) }
     }
     Surface(tonalElevation = 3.dp) {
-        Layout(modifier = Modifier.fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-            .verticalScroll(rememberScrollState()), content = {
-            when (page) {
-                DockPage.Basic -> {
-                    text("Esc", ViewerAction.Key(41))
-                    text("Tab", ViewerAction.Key(43))
+        Row(Modifier.fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+            Box(Modifier.weight(1f)) {
+                Row(Modifier.horizontalScroll(scroll)) {
+                    when (page) {
+                        DockPage.Basic -> {
+                            text("Esc", ViewerAction.Key(41))
+                            text("Tab", ViewerAction.Key(43))
+                        }
+                        DockPage.Arrows -> {
+                            arrow(R.drawable.ic_left, "Left arrow", 80)
+                            arrow(R.drawable.ic_down, "Down arrow", 81)
+                            arrow(R.drawable.ic_up, "Up arrow", 82)
+                            arrow(R.drawable.ic_right, "Right arrow", 79)
+                        }
+                        DockPage.Symbols -> for (symbol in symbols.keys) text(symbol, ViewerAction.Symbol(symbol))
+                    }
                 }
-                DockPage.Arrows -> {
-                    arrow(R.drawable.ic_left, "Left arrow", 80)
-                    arrow(R.drawable.ic_down, "Down arrow", 81)
-                    arrow(R.drawable.ic_up, "Up arrow", 82)
-                    arrow(R.drawable.ic_right, "Right arrow", 79)
-                }
-                DockPage.Symbols -> for (symbol in symbols.keys) text(symbol, ViewerAction.Symbol(symbol))
+                val tint = LocalContentColor.current.copy(alpha = .55f)
+                if (scroll.canScrollBackward) Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, null,
+                    Modifier.align(Alignment.BottomStart).size(16.dp), tint)
+                if (scroll.canScrollForward) Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null,
+                    Modifier.align(Alignment.BottomEnd).size(16.dp), tint)
             }
             Surface(checked = ctrl, onCheckedChange = {
                 ctrl = it
                 send(ViewerAction.Ctrl(it))
-            }, shape = MaterialTheme.shapes.medium,
+            }, modifier = target, shape = MaterialTheme.shapes.medium,
                 color = if (ctrl) MaterialTheme.colorScheme.primaryContainer else Color.Transparent) {
                 Box(contentAlignment = Alignment.Center) { Text("Ctrl", style = style) }
             }
             val next = DockPage.entries[(page.ordinal + 1) % DockPage.entries.size]
-            IconButton({ page = next }, Modifier.semantics { stateDescription = page.name }) {
+            IconButton({ page = next }, target.semantics { stateDescription = page.name }) {
                 Icon(when (next) {
                     DockPage.Arrows -> Icons.Outlined.OpenWith
                     DockPage.Symbols -> Icons.Outlined.Tag
                     DockPage.Basic -> Icons.Outlined.Abc
                 }, next.name)
             }
-            IconButton({ send(ViewerCommand.HideKeyboard) }) {
+            IconButton({ send(ViewerCommand.HideKeyboard) }, target) {
                 Icon(painterResource(R.drawable.ic_keyboard), "Hide keyboard")
-            }
-        }) { items, constraints ->
-            val width = constraints.maxWidth
-            val minimum = maxOf(48.dp.roundToPx(), labels.maxOf { it.width } + 8.dp.roundToPx())
-            val height = maxOf(48.dp.roundToPx(), labels.maxOf { it.height })
-            // Reserve the largest page and pin Ctrl, page switch and Hide to its last three slots.
-            val capacity = symbols.size + 3
-            val columns = (width / minimum).coerceIn(1, capacity)
-            val rows = (capacity + columns - 1) / columns
-            val cell = Constraints.fixed(width / columns, height)
-            val keys = items.size - 3
-            val buttons = items.map { it.measure(cell) }
-            layout(width, height * rows) {
-                buttons.forEachIndexed { index, button ->
-                    val slot = if (index < keys) index else rows * columns - items.size + index
-                    button.placeRelative(slot % columns * width / columns, slot / columns * height)
-                }
             }
         }
     }
@@ -401,8 +404,8 @@ private val gestures = mapOf(
 )
 
 @Composable
-private fun ViewerPill(state: ViewerChromeState, focused: Boolean, motion: Boolean,
-                       invoke: (ViewerHandleAction) -> Unit) {
+private fun RowScope.ViewerControls(state: ViewerChromeState, focused: Boolean, motion: Boolean, imeVisible: Boolean,
+                                    invoke: (ViewerHandleAction) -> Unit, showKeyboard: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     val send by rememberUpdatedState { action: ViewerHandleAction ->
         haptic.performHapticFeedback(if (action == ViewerHandleAction.NEW_TAB)
@@ -411,7 +414,8 @@ private fun ViewerPill(state: ViewerChromeState, focused: Boolean, motion: Boole
     }
     val actions = gestures.filterKeys {
         state.workspace && state.ready && when (it) {
-            ViewerHandleAction.NEXT, ViewerHandleAction.PREVIOUS -> state.canSwitch && state.stamp != null
+            ViewerHandleAction.NEXT -> state.canSwitch && state.stamp != null
+            ViewerHandleAction.PREVIOUS -> state.previousEnabled && state.stamp != null
             else -> true
         }
     }
@@ -441,7 +445,8 @@ private fun ViewerPill(state: ViewerChromeState, focused: Boolean, motion: Boole
         if (!motion) settle.snapTo(Offset.Zero)
         else if (settle.value != Offset.Zero) settle.animateTo(Offset.Zero, spring(dampingRatio = 1f, stiffness = 700f))
     }
-    Box(Modifier.padding(bottom = 28.dp), contentAlignment = Alignment.Center) {
+    fun previewOffset() = drag ?: if (motion) settle.value else Offset.Zero
+    Box(Modifier.weight(1f, fill = false).zIndex(1f), contentAlignment = Alignment.Center) {
         Box(Modifier.widthIn(min = 144.dp).heightIn(min = 48.dp)
             .clickable(enabled = focused, role = Role.Button, onClickLabel = "Open controls") { send(ViewerHandleAction.TAP) }
             .pointerInput(state.stamp, actions, focused) {
@@ -494,7 +499,7 @@ private fun ViewerPill(state: ViewerChromeState, focused: Boolean, motion: Boole
                 }
             }, contentAlignment = Alignment.Center) {
             Surface(Modifier.graphicsLayer {
-                val preview = drag ?: if (motion) settle.value else Offset.Zero
+                val preview = previewOffset()
                 translationX = preview.x
                 translationY = preview.y
                 alpha = opacity
@@ -505,6 +510,15 @@ private fun ViewerPill(state: ViewerChromeState, focused: Boolean, motion: Boole
                 Text(actions[armed] ?: "Controls", Modifier.padding(horizontal = 22.dp, vertical = 7.dp),
                     style = MaterialTheme.typography.labelLarge)
             }
+        }
+    }
+    if (!imeVisible) {
+        val enabled = focused && state.canInput
+        IconButton(onClick = { if (enabled) showKeyboard() }, enabled = enabled,
+            modifier = Modifier.size(48.dp).graphicsLayer {
+                alpha = 1f - .9f * (previewOffset().getDistance() / 24.dp.toPx()).coerceAtMost(1f)
+            }, colors = IconButtonDefaults.filledTonalIconButtonColors()) {
+            Icon(painterResource(R.drawable.ic_keyboard), "Show keyboard")
         }
     }
 }

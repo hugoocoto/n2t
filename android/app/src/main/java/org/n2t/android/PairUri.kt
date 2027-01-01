@@ -2,6 +2,9 @@ package org.n2t.android
 
 import java.net.URLDecoder
 
+// IPv6 zone names can be case-sensitive.
+internal fun sameHost(a: String, b: String) = a.equals(b, ignoreCase = '%' !in a)
+
 internal sealed interface PairUri {
     data class Tcp(val host: String, val port: Int, val pin: String, val psk: String) : PairUri {
         override fun toString() = "Tcp(redacted)"
@@ -16,7 +19,7 @@ internal sealed interface PairUri {
     }
 
     data class Ssh(val host: String, val port: Int, val user: String, val hostKey: String,
-                   val enrollment: Enrollment? = null) : PairUri {
+                   val enrollment: Enrollment? = null, val altHost: String? = null) : PairUri {
         override fun toString() = "Ssh(redacted)"
     }
 
@@ -32,14 +35,14 @@ internal sealed interface PairUri {
 
         fun parse(input: String): PairUri {
             require(input.length <= 2048 && input.startsWith(PREFIX))
-            val fields = input.substring(PREFIX.length).split('&', limit = 9)
-            require(fields.size == 6 || fields.size == 8)
+            val fields = input.substring(PREFIX.length).split('&', limit = 10)
+            require(fields.size in 6..9)
             val params = fields.associate {
                 val separator = it.indexOf('=')
                 require(separator > 0)
                 decode(it.substring(0, separator)) to decode(it.substring(separator + 1))
             }
-            require(params.size == fields.size && params["v"] == "1")
+            require(params.size == fields.size)
             fun field(name: String) = requireNotNull(params[name])
             fun port(name: String): Int {
                 val value = field(name)
@@ -52,19 +55,25 @@ internal sealed interface PairUri {
             val number = port("port")
             return when (params["transport"]) {
                 "tcp" -> {
-                    require(params.size == 6)
+                    require(field("v") == "1" && params.size == 6)
                     val pin = field("pin")
                     val psk = field("psk")
                     require(hex.matches(pin) && hex.matches(psk))
                     Tcp(host, number, pin, psk)
                 }
                 "ssh" -> {
+                    val version = field("v")
+                    require(version == "1" || version == "2")
+                    val alt = params["alt"]
+                    if (alt != null) require(version == "2" && validAlternate(host, alt))
                     val user = field("user")
                     val hostKey = field("hostkey")
                     require(user.length <= 255 && !user.startsWith('-') && fingerprint.matches(hostKey))
-                    val enrollment = if (params.size == 8)
-                        Enrollment(port("enroll_port"), field("enroll_token")) else null
-                    Ssh(host, number, user, hostKey, enrollment)
+                    val base = if (alt == null) 6 else 7
+                    require(params.size == base || params.size == base + 2)
+                    val enrollment = if (params.size == base) null
+                        else Enrollment(port("enroll_port"), field("enroll_token"))
+                    Ssh(host, number, user, hostKey, enrollment, alt)
                 }
                 else -> throw IllegalArgumentException("Invalid pairing transport")
             }
@@ -77,6 +86,8 @@ internal sealed interface PairUri {
             require(decoded.all { it in '!'..'~' })
             return decoded
         }
+
+        fun validAlternate(host: String, alt: String) = validHost(alt) && !sameHost(host, alt)
 
         private fun validHost(host: String): Boolean {
             if (host.length > 255) return false
