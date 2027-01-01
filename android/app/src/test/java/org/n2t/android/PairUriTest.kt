@@ -68,6 +68,32 @@ class PairUriTest {
         reject(tcp.replace("v=1", "v=2") + "&alt=other")
     }
 
+    @Test fun versionThreeRequiresCanonicalIrohAndAllowsAlternateAndEnrollmentIndependently() {
+        val v3 = ssh.replace("v=1", "v=3")
+        val id = "ybndrfg8ejkmcpqxot1uwisza345h769" + "b".repeat(19) + "o"
+        for (alt in listOf("", "&alt=desk")) {
+            for (fields in listOf("", "&enroll_port=1234&enroll_token=$token")) {
+                val base = PairUri.parse(ssh.replace("v=1", "v=2") + alt + fields) as PairUri.Ssh
+                val pair = PairUri.parse("$v3&iroh=$id$alt$fields")
+                assertEquals(base.copy(irohId = id), pair)
+                assertFalse(pair.toString().contains(id))
+                reject("$v3$alt$fields")
+            }
+        }
+        assertEquals("y".repeat(52), (PairUri.parse("$v3&iroh=${"y".repeat(52)}") as PairUri.Ssh).irohId)
+        for (bad in listOf("", id.drop(1), id + "y", id.uppercase(), id.dropLast(1) + "b",
+                "0" + id.drop(1), "l" + id.drop(1), "2" + id.drop(1), "v" + id.drop(1))) {
+            reject("$v3&iroh=$bad")
+        }
+        reject("$ssh&iroh=$id")
+        reject(ssh.replace("v=1", "v=2") + "&iroh=$id")
+        reject(tcp.replace("v=1", "v=3") + "&iroh=$id")
+        reject("$v3&iroh=$id&%69roh=$id")
+        reject("$v3&iroh=$id&alt=bad%2Fhost")
+        reject("$v3&iroh=$id&enroll_token=$token")
+        reject("$v3&iroh=$id&alt=desk&enroll_port=1&enroll_token=$token&unexpected=1")
+    }
+
     @Test fun requiresBothEnrollmentFieldsAndOnlyOnSsh() {
         val fields = "&enroll_port=1234&enroll_token=$token"
         reject(tcp + fields)

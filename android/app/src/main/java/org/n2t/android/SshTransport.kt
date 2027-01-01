@@ -40,7 +40,6 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -114,50 +113,60 @@ internal class SshTransport private constructor(
         override fun remove(host: String?, type: String?, key: ByteArray?) = throw UnsupportedOperationException()
     }
 
-    class Setup : SocketFactory, Closeable {
-        private val socket = Socket()
+    sealed interface Route {
+        data class Tcp(val host: String) : Route
+        data class Iroh(val endpointId: String) : Route
+    }
+
+    class Setup(private val route: Route? = null,
+                private val dial: IrohDial = IrohBridge.Companion::startDial) : SocketFactory, Closeable {
+        private val bridge = if (route is Route.Iroh) IrohBridge(dial) else null
+        private val socket = bridge?.socket ?: Socket()
         @Volatile private var cancelRace: (() -> Unit)? = null
 
         fun checkActive() {
             if (socket.isClosed) throw CancellationException()
         }
 
-        override fun createSocket(host: String, port: Int) = socket.apply {
+        override fun createSocket(host: String, port: Int): Socket {
             checkActive()
-            connect(InetSocketAddress(host, port), TIMEOUT_MS)
+            if (route is Route.Iroh)
+                return checkNotNull(bridge).openSocket(route.endpointId, "n2t/ssh/1", null, TIMEOUT_MS).first
+            socket.connect(InetSocketAddress(host, port), TIMEOUT_MS)
+            return socket
         }
         override fun getInputStream(socket: Socket) = socket.getInputStream()
         override fun getOutputStream(socket: Socket) = socket.getOutputStream()
 
         override fun close() {
-            runCatching { socket.close() }
+            runCatching { (bridge ?: socket).close() }
             cancelRace?.invoke()
         }
 
         internal fun <T : Closeable> authenticate(profile: HostProfile, key: ByteArray,
-                                                  login: (String, ByteArray, Setup) -> T): T {
+                                                  login: (Route, ByteArray, Setup) -> T): T {
             checkActive()
-            val alt = profile.altHost ?: return login(profile.host, key, this)
-            val primary = Setup()
-            val alternate = Setup()
+            val routes = listOfNotNull(Route.Tcp(profile.host), profile.altHost?.let(Route::Tcp),
+                profile.irohId?.let(Route::Iroh))
+            if (routes.size == 1) return login(routes.first(), key, this)
+            val attempts = routes.map { Setup(it, dial) }
             val primaryDone = CountDownLatch(1)
             val winner = CompletableFuture<Result<Pair<Setup, T>>>()
-            val firstFailure = AtomicReference<Throwable>()
+            val errors = mutableListOf<Throwable>()
             cancelRace = {
                 winner.cancel(false)
                 primaryDone.countDown()
-                primary.close()
-                alternate.close()
+                attempts.forEach { it.close() }
             }
 
-            fun start(host: String, attempt: Setup) {
+            fun start(attempt: Setup) {
                 // A losing worker can outlive withKey and its zeroed buffer.
                 val copy = key.copyOf()
                 thread(name = "n2t-ssh-login", isDaemon = true) {
                     val result = try {
                         runCatching {
                             attempt.checkActive()
-                            login(host, copy, attempt)
+                            login(checkNotNull(attempt.route), copy, attempt)
                         }
                     } finally {
                         copy.fill(0)
@@ -166,12 +175,12 @@ internal class SshTransport private constructor(
                         if (!winner.complete(Result.success(attempt to it))) it.close()
                     }.onFailure { failure ->
                         attempt.close()
-                        val first = firstFailure.getAndSet(failure)
-                        if (first != null) {
-                            val errors = listOf(first, failure)
+                        synchronized(errors) {
+                            errors.add(failure)
+                            if (errors.size != attempts.size) return@synchronized
                             val reason = errors.firstOrNull { it is HostKeyMismatchException }
                                 ?: errors.firstOrNull { it is AuthenticationException }
-                                ?: first
+                                ?: errors.first()
                             winner.complete(Result.failure(reason))
                         }
                     }
@@ -181,11 +190,11 @@ internal class SshTransport private constructor(
 
             try {
                 checkActive()
-                start(profile.host, primary)
+                start(attempts.first())
                 primaryDone.await(250, TimeUnit.MILLISECONDS)
-                if (!winner.isDone) start(alt, alternate)
+                for (other in attempts.drop(1)) if (!winner.isDone) start(other)
                 val (attempt, connection) = winner.join().getOrThrow()
-                if (attempt === primary) alternate.close() else primary.close()
+                attempts.forEach { if (it !== attempt) it.close() }
                 return connection
             } catch (failure: Throwable) {
                 close()
@@ -279,7 +288,8 @@ internal class SshTransport private constructor(
 
         private fun authenticate(profile: HostProfile, key: ByteArray, setup: Setup,
                                  onAuthenticated: (Session) -> Unit = {}): Closeable {
-            val connection = setup.authenticate(profile, key) { host, identity, attempt ->
+            val connection = setup.authenticate(profile, key) { route, identity, attempt ->
+                val host = (route as? Route.Tcp)?.host ?: profile.host
                 login(profile, host, identity, attempt)
             }
             try {

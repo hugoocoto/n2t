@@ -5,6 +5,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -88,7 +90,7 @@ internal enum class ViewerCommand(val label: String, val icon: Int) : ViewerActi
     Tabs("Tabs", R.drawable.ic_tabs),
     Previous("Previous tab", R.drawable.ic_left),
     Next("Next tab", R.drawable.ic_right),
-    Trackpad("Touch / Trackpad", R.drawable.ic_input),
+    Trackpad("Input mode", R.drawable.ic_input),
     ResetZoom("Reset zoom", R.drawable.ic_refresh),
     Report("Report a problem", R.drawable.ic_report),
     Retry("Retry", R.drawable.ic_refresh),
@@ -96,7 +98,7 @@ internal enum class ViewerCommand(val label: String, val icon: Int) : ViewerActi
 }
 
 private enum class Panel(val title: String) {
-    Controls("Controls"), More("More"), Sessions("Sessions"), Create("Quick create"),
+    Controls("Controls"), More("More"), Create("Quick create"),
     CreateFromMore("Quick create"), Folders("New terminal in folder")
 }
 
@@ -124,7 +126,7 @@ internal fun ViewerChrome(
     fun back() {
         panel = when (panel) {
             Panel.Folders, Panel.CreateFromMore -> Panel.More
-            Panel.More, Panel.Sessions -> Panel.Controls
+            Panel.More -> Panel.Controls
             else -> null
         }
     }
@@ -180,12 +182,6 @@ internal fun ViewerChrome(
                     when (current) {
                         Panel.Create, Panel.CreateFromMore, Panel.Folders -> QuickCreate(::back, dispatch, state.groups,
                             state.ready && !state.readOnly, state.folders, current == Panel.Folders)
-                        Panel.Sessions -> Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-                            PanelTitle("Sessions", ::back)
-                            for (item in listOf(ViewerCommand.Overview, ViewerCommand.Tree)) {
-                                MenuAction(item.label, item.icon) { dispatch(item) }
-                            }
-                        }
                         Panel.Controls, Panel.More -> ControlMenu(state, current == Panel.More,
                             ::back, { panel = it }, { dialog = it }, dispatch)
                     }
@@ -256,7 +252,7 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
                         show: (Panel) -> Unit, prompt: (WorkspaceAction.Session) -> Unit, dispatch: (ViewerAction) -> Unit) {
     val writable = state.ready && !state.readOnly
     @Composable fun command(item: ViewerCommand, enabled: Boolean = true) {
-        MenuAction(item.label, item.icon, enabled) { dispatch(item) }
+        MenuAction(item.label, item.icon, enabled, destructive = item == ViewerCommand.Disconnect) { dispatch(item) }
     }
     val scroll = key(more) { rememberScrollState() }
     Column(Modifier.verticalScroll(scroll).padding(16.dp)) {
@@ -264,20 +260,28 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
         if (!more) {
             command(ViewerCommand.Keyboard, state.canInput)
             command(ViewerCommand.Paste, state.canInput)
+            val mode = if (state.trackpad) "Trackpad" else "Touch"
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.trackpad, role = Role.Switch) {
                 dispatch(ViewerCommand.Trackpad)
-            }.semantics { stateDescription = if (state.trackpad) "Trackpad" else "Touch" },
+            }.semantics { stateDescription = mode },
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(ViewerCommand.Trackpad.icon), null)
-                Text(ViewerCommand.Trackpad.label, Modifier.weight(1f).padding(start = 16.dp))
+                Column(Modifier.weight(1f).padding(start = 16.dp, top = 6.dp, bottom = 6.dp)) {
+                    Text(ViewerCommand.Trackpad.label, style = MaterialTheme.typography.bodyLarge)
+                    Text(mode, Modifier.clearAndSetSemantics {}, color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelLarge)
+                }
                 Switch(state.trackpad, onCheckedChange = null)
             }
             if (state.workspace) {
+                N2tHairline(Modifier.padding(vertical = 8.dp))
                 command(ViewerCommand.NewTerminal, writable)
-                MenuAction("Sessions", R.drawable.ic_tabs, state.ready) { show(Panel.Sessions) }
+                command(ViewerCommand.Overview, state.ready)
+                command(ViewerCommand.Tree, state.ready)
             }
-            command(ViewerCommand.Disconnect)
             MenuAction("More", R.drawable.ic_more) { show(Panel.More) }
+            N2tHairline(Modifier.padding(vertical = 8.dp))
+            command(ViewerCommand.Disconnect)
         } else {
             if (state.workspace) {
                 command(ViewerCommand.Hub, state.ready)
@@ -286,9 +290,9 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
                 command(ViewerCommand.Next, state.canSwitch)
                 MenuAction("New terminal in folder", R.drawable.ic_folder, writable) { show(Panel.Folders) }
                 MenuAction("Quick create", R.drawable.ic_add, state.ready) { show(Panel.CreateFromMore) }
-                HorizontalDivider()
+                N2tHairline(Modifier.padding(vertical = 8.dp))
             }
-            Text("Scale", style = MaterialTheme.typography.labelLarge)
+            N2tEyebrow("Scale")
             Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                 for (scale in ScalePreset.entries) {
                     FilterChip(scale == state.scale, { dispatch(ViewerAction.Scale(scale)) }, {
@@ -299,7 +303,7 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
             command(ViewerCommand.ResetZoom)
             command(ViewerCommand.Report)
             state.active?.let { row ->
-                HorizontalDivider()
+                N2tHairline(Modifier.padding(vertical = 8.dp))
                 for (action in row.actions) {
                     if (action == RowAction.Open || action == RowAction.Spectate) continue
                     MenuAction(action.label, action.icon, destructive = action == RowAction.Stop) {
@@ -403,6 +407,10 @@ private val gestures = mapOf(
     ViewerHandleAction.NEW_TAB to "Quick create"
 )
 
+private val controlBacking = Modifier
+    .background(Color(0xE611151E), CircleShape)
+    .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+
 @Composable
 private fun RowScope.ViewerControls(state: ViewerChromeState, focused: Boolean, motion: Boolean, imeVisible: Boolean,
                                     invoke: (ViewerHandleAction) -> Unit, showKeyboard: () -> Unit) {
@@ -429,15 +437,6 @@ private fun RowScope.ViewerControls(state: ViewerChromeState, focused: Boolean, 
         armed = null
     }
     BackHandler(drag != null) { release() }
-    var dim by remember { mutableStateOf(false) }
-    LaunchedEffect(drag != null, focused, state.active?.key) {
-        dim = false
-        if (drag == null) {
-            delay(2000L)
-            dim = true
-        }
-    }
-    val opacity by animateFloatAsState(if (dim) .62f else 1f, label = "Pill opacity")
     val scale by animateFloatAsState(if (!motion || armed == null) 1f else 1.06f,
         spring(dampingRatio = 1f, stiffness = 700f), label = "Pill scale")
     // Follow the finger directly. Start one return spring at the last displayed position.
@@ -498,18 +497,15 @@ private fun RowScope.ViewerControls(state: ViewerChromeState, focused: Boolean, 
                     }
                 }
             }, contentAlignment = Alignment.Center) {
-            Surface(Modifier.graphicsLayer {
+            Text(actions[armed] ?: "Controls", Modifier.graphicsLayer {
                 val preview = previewOffset()
                 translationX = preview.x
                 translationY = preview.y
-                alpha = opacity
                 scaleX = scale
                 scaleY = scale
-            }, shape = CircleShape,
-                color = MaterialTheme.colorScheme.secondaryContainer) {
-                Text(actions[armed] ?: "Controls", Modifier.padding(horizontal = 22.dp, vertical = 7.dp),
-                    style = MaterialTheme.typography.labelLarge)
-            }
+            }.then(controlBacking).padding(horizontal = 22.dp, vertical = 7.dp),
+                color = if (armed == null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.labelLarge)
         }
     }
     if (!imeVisible) {
@@ -517,7 +513,8 @@ private fun RowScope.ViewerControls(state: ViewerChromeState, focused: Boolean, 
         IconButton(onClick = { if (enabled) showKeyboard() }, enabled = enabled,
             modifier = Modifier.size(48.dp).graphicsLayer {
                 alpha = 1f - .9f * (previewOffset().getDistance() / 24.dp.toPx()).coerceAtMost(1f)
-            }, colors = IconButtonDefaults.filledTonalIconButtonColors()) {
+            }.then(controlBacking), colors = IconButtonDefaults.iconButtonColors(
+                contentColor = MaterialTheme.colorScheme.onSurface)) {
             Icon(painterResource(R.drawable.ic_keyboard), "Show keyboard")
         }
     }

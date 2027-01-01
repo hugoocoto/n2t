@@ -19,7 +19,8 @@ internal sealed interface PairUri {
     }
 
     data class Ssh(val host: String, val port: Int, val user: String, val hostKey: String,
-                   val enrollment: Enrollment? = null, val altHost: String? = null) : PairUri {
+                   val enrollment: Enrollment? = null, val altHost: String? = null,
+                   val irohId: String? = null) : PairUri {
         override fun toString() = "Ssh(redacted)"
     }
 
@@ -28,6 +29,8 @@ internal sealed interface PairUri {
         private val encoded = Regex("(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})++")
         private val hex = Regex("[0-9a-fA-F]{64}")
         private val fingerprint = Regex("SHA256:[A-Za-z0-9+/]{43}")
+        // The last z-base-32 digit carries one bit and four zero padding bits.
+        val irohId = Regex("[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]")
         private val label = Regex("(?!-)[A-Za-z0-9_-]{1,63}(?<!-)")
         private val dottedQuad = Regex("[0-9]+(?:\\.[0-9]+){3}")
         private val hextet = Regex("[0-9A-Fa-f]{1,4}")
@@ -35,8 +38,8 @@ internal sealed interface PairUri {
 
         fun parse(input: String): PairUri {
             require(input.length <= 2048 && input.startsWith(PREFIX))
-            val fields = input.substring(PREFIX.length).split('&', limit = 10)
-            require(fields.size in 6..9)
+            val fields = input.substring(PREFIX.length).split('&', limit = 11)
+            require(fields.size in 6..10)
             val params = fields.associate {
                 val separator = it.indexOf('=')
                 require(separator > 0)
@@ -63,17 +66,20 @@ internal sealed interface PairUri {
                 }
                 "ssh" -> {
                     val version = field("v")
-                    require(version == "1" || version == "2")
+                    require(version == "1" || version == "2" || version == "3")
+                    val iroh = params["iroh"]
+                    require((iroh != null) == (version == "3"))
+                    if (iroh != null) require(irohId.matches(iroh))
                     val alt = params["alt"]
-                    if (alt != null) require(version == "2" && validAlternate(host, alt))
+                    if (alt != null) require(version != "1" && validAlternate(host, alt))
                     val user = field("user")
                     val hostKey = field("hostkey")
                     require(user.length <= 255 && !user.startsWith('-') && fingerprint.matches(hostKey))
-                    val base = if (alt == null) 6 else 7
+                    val base = 6 + listOfNotNull(alt, iroh).size
                     require(params.size == base || params.size == base + 2)
                     val enrollment = if (params.size == base) null
                         else Enrollment(port("enroll_port"), field("enroll_token"))
-                    Ssh(host, number, user, hostKey, enrollment, alt)
+                    Ssh(host, number, user, hostKey, enrollment, alt, iroh)
                 }
                 else -> throw IllegalArgumentException("Invalid pairing transport")
             }

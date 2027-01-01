@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        IrohBridge.setContext(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 29)
             getSystemService(ContentCaptureManager::class.java)?.setContentCaptureEnabled(false)
@@ -250,8 +251,9 @@ class MainActivity : ComponentActivity() {
             ?: ScalePreset.defaultFor(resources.displayMetrics.density)
     }
 
-    private fun confirm(message: String, button: String, destructive: Boolean = false, accept: () -> Unit) {
-        showSheet("Confirm") {
+    private fun confirm(title: String, message: String, button: String, destructive: Boolean = false,
+                        accept: () -> Unit) {
+        showSheet(title) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             content(ui.label(message))
             action(button, if (destructive) R.drawable.ic_stop else R.drawable.ic_lock,
@@ -293,7 +295,8 @@ class MainActivity : ComponentActivity() {
                 MenuAction("Reload", R.drawable.ic_refresh) { loadHosts() }
                 MenuAction("Report a problem", R.drawable.ic_report) { reporting = true }
                 MenuAction("Erase and re-enroll", R.drawable.ic_stop, destructive = true) {
-                    confirm("Erase all saved hosts, pins and PSKs from this device?", "Erase", destructive = true) {
+                    confirm("Erase all hosts?", "This removes all saved hosts, pins and PSKs from this device.",
+                        "Erase", destructive = true) {
                         accessProfiles("Erasing hosts…", { storage.reset(); emptyList() }) {
                             pendingScan = null
                             hostsLoaded = true
@@ -342,14 +345,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private val scanResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val data = result.data ?: return@registerForActivityResult
-        val denied = data.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false)
-        if (!denied && (result.resultCode != RESULT_OK ||
-                data.getStringExtra(Intents.Scan.RESULT_FORMAT) != ScanOptions.QR_CODE)) return@registerForActivityResult
-        val uri = data.getStringExtra(Intents.Scan.RESULT).orEmpty()
-        val scan = {
-            if (denied) pasteQr("Camera permission denied. You can paste the pairing URI instead.")
-            else reviewQr(uri)
+        val data = result.data
+        val scan: () -> Unit = when {
+            result.resultCode == PairCaptureActivity.RESULT_PASTE_URI -> ({ pasteQr() })
+            data?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true ->
+                ({ pasteQr("Camera permission denied. You can paste the pairing URI instead.") })
+            result.resultCode == RESULT_OK && data?.getStringExtra(Intents.Scan.RESULT_FORMAT) == ScanOptions.QR_CODE ->
+                ({ reviewQr(data.getStringExtra(Intents.Scan.RESULT).orEmpty()) })
+            else -> return@registerForActivityResult
         }
         // A recreated activity can receive the result before the encrypted profiles load.
         if (hostsLoaded) scan() else pendingScan = scan
@@ -411,7 +414,8 @@ class MainActivity : ComponentActivity() {
             pair = PairUri.parse(input)
             when (pair) {
                 is PairUri.Tcp -> HostProfile(pair.host, pair.host, pair.port, pair.pin, pair.psk)
-                is PairUri.Ssh -> HostProfile(pair.host, pair.host, pair.port, "", "", pair.user, pair.hostKey, pair.altHost)
+                is PairUri.Ssh -> HostProfile(pair.host, pair.host, pair.port, "", "", pair.user, pair.hostKey,
+                    pair.altHost, pair.irohId)
             }
         } catch (_: IllegalArgumentException) {
             pasteQr("Invalid or unsupported pairing QR. Nothing saved.")
@@ -425,7 +429,8 @@ class MainActivity : ComponentActivity() {
                     when {
                         ssh != null -> editor.reviewSsh(profile, saved, ssh)
                         saved == null -> editor.verifyAndSave(profile, null)
-                        else -> confirm("Replace the saved credentials for ${saved.name}?", "Replace") {
+                        else -> confirm("Replace credentials for ${saved.name}?",
+                            "This replaces the saved TCP pin and PSK on this device.", "Replace") {
                             editor.verifyAndSave(profile, saved)
                         }
                     }
@@ -435,7 +440,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deleteHost(saved: HostProfile) {
-        confirm("Delete this host and its credentials from this device?", "Delete", destructive = true) {
+        val endpoint = saved.cardEndpoint(profiles)
+        val detail = endpoint?.let { "$it\n\n" }.orEmpty()
+        confirm("Delete ${saved.name}?", detail + "This removes the host and its credentials from this device.",
+            "Delete", destructive = true) {
             val recent = profiles.getOrNull(lastUsed)
             saveHosts(profiles.filterNot { it === saved }) {
                 lastUsed = profiles.indexOfFirst { it === recent }
@@ -465,8 +473,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         val savedLabel = previous?.let { "Saved fingerprint\n$it\n\n" }.orEmpty()
-        confirm("${profile.addresses()}\nSSH user · ${profile.sshUser}\n\n" +
-            savedLabel + "Trust this SSH host key?\n$fingerprint\n\nVerify it through a trusted channel first.",
+        confirm("Trust this SSH host key?", "${profile.addresses()}\nSSH user · ${profile.sshUser}\n\n" +
+            savedLabel + "Fingerprint\n$fingerprint\n\nVerify it through a trusted channel first.",
             if (previous != null) "Replace pin" else "Trust and verify") {
             verifyAndSave(profile, saved, pair)
         }
@@ -484,7 +492,7 @@ class MainActivity : ComponentActivity() {
         status = if (enrollment == null) "Checking secure connection…" else "Pairing and verifying SSH login…"
         if (profile.sshUser != null) {
             val setup = SshTransport.Setup()
-            val client = enrollment?.let { EnrollClient(profile.host, it, profile.altHost) }
+            val client = enrollment?.let { EnrollClient(profile.host, it, profile.altHost, profile.irohId) }
             val cancel = {
                 setup.close()
                 runCatching { client?.close() }
@@ -501,7 +509,7 @@ class MainActivity : ComponentActivity() {
                         return@runOnUiThread
                     cancelDiscovery = null
                     result.onSuccess {
-                        val verified = saved?.takeIf { pair != null && profile.keepsSavedRoutes(it) } ?: profile
+                        val verified = if (pair != null && saved != null) profile.mergeScan(saved) else profile
                         saveProfile(verified, saved) {
                             if (enrollment != null) openWorkspace(verified, ::showHosts) else showHosts()
                         }
@@ -579,7 +587,7 @@ class MainActivity : ComponentActivity() {
     private fun openWorkspace(profile: HostProfile, onFinished: (String) -> Unit) {
         showViewer(profile, null) { result ->
             val message = when (result) {
-                "Disconnected" -> "Workspace disconnected."
+                "" -> return@showViewer onFinished(result)
                 "Connection lost" -> "Workspace connection lost."
                 "SSH host key does not match the saved fingerprint." -> result
                 else -> "Workspace connection failed. Check the SSH host, fingerprint, authorized key and n2t desktop-stdio --headless."
@@ -639,7 +647,7 @@ class MainActivity : ComponentActivity() {
                 FullScreenDialog(::dismissWorkspace) {
                     WorkspaceScreen(page, rows, send, groups = state.groups,
                         canCreate = state.ready && !state.readOnly, folders = state.folders,
-                        thumbnails = connection.thumbnails)
+                        thumbnails = connection.thumbnails, hostName = profile.name)
                 }
             }
         }
@@ -876,7 +884,7 @@ class MainActivity : ComponentActivity() {
             if (viewer !== this) return
             viewer = null
             stop()
-            onFinished(terminalError ?: "Disconnected")
+            onFinished(terminalError.orEmpty())
         }
     }
 

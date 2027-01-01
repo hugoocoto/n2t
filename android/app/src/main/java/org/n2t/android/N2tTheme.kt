@@ -33,18 +33,65 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.ToggleButton
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.graphics.PathParser
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
 import kotlin.math.roundToInt
+
+private val N2tTypography = Typography(
+    headlineLarge = TextStyle(fontSize = 32.sp, lineHeight = 40.sp,
+        fontWeight = FontWeight.SemiBold, letterSpacing = (-0.8).sp),
+    headlineMedium = TextStyle(fontSize = 28.sp, lineHeight = 36.sp,
+        fontWeight = FontWeight.SemiBold, letterSpacing = (-0.6).sp),
+    headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp,
+        fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp),
+    titleLarge = TextStyle(fontSize = 20.sp, lineHeight = 26.sp,
+        fontWeight = FontWeight.SemiBold, letterSpacing = (-0.4).sp),
+    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 22.sp,
+        fontWeight = FontWeight.Medium, letterSpacing = (-0.2).sp),
+    titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 20.sp,
+        fontWeight = FontWeight.Medium, letterSpacing = (-0.1).sp),
+    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
+    bodyMedium = TextStyle(fontSize = 15.sp, lineHeight = 22.sp),
+    bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium),
+    labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
+    labelSmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
+        fontFamily = FontFamily.Monospace, letterSpacing = 1.sp)
+)
+
+private val N2tShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp)
+)
 
 @Composable
 internal fun DarkMirrorTheme(content: @Composable () -> Unit) {
@@ -73,7 +120,27 @@ internal fun DarkMirrorTheme(content: @Composable () -> Unit) {
             )
         }
     }
-    MaterialTheme(colorScheme = colors, content = content)
+    MaterialTheme(colorScheme = colors, typography = N2tTypography, shapes = N2tShapes, content = content)
+}
+
+@Composable
+internal fun N2tHairline(modifier: Modifier = Modifier) {
+    HorizontalDivider(modifier, thickness = 0.5.dp, color = colorResource(R.color.n2t_border))
+}
+
+@Composable
+internal fun N2tHorizonRule(modifier: Modifier = Modifier) {
+    val sand = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f)
+    val rose = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+    Spacer(modifier.fillMaxWidth().height(1.dp).background(Brush.horizontalGradient(
+        0f to ComposeColor.Transparent, 0.32f to sand, 0.5f to rose, 0.68f to sand, 1f to ComposeColor.Transparent
+    )))
+}
+
+@Composable
+internal fun N2tEyebrow(text: String, modifier: Modifier = Modifier) {
+    Text(text.uppercase(), modifier.semantics { heading() }, color = colorResource(R.color.n2t_muted),
+        style = MaterialTheme.typography.labelSmall)
 }
 
 internal fun View.onTap(action: () -> Unit) {
@@ -176,7 +243,6 @@ internal class N2tTheme(private val context: Context) {
         Role.SECONDARY -> strong
         Role.DESTRUCTIVE -> destructive
     }, button: Button = Button(context)): Button {
-        val inset = if (compact) dp(6) else 0
         val radius = if (compact) 24 else 12
         val face = when (role) {
             Role.PRIMARY -> interactive(rose, rose, 24)
@@ -184,7 +250,12 @@ internal class N2tTheme(private val context: Context) {
             Role.SECONDARY -> interactive(surface, borderStrong, radius)
             Role.DESTRUCTIVE -> interactive(destructiveSurface, destructiveSurface, radius)
         }
-        return button.apply {
+        return button.styled(value, compact, color, face)
+    }
+
+    private fun Button.styled(value: String, compact: Boolean, color: Int, face: StateListDrawable) =
+        apply {
+            val inset = if (compact) dp(6) else 0
             text = value
             isAllCaps = false
             textSize = if (compact) LABEL else BODY
@@ -202,13 +273,20 @@ internal class N2tTheme(private val context: Context) {
             val pad = dp(if (compact) 8 else 16)
             setPadding(pad, dp(8), pad, dp(8))
         }
-    }
 
-    fun actionRow(title: String, icon: Int, role: Role = Role.SECONDARY) =
-        button(title, role).apply {
+    fun actionRow(title: String, icon: Int, role: Role = Role.SECONDARY) = actionRow(title, icon, when (role) {
+        Role.PRIMARY, Role.TONAL -> rose
+        Role.SECONDARY -> strong
+        Role.DESTRUCTIVE -> destructive
+    })
+
+    private fun actionRow(title: String, icon: Int, color: Int) =
+        Button(context).styled(title, false, color, interactive(Color.TRANSPARENT, Color.TRANSPARENT, 0)).apply {
             minHeight = dp(56)
             minimumHeight = dp(56)
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            letterSpacing = 0f
+            setPadding(0, dp(8), 0, dp(8))
             setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
             compoundDrawableTintList = textColors
             compoundDrawablePadding = dp(16)
@@ -258,7 +336,11 @@ internal class N2tTheme(private val context: Context) {
     inner class Sheet(title: String) : Dialog(context, android.R.style.Theme_Material_Dialog_NoActionBar) {
         private fun column() = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            spaceChildren(this)
+            dividerDrawable = GradientDrawable().apply {
+                setColor(border)
+                setSize(dp(1), dp(1))
+            }
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
         }
 
         private var rows = column()
@@ -280,7 +362,7 @@ internal class N2tTheme(private val context: Context) {
             }
             panel.apply {
                 orientation = LinearLayout.VERTICAL
-                background = box(raised, borderStrong, 24)
+                background = box(raised, Color.TRANSPARENT, 20)
                 setPadding(dp(16), dp(8), dp(16), dp(16))
                 // Keep taps between rows from reaching the dismissible margin.
                 isClickable = true
@@ -295,6 +377,7 @@ internal class N2tTheme(private val context: Context) {
                         ellipsize = TextUtils.TruncateAt.END
                     }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(barIcon(R.drawable.ic_close, "Close") { cancel() }.apply {
+                        background = interactive(Color.TRANSPARENT, Color.TRANSPARENT, 24)
                         isFocusable = true
                     })
                 }, MATCH_PARENT, WRAP_CONTENT)
@@ -337,9 +420,7 @@ internal class N2tTheme(private val context: Context) {
         }
 
         fun item(title: String, color: Int = text, close: Boolean = true, click: () -> Unit) {
-            addAction(button(title, color = color).apply {
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            }, close, click)
+            addAction(actionRow(title, 0, color = color), close, click)
         }
 
         fun action(title: String, icon: Int, role: Role = Role.SECONDARY, close: Boolean = true,

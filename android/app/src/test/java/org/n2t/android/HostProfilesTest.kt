@@ -57,12 +57,34 @@ class HostProfilesTest {
         assertEquals(listOf(dual, conflict), listOf(ssh, conflict).replacing(ssh, dual))
     }
 
+    @Test fun scansMergeP2pAndTcpRoutesIndependentlyOnlyWithMatchingIdentity() {
+        val saved = ssh.copy(altHost = "tail", irohId = "y".repeat(52))
+        val updated = saved.copy(irohId = "b".repeat(51) + "o")
+        assertEquals(saved, ssh.mergeScan(saved))
+        assertEquals(saved, ssh.copy(host = "tail").mergeScan(saved))
+        assertEquals(saved.copy(altHost = "new"), ssh.copy(altHost = "new").mergeScan(saved))
+        assertEquals(updated, updated.copy(altHost = null).mergeScan(saved))
+        assertEquals(saved, saved.copy(altHost = null).mergeScan(saved.copy(irohId = null)))
+        val moved = saved.copy(host = "new", altHost = null)
+        assertTrue(moved.sameEndpoint(saved))
+        assertEquals(moved, moved.mergeScan(saved))
+        for (other in listOf(ssh.copy(sshUser = "bob"), ssh.copy(port = 2222), ssh.copy(host = "elsewhere"),
+                ssh.copy(sshHostKey = "SHA256:" + "B".repeat(43)))) {
+            assertEquals(other, other.mergeScan(saved))
+        }
+        assertEquals(listOf(ssh), listOf(saved).replacing(saved, ssh))
+    }
+
     @Test fun encryptedJsonRoundTrip() {
-        val profiles = listOf(profile, ssh.copy(altHost = "100.64.1.2"), profile.copy(name = "Laptop", host = "::1", port = 65535))
+        val id = "b".repeat(51) + "o"
+        val profiles = listOf(profile, ssh.copy(altHost = "100.64.1.2", irohId = id),
+            profile.copy(name = "Laptop", host = "::1", port = 65535))
         val bytes = HostProfiles.encrypt(profiles, key)
         assertEquals(profiles, HostProfiles.decrypt(bytes, key))
         assertEquals(emptyList<HostProfile>(), HostProfiles.decrypt(HostProfiles.encrypt(emptyList(), key), key))
         assertFalse(bytes.contentEquals(HostProfiles.encrypt(profiles, key)))
+        assertFalse(bytes.decodeToString().contains(id))
+        assertFalse(profiles[1].toString().contains(id))
         for (value in listOf(profile.name, profile.host, profile.pin, profile.psk)) {
             assertFalse(bytes.decodeToString().contains(value))
             assertFalse(profile.toString().contains(value))
@@ -94,5 +116,7 @@ class HostProfilesTest {
         assertThrows(IllegalArgumentException::class.java) { profile.copy(altHost = "other") }
         assertThrows(IllegalArgumentException::class.java) { ssh.copy(altHost = "DESK.local") }
         assertThrows(IllegalArgumentException::class.java) { ssh.copy(altHost = "bad/host") }
+        assertThrows(IllegalArgumentException::class.java) { profile.copy(irohId = "y".repeat(52)) }
+        assertThrows(IllegalArgumentException::class.java) { ssh.copy(irohId = "b".repeat(52)) }
     }
 }

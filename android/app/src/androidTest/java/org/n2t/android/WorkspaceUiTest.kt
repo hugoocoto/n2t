@@ -1,6 +1,7 @@
 package org.n2t.android
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -19,6 +20,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -147,6 +150,68 @@ class WorkspaceUiTest {
                 WorkspaceScreen(page, listOf(editor, shell), { actions.add(it) })
             }
         }
+    }
+
+    @Test fun hubShowsContextAndDispatchesDestinationsWithWriteAccessGated() {
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(WorkspacePage.Hub, listOf(editor.copy(active = true)), { actions.add(it) },
+                    canCreate = false, hostName = "Studio")
+            }
+        }
+        compose.onNodeWithText("Studio").assertIsDisplayed()
+        compose.onNodeWithText("Editor").assertIsDisplayed()
+        compose.onNodeWithText("New terminal").assertIsNotEnabled()
+        for (label in listOf("Overview", "Session tree", "Tabs", "Return to Editor")) {
+            compose.onNodeWithText(label).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf(ViewerCommand.Overview, ViewerCommand.Tree, ViewerCommand.Tabs,
+                WorkspaceAction.Dismiss), actions)
+        }
+    }
+
+    @Test fun overviewKeepsThePreviewAtSixteenByNineWhenTheThumbnailArrives() {
+        val key = MobileKey(1, "a".repeat(32))
+        val cache = OverviewThumbnails<Bitmap>()
+        val row = editor.copy(key = key.rowKey, title = "sh")
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(WorkspacePage.Overview, listOf(row), {}, thumbnails = cache)
+            }
+        }
+        val card = compose.onNodeWithText(row.title)
+        val overflow = compose.onNodeWithContentDescription("Actions for sh")
+        val before = card.getUnclippedBoundsInRoot()
+        val previewHeight = overflow.getUnclippedBoundsInRoot().top - before.top
+        assertEquals(before.width.value * 9f / 16f, previewHeight.value, 1f)
+        compose.runOnIdle {
+            val stamp = DesktopStamp(1, 1)
+            val state = MobileState(1, key, stamp.epoch, emptyList(), emptyList())
+            cache.request(state, stamp)
+            cache.capture(state, stamp, { stamp }) { Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888) }
+        }
+        assertEquals(before, card.getUnclippedBoundsInRoot())
+        overflow.assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithText("Move to local group").assertIsDisplayed()
+    }
+
+    @Test fun sessionBadgesShowOnlyWorkingAttentionAndError() {
+        val activity = mutableStateOf(0L)
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(WorkspacePage.Tree, listOf(editor.copy(activity = activity.value)), {})
+            }
+        }
+        compose.onNodeWithText("Idle").assertDoesNotExist()
+        for ((value, label) in listOf(1L to "Working", 2L to "Attention", 4L to "Error")) {
+            compose.runOnIdle { activity.value = value }
+            compose.onNodeWithText(label).assertIsDisplayed()
+        }
+        compose.runOnIdle { activity.value = 3L }
+        compose.onNodeWithText("Done").assertDoesNotExist()
+        compose.runOnIdle { activity.value = 99L }
+        compose.onNodeWithText("Unknown").assertDoesNotExist()
     }
 
     @Test fun overviewCardOpensTheSelectedSession() {

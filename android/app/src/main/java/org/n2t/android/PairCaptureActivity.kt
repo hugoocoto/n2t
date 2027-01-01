@@ -1,5 +1,6 @@
 package org.n2t.android
 
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
@@ -19,6 +20,10 @@ import com.journeyapps.barcodescanner.CaptureActivity
 import com.journeyapps.barcodescanner.DecoratedBarcodeView
 
 class PairCaptureActivity : CaptureActivity() {
+    companion object {
+        const val RESULT_PASTE_URI = Activity.RESULT_FIRST_USER
+    }
+
     override fun onCreate(state: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         super.onCreate(state)
@@ -39,12 +44,12 @@ class PairCaptureActivity : CaptureActivity() {
         }
         val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
-            ui.spaceChildren(this)
+            setPadding(ui.dp(8), ui.dp(4), ui.dp(8), ui.dp(4))
         }
         screen.addView(header, MATCH_PARENT, WRAP_CONTENT)
         layoutInflater.inflate(ZxingR.layout.zxing_capture, screen)
         val scanner = screen.findViewById<DecoratedBarcodeView>(ZxingR.id.zxing_barcode_scanner)
+        scanner.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
         scanner.statusView.visibility = View.GONE
         scanner.viewFinder.setLaserVisibility(false)
         scanner.viewFinder.setMaskColor(ColorUtils.setAlphaComponent(ui.bg, 160))
@@ -54,9 +59,11 @@ class PairCaptureActivity : CaptureActivity() {
             scanner.barcodeView.framingRect?.let { frame.bounds = it }
         }
 
+        val target = ui.dp(48)
         header.addView(ui.barIcon(R.drawable.ic_close, "Close") { finish() }.apply {
+            background = ui.interactive(Color.TRANSPARENT, Color.TRANSPARENT, 24)
             isFocusable = true
-        })
+        }, target, target)
         header.addView(ui.label("Scan pairing QR", 17f, ui.strong, bold = true).apply {
             gravity = Gravity.CENTER
             isAccessibilityHeading = true
@@ -67,6 +74,7 @@ class PairCaptureActivity : CaptureActivity() {
                 textOn = ""
                 textOff = ""
                 ui.button("", compact = true, button = this)
+                background = ui.interactive(Color.TRANSPARENT, Color.TRANSPARENT, 24)
                 foreground = getDrawable(R.drawable.ic_torch)
                 foregroundGravity = Gravity.CENTER
                 foregroundTintList = textColors
@@ -78,12 +86,22 @@ class PairCaptureActivity : CaptureActivity() {
                 }
                 onTap { if (isChecked) scanner.setTorchOn() else scanner.setTorchOff() }
             }
-            header.addView(torch, ui.dp(48), ui.dp(48))
+            header.addView(torch, target, target)
             scanner.setTorchListener(object : DecoratedBarcodeView.TorchListener {
                 override fun onTorchOn() { torch.isChecked = true }
                 override fun onTorchOff() { torch.isChecked = false }
             })
-        }
+        } else header.addView(View(this), target, target)
+
+        screen.addView(ui.button("Paste URI", N2tTheme.Role.TONAL).apply {
+            onTap {
+                setResult(RESULT_PASTE_URI)
+                finish()
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            val margin = ui.dp(16)
+            setMargins(margin, margin, margin, margin)
+        })
         setContentView(screen)
         return scanner
     }

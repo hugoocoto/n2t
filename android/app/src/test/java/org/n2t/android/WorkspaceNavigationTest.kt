@@ -5,6 +5,16 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class WorkspaceNavigationTest {
+    @Test fun sessionDetailsHideIdsAndOnlyCountMultipleViewers() {
+        val key = MobileKey(42, "a".repeat(32))
+        val session = MobileSession(key, "Editor", "vim", true, 1, 1, 0)
+        fun row(viewers: Long) = session.copy(viewers = viewers).workspaceRow(null, "", active = true, readOnly = true)
+        assertEquals("vim · Persistent · Read only", row(0).detail)
+        assertEquals("vim · Persistent · Read only", row(1).detail)
+        assertEquals("vim · Persistent · Read only · 2 viewing", row(2).detail)
+        assertEquals("", session.copy(program = "", persistent = false).workspaceRow(null, "", false, false).detail)
+    }
+
     @Test fun previousStopsAtFirstAndNextMovesOneTabAtATime() {
         assertNull(workspaceStep(0, 3, -1))
         assertEquals(0, workspaceStep(1, 3, -1))

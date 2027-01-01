@@ -6,24 +6,36 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-internal class EnrollClient(private val host: String, private val enrollment: PairUri.Enrollment,
-                            private val altHost: String? = null) : Closeable {
-    private val primary = Socket()
-    private val alternate = altHost?.let { Socket() }
+internal class EnrollClient(host: String, private val enrollment: PairUri.Enrollment,
+                            altHost: String? = null, private val irohId: String? = null,
+                            dial: IrohDial = IrohBridge.Companion::startDial) : Closeable {
+    private val tcp = listOfNotNull(host, altHost).map { it to Socket() }
+    private val bridge = irohId?.let { IrohBridge(dial) }
+    @Volatile private var closed = false
+
+    private fun connect(): Socket {
+        for ((index, route) in tcp.withIndex()) {
+            if (closed) throw IOException("Enrollment cancelled.")
+            val (host, socket) = route
+            try {
+                socket.connect(InetSocketAddress(host, enrollment.port), 5_000)
+                return socket
+            } catch (failure: IOException) {
+                if (closed || (index == tcp.lastIndex && bridge == null)) throw failure
+                socket.close()
+            }
+        }
+        val selector = MessageDigest.getInstance("SHA-256")
+            .digest("n2t-iroh-enroll:${enrollment.token}".toByteArray(Charsets.US_ASCII))
+        return checkNotNull(bridge).openSocket(checkNotNull(irohId), "n2t/enroll/1", selector, 5_000).first
+    }
 
     fun enroll(publicKey: String) = use {
-        val socket = try {
-            primary.connect(InetSocketAddress(host, enrollment.port), 5_000)
-            primary
-        } catch (failure: IOException) {
-            if (alternate == null || alternate.isClosed) throw failure
-            primary.close()
-            alternate.connect(InetSocketAddress(altHost, enrollment.port), 5_000)
-            alternate
-        }
+        val socket = connect()
         socket.soTimeout = 5_000
         handshake(publicKey, DataInputStream(socket.getInputStream()), socket.getOutputStream())
     }
@@ -50,6 +62,8 @@ internal class EnrollClient(private val host: String, private val enrollment: Pa
     }
 
     override fun close() {
-        try { primary.close() } finally { alternate?.close() }
+        closed = true
+        tcp.forEach { (_, socket) -> runCatching { socket.close() } }
+        bridge?.close()
     }
 }

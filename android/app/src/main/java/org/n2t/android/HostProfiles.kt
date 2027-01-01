@@ -22,14 +22,16 @@ internal data class HostProfile(
     val psk: String,
     val sshUser: String? = null,
     val sshHostKey: String? = null,
-    val altHost: String? = null
+    val altHost: String? = null,
+    val irohId: String? = null
 ) {
     init {
         require(validName(name) && validHost(host) && port in 1..65535)
         if (sshUser == null) {
-            require(sshHostKey == null && altHost == null && hex.matches(pin) && hex.matches(psk))
+            require(sshHostKey == null && altHost == null && irohId == null && hex.matches(pin) && hex.matches(psk))
         } else {
             require(altHost == null || PairUri.validAlternate(host, altHost))
+            require(irohId == null || PairUri.irohId.matches(irohId))
             require(pin.isEmpty() && psk.isEmpty())
             require(validHost(sshUser) && !sshUser.startsWith('-'))
             require(sshHostKey != null && fingerprint.matches(sshHostKey))
@@ -37,13 +39,20 @@ internal data class HostProfile(
     }
 
     fun sameEndpoint(other: HostProfile) = port == other.port && sshUser == other.sshUser &&
-        (hasHost(other.host) || (other.altHost != null && hasHost(other.altHost)))
+        (hasHost(other.host) || (other.altHost != null && hasHost(other.altHost)) ||
+            (irohId != null && irohId == other.irohId))
 
     private fun hasHost(address: String) = sameHost(host, address) || (altHost != null && sameHost(altHost, address))
 
     // A single-address QR can renew access without discarding the other route or changing the workspace key.
     fun keepsSavedRoutes(saved: HostProfile) = altHost == null && saved.altHost != null &&
-        sshHostKey == saved.sshHostKey && sameEndpoint(saved)
+        saved.hasHost(host) && sshHostKey == saved.sshHostKey && sameEndpoint(saved)
+
+    fun mergeScan(saved: HostProfile): HostProfile {
+        if (sshHostKey != saved.sshHostKey || !sameEndpoint(saved)) return this
+        val addresses = if (keepsSavedRoutes(saved)) saved else this
+        return addresses.copy(irohId = irohId ?: saved.irohId)
+    }
 
     override fun toString() = "HostProfile(redacted)"
 
@@ -120,7 +129,8 @@ internal class HostProfiles(directory: File) {
             for (p in profiles) {
                 rows.put(JSONObject().put("name", p.name).put("host", p.host).put("port", p.port)
                     .put("pin", p.pin).put("psk", p.psk)
-                    .put("sshUser", p.sshUser).put("sshHostKey", p.sshHostKey).put("altHost", p.altHost))
+                    .put("sshUser", p.sshUser).put("sshHostKey", p.sshHostKey).put("altHost", p.altHost)
+                    .put("irohId", p.irohId))
             }
             val json = JSONObject().put("version", 1).put("hosts", rows)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -141,7 +151,8 @@ internal class HostProfiles(directory: File) {
                 val row = rows.getJSONObject(i)
                 HostProfile(row.get("name") as String, row.get("host") as String,
                     row.get("port") as Int, row.get("pin") as String, row.get("psk") as String,
-                    row.opt("sshUser") as String?, row.opt("sshHostKey") as String?, row.opt("altHost") as String?)
+                    row.opt("sshUser") as String?, row.opt("sshHostKey") as String?, row.opt("altHost") as String?,
+                    row.opt("irohId") as String?)
             }
         }
     }

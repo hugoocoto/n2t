@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val irohEnabled = providers.gradleProperty("n2tIroh").orNull == "true"
+
 android {
     namespace = "org.n2t.android"
     compileSdk = 36
@@ -25,6 +27,7 @@ android {
             Regex("#define N2T_VERSION_$it ([0-9]+)").find(header)!!.groupValues[1]
         }
         buildConfigField("String", "NATIVE_PROTOCOL", "\"$protocol\"")
+        buildConfigField("boolean", "IROH_ENABLED", irohEnabled.toString())
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -46,6 +49,35 @@ android {
             }
         }
     }
+}
+
+if (irohEnabled) {
+    for (buildType in listOf("debug", "release")) {
+        android.sourceSets.getByName(buildType).manifest.srcFile("src/iroh/AndroidManifest.xml")
+    }
+    val target = "aarch64-linux-android"
+    val targetDir = layout.buildDirectory.dir("iroh/target")
+    val jniLibs = layout.buildDirectory.dir("generated/iroh/jniLibs")
+    val ndk = androidComponents.sdkComponents.ndkDirectory
+    val buildIroh = tasks.register<Exec>("buildIroh") {
+        val bin = ndk.get().dir("toolchains/llvm/prebuilt/linux-x86_64/bin")
+        val clang = bin.file("${target}28-clang").asFile.absolutePath
+        environment("CC_aarch64_linux_android", clang)
+        environment("CXX_aarch64_linux_android", "$clang++")
+        environment("AR_aarch64_linux_android", bin.file("llvm-ar").asFile.absolutePath)
+        environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
+        environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
+        workingDir(rootProject.file("../iroh"))
+        commandLine("cargo", "build", "--release", "--package", "n2t-iroh-android",
+            "--target", target, "--target-dir", targetDir.get().asFile)
+    }
+    val stageIroh = tasks.register<Sync>("stageIroh") {
+        dependsOn(buildIroh)
+        from(targetDir.map { it.file("$target/release/libn2t_iroh.so") }) { into("arm64-v8a") }
+        into(jniLibs)
+    }
+    android.sourceSets.getByName("main").jniLibs.directories.add(jniLibs.get().asFile.absolutePath)
+    tasks.named("preBuild") { dependsOn(stageIroh) }
 }
 
 dependencies {

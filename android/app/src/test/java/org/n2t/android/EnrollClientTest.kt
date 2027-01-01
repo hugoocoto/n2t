@@ -6,6 +6,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress
@@ -63,13 +64,46 @@ class EnrollClientTest {
 }
 
 class EnrollLoopbackTest {
+    private val id = "b".repeat(51) + "o"
+
+    @Test fun irohRunsOnlyAfterBothTcpConnectionsFailAndSendsRawSelector() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5_000
+            val enrollment = PairUri.Enrollment(server.localPort, token)
+            var closes = 0
+            val client = EnrollClient("127.0.0.2", enrollment, "127.0.0.3", id) { endpoint, alpn, preface, timeout ->
+                assertEquals(id, endpoint)
+                assertEquals("n2t/enroll/1", alpn)
+                assertTrue(timeout > 0)
+                val expected = "d81296986337bf70dcf3ca737f8a9ad7f193775c2d14d75ee220613a5f655492"
+                assertArrayEquals(expected.hexToByteArray(), preface)
+                server.localPort to Closeable { closes++ }
+            }
+            client.use {
+                val result = FutureTask { client.enroll(publicKey) }
+                thread(isDaemon = true) { result.run() }
+                server.accept().use { peer ->
+                    peer.soTimeout = 5_000
+                    peer.getOutputStream().write("$nonce\n".toByteArray())
+                    val input = DataInputStream(peer.getInputStream())
+                    assertArrayEquals(request, ByteArray(request.size).also(input::readFully))
+                    peer.getOutputStream().write("OK\n".toByteArray())
+                    result.get(2, TimeUnit.SECONDS)
+                }
+            }
+            assertEquals(1, closes)
+        }
+    }
+
     @Test fun aConnectedPrimaryNeverRetriesTheChallengeOrProofOnTheAlternate() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { primary ->
             ServerSocket(primary.localPort, 1, InetAddress.getByName("127.0.0.2")).use { alternate ->
                 primary.soTimeout = 5_000
                 alternate.soTimeout = 200
                 val enrollment = PairUri.Enrollment(primary.localPort, token)
-                EnrollClient("127.0.0.1", enrollment, "127.0.0.2").use { client ->
+                EnrollClient("127.0.0.1", enrollment, "127.0.0.2", id) { _, _, _, _ ->
+                    error("Never retry a rejected enrollment over Iroh")
+                }.use { client ->
                     val result = FutureTask { runCatching { client.enroll(publicKey) } }
                     thread(isDaemon = true) { result.run() }
                     primary.accept().use { peer ->
@@ -88,7 +122,9 @@ class EnrollLoopbackTest {
             server.soTimeout = 5_000
             val enrollment = PairUri.Enrollment(server.localPort, token)
             val host = if (fallback) "127.0.0.2" else "127.0.0.1"
-            EnrollClient(host, enrollment, if (fallback) "127.0.0.1" else null).use { client ->
+            EnrollClient(host, enrollment, if (fallback) "127.0.0.1" else null, id) { _, _, _, _ ->
+                error("Never retry a connected TCP enrollment over Iroh")
+            }.use { client ->
                 val result = FutureTask { runCatching { client.enroll(publicKey) } }
                 thread(isDaemon = true) { result.run() }
                 server.accept().use { peer ->

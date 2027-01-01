@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -18,7 +19,6 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -31,6 +31,7 @@ import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -43,6 +44,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import kotlin.math.roundToInt
 
@@ -73,7 +75,8 @@ internal data class WorkspaceRow(
     val spectator: Boolean = false,
     val open: Boolean = active,
     val pinned: Boolean = false,
-    val activity: Long? = null
+    val activity: Long? = null,
+    val searchTerms: String = ""
 )
 
 private data class WorkspaceSection(val title: String, val local: Boolean = false)
@@ -97,7 +100,8 @@ private fun workspaceSections(rows: List<WorkspaceRow>, groups: List<String>, qu
             row.pinned -> pinnedSessions
             else -> otherSessions
         }
-        if (row.title.contains(query, true) || row.detail.contains(query, true) || section.title.contains(query, true)) {
+        if (row.title.contains(query, true) || row.detail.contains(query, true) ||
+            row.searchTerms.contains(query, true) || section.title.contains(query, true)) {
             sections.getOrPut(section) { mutableListOf() }.add(row)
         }
     }
@@ -142,12 +146,13 @@ internal fun WorkspaceScreen(
     groups: List<String> = emptyList(),
     canCreate: Boolean = true,
     folders: Map<String, String> = emptyMap(),
-    thumbnails: OverviewThumbnails<Bitmap>? = null
+    thumbnails: OverviewThumbnails<Bitmap>? = null,
+    hostName: String = ""
 ) {
     fun dismiss() = onAction(WorkspaceAction.Dismiss)
     BackHandler { dismiss() }
     if (page == WorkspacePage.Hub) {
-        WorkspaceHub(modifier, rows.firstOrNull { it.active }, canCreate, onAction)
+        WorkspaceHub(modifier, hostName, rows.firstOrNull { it.active }, canCreate, onAction)
         return
     }
     var search by remember(page) { mutableStateOf("") }
@@ -163,7 +168,8 @@ internal fun WorkspaceScreen(
         WorkspacePage.Tree -> Modifier.springEntrance(fromBottom = false)
         WorkspacePage.Tabs, WorkspacePage.Hub -> Modifier.pageEntrance()
     }
-    val showNewTerminal = page == WorkspacePage.Overview && canCreate
+    val overview = page == WorkspacePage.Overview
+    val showNewTerminal = overview && canCreate
     Surface(modifier.fillMaxSize()) {
         val safeArea = Modifier.fillMaxSize().safeDrawingPadding().imePadding().clipToBounds()
             .then(entrance).padding(horizontal = 16.dp)
@@ -177,7 +183,7 @@ internal fun WorkspaceScreen(
                             Icon(painterResource(R.drawable.ic_close), "Clear search")
                         }
                     })
-                if (page != WorkspacePage.Overview) {
+                if (!overview) {
                     IconButton({ create = true }) { Icon(painterResource(R.drawable.ic_add), "Quick create") }
                 }
             }
@@ -185,11 +191,11 @@ internal fun WorkspaceScreen(
                 Text(if (query.isBlank()) "No sessions" else "No matching sessions",
                     Modifier.padding(vertical = 24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            val columns = if (page == WorkspacePage.Overview) GridCells.Adaptive(156.dp) else GridCells.Fixed(1)
+            val columns = if (overview) GridCells.Adaptive(156.dp) else GridCells.Fixed(1)
             LazyVerticalGrid(columns,
                 contentPadding = PaddingValues(top = 12.dp, bottom = if (showNewTerminal) 84.dp else 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                verticalArrangement = Arrangement.spacedBy(if (overview) 12.dp else 0.dp)) {
                 for ((section, entries) in sections) {
                     val collapsible = page == WorkspacePage.Tree && query.isEmpty() && entries.isNotEmpty()
                     val hidden = collapsible && collapsed[section] == true
@@ -200,7 +206,7 @@ internal fun WorkspaceScreen(
                     }
                     if (hidden) continue
                     items(entries, key = { it.key }) { row ->
-                        SessionCard(row, page, thumbnails, motion, { selected = row.key }) {
+                        SessionCard(row, overview, thumbnails, motion, { selected = row.key }) {
                             if (it.needsPrompt) {
                                 selected = row.key
                                 prompt = it
@@ -249,7 +255,8 @@ internal fun WorkspaceScreen(
 }
 
 @Composable
-private fun WorkspaceHub(modifier: Modifier, active: WorkspaceRow?, canCreate: Boolean, onAction: (ViewerAction) -> Unit) {
+private fun WorkspaceHub(modifier: Modifier, hostName: String, active: WorkspaceRow?, canCreate: Boolean,
+                         onAction: (ViewerAction) -> Unit) {
     val send by rememberUpdatedState(onAction)
     fun dismiss() = send(WorkspaceAction.Dismiss)
     Surface(modifier.fillMaxSize().pointerInput(Unit) {
@@ -274,20 +281,30 @@ private fun WorkspaceHub(modifier: Modifier, active: WorkspaceRow?, canCreate: B
             }
         }
     }) {
+        val session = active?.title?.ifBlank { "Unnamed session" }
         Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp)) {
-            PanelTitle(WorkspacePage.Hub.title, ::dismiss)
-            MenuAction("New terminal", R.drawable.ic_add, enabled = canCreate,
-                detail = if (canCreate) null else "Creating a terminal requires write access.") {
-                send(ViewerCommand.NewTerminal)
+            .padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.padding(bottom = 24.dp)) {
+                PanelTitle(WorkspacePage.Hub.title, ::dismiss)
+                if (hostName.isNotBlank()) Text(hostName, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(session ?: "No active tab", style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            for (item in listOf(ViewerCommand.Overview, ViewerCommand.Tree)) {
-                MenuAction(item.label, item.icon) { send(item) }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                N2tHorizonRule()
+                MenuAction("New terminal", R.drawable.ic_add, enabled = canCreate,
+                    detail = if (canCreate) null else "Creating a terminal requires write access.") {
+                    send(ViewerCommand.NewTerminal)
+                }
+                for (item in listOf(ViewerCommand.Overview, ViewerCommand.Tree, ViewerCommand.Tabs)) {
+                    N2tHairline()
+                    MenuAction(item.label, item.icon) { send(item) }
+                }
+                N2tHairline()
+                MenuAction(if (session == null) "Return to session" else "Return to $session",
+                    R.drawable.ic_left, enabled = active != null, onClick = ::dismiss)
             }
-            MenuAction("Open tabs", R.drawable.ic_tabs) { send(ViewerCommand.Tabs) }
-            HorizontalDivider()
-            MenuAction("Return to session", R.drawable.ic_left, enabled = active != null,
-                detail = active?.title?.ifBlank { "Unnamed session" } ?: "No active tab", onClick = ::dismiss)
         }
     }
 }
@@ -303,15 +320,10 @@ private fun SectionHeader(section: WorkspaceSection, count: Int, collapsible: Bo
         heading()
         if (section.local) contentDescription = "Local group, ${section.title}, $count"
     }, verticalAlignment = Alignment.CenterVertically) {
-        val icon = when (section) {
-            openSessions -> Icons.Outlined.Tab
-            pinnedSessions -> Icons.Outlined.PushPin
-            otherSessions -> Icons.Outlined.Terminal
-            else -> Icons.Outlined.Folder
-        }
-        Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
-        Text(section.title, Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.titleSmall)
-        Text(count.toString(), style = MaterialTheme.typography.labelMedium)
+        if (section.local) Icon(Icons.Outlined.Folder, null, Modifier.padding(end = 8.dp).size(16.dp),
+            tint = MaterialTheme.colorScheme.outline)
+        N2tEyebrow(section.title, Modifier.weight(1f))
+        Text(count.toString(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
         if (collapsible) {
             val angle by animateFloatAsState(if (collapsed) -90f else 0f, label = "Expand section")
             Icon(Icons.Outlined.ExpandMore, null, Modifier.rotate(angle))
@@ -320,7 +332,7 @@ private fun SectionHeader(section: WorkspaceSection, count: Int, collapsible: Bo
 }
 
 @Composable
-private fun SessionCard(row: WorkspaceRow, page: WorkspacePage, thumbnails: OverviewThumbnails<Bitmap>?, motion: Boolean,
+private fun SessionCard(row: WorkspaceRow, overview: Boolean, thumbnails: OverviewThumbnails<Bitmap>?, motion: Boolean,
                         menu: () -> Unit, invoke: (RowAction) -> Unit) {
     val reveal = when {
         RowAction.Detach in row.actions -> RowAction.Detach
@@ -349,7 +361,7 @@ private fun SessionCard(row: WorkspaceRow, page: WorkspacePage, thumbnails: Over
         else if (settle.value != target) settle.animateTo(target, workspaceSpring)
     }
     fun offset() = (drag ?: if (motion) settle.value else target) * distance
-    val shape = RoundedCornerShape(16.dp)
+    val shape = if (overview) MaterialTheme.shapes.medium else RectangleShape
     val colors = MaterialTheme.colorScheme
     val swipe = if (reveal == null) Modifier else Modifier.pointerInput(distance, reveal) {
         detectHorizontalDragGestures(
@@ -375,8 +387,8 @@ private fun SessionCard(row: WorkspaceRow, page: WorkspacePage, thumbnails: Over
         }
         Surface(modifier = Modifier.fillMaxWidth().absoluteOffset {
             IntOffset(offset().roundToInt(), 0)
-        }, shape = shape, color = if (row.active) colors.primaryContainer else colors.surfaceContainerHigh,
-            border = if (row.active) BorderStroke(1.dp, colors.primary) else null) {
+        }, shape = shape, color = if (overview) colors.surfaceContainerHigh else colors.surface,
+            border = if (overview && row.active) BorderStroke(1.dp, colors.primary) else null) {
             val touch = Modifier.combinedClickable(
                 role = Role.Button, onClickLabel = when {
                     open -> "Hide actions"
@@ -393,29 +405,35 @@ private fun SessionCard(row: WorkspaceRow, page: WorkspacePage, thumbnails: Over
                 })
             }
             @Composable fun details() {
-                Column {
-                    Text(row.title.ifBlank { "Unnamed session" }, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    if (row.detail.isNotBlank()) Text(row.detail, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    row.activity?.let { ActivityBadge(it) }
-                }
+                if (row.detail.isNotBlank()) Text(row.detail, maxLines = 2, color = colors.onSurfaceVariant,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, fontSize = 12.5.sp)
+                row.activity?.let { ActivityBadge(it) }
             }
-            val card = page == WorkspacePage.Overview
-            Column(touch.padding(start = if (page == WorkspacePage.Tree) 24.dp else 16.dp,
-                top = 8.dp, bottom = if (card) 16.dp else 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(painterResource(if (row.active) R.drawable.ic_check else R.drawable.ic_terminal), null)
-                    Box(Modifier.weight(1f).padding(start = 12.dp)) { if (!card) details() }
-                    IconButton(menu) { Icon(painterResource(R.drawable.ic_more), "Actions for ${row.title}") }
+            val title = row.title.ifBlank { "Unnamed session" }
+            Column(touch) {
+                if (overview) Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(colors.surfaceContainerLowest),
+                    contentAlignment = Alignment.Center) {
+                    val thumbnail = thumbnails?.get(row.key)
+                    if (thumbnail != null) Image(thumbnail.asImageBitmap(), null, Modifier.fillMaxSize())
+                    else Icon(painterResource(R.drawable.ic_terminal), null, tint = colors.outline)
+                    N2tHairline(Modifier.align(Alignment.BottomCenter))
                 }
-                if (card) Column(Modifier.padding(end = 16.dp)) {
-                    thumbnails?.get(row.key)?.let {
-                        Image(it.asImageBitmap(), null, Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                            .aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small))
+                Row(Modifier.padding(vertical = if (overview) 0.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (!overview) Icon(painterResource(if (row.active) R.drawable.ic_check else R.drawable.ic_terminal),
+                        null, tint = if (row.active) colors.primary else colors.outline)
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            color = if (row.active) colors.primary else colors.onSurface,
+                            style = MaterialTheme.typography.titleMedium, fontSize = 15.sp)
+                        if (!overview) details()
                     }
-                    details()
+                    IconButton(menu, Modifier.size(48.dp)) {
+                        Icon(painterResource(R.drawable.ic_more), "Actions for $title")
+                    }
                 }
+                if (overview) Column(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) { details() }
+                else N2tHairline()
             }
         }
     }
@@ -425,19 +443,16 @@ private fun SessionCard(row: WorkspaceRow, page: WorkspacePage, thumbnails: Over
 private fun ActivityBadge(activity: Long) {
     // Wire values from libn2t/n2t_activity.h.
     val (label, icon) = when (activity) {
-        0L -> "Idle" to Icons.Outlined.PauseCircle
         1L -> "Working" to Icons.Outlined.HourglassTop
         2L -> "Attention" to Icons.Outlined.Notifications
-        3L -> "Done" to Icons.Outlined.CheckCircle
         4L -> "Error" to Icons.Outlined.ErrorOutline
-        else -> "Unknown" to Icons.Outlined.ErrorOutline
+        else -> return
     }
     val colors = MaterialTheme.colorScheme
     Badge(Modifier.padding(top = 4.dp), containerColor = when (activity) {
-        0L -> colors.surface
         2L -> colors.secondary
         4L -> colors.errorContainer
-        else -> colors.secondaryContainer
+        else -> colors.tertiaryContainer
     }) {
         Icon(icon, null, Modifier.size(16.dp))
         Text(label, Modifier.padding(horizontal = 4.dp, vertical = 2.dp), style = MaterialTheme.typography.labelMedium)
@@ -597,9 +612,9 @@ internal fun MobileState.find(row: WorkspaceRow) = sessions.find { it.key.rowKey
 
 internal fun MobileSession.workspaceRow(tab: MobileTab?, group: String, active: Boolean, readOnly: Boolean): WorkspaceRow {
     val spectator = tab?.spectator == true || active && readOnly
-    val detail = listOfNotNull(program.takeIf { it.isNotBlank() }, "#${key.id}",
+    val detail = listOfNotNull(program.takeIf { it.isNotBlank() },
         if (persistent) "Persistent" else null, if (spectator) "Read only" else null,
-        "$viewers viewing").joinToString(" · ")
+        if (viewers > 1) "$viewers viewing" else null).joinToString(" · ")
     val actions = buildSet {
         add(RowAction.Open)
         add(RowAction.Spectate)
@@ -612,5 +627,6 @@ internal fun MobileSession.workspaceRow(tab: MobileTab?, group: String, active: 
         if (!spectator) add(RowAction.Stop)
     }
     return WorkspaceRow(key.rowKey, name, detail, group, active, actions, spectator,
-        open = tab != null || active, pinned = persistent, activity = activity)
+        open = tab != null || active, pinned = persistent, activity = activity,
+        searchTerms = "#${key.id} · $viewers viewing")
 }

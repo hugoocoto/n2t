@@ -6,11 +6,16 @@ import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -31,9 +36,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -52,8 +57,7 @@ internal fun Modifier.pageEntrance(): Modifier {
 
 @Composable
 private fun Heading(title: String) {
-    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
-        fontWeight = FontWeight.Bold)
+    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
 }
 
 @Composable
@@ -64,12 +68,10 @@ private fun Status(message: String) {
 
 @Composable
 private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.secondary)
-            content()
-        }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        N2tHairline()
+        N2tEyebrow(title)
+        content()
     }
 }
 
@@ -89,45 +91,47 @@ internal fun HostsScreen(
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.pageEntrance(), horizontalAlignment = Alignment.CenterHorizontally) {
-            LazyColumn(Modifier.widthIn(max = 640.dp).fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        AndroidView({ N2tTheme(it).wordmark() }, Modifier.weight(1f).height(32.dp))
-                        IconButton(onClick = onReport) {
-                            Icon(painterResource(R.drawable.ic_report), "Report a problem")
-                        }
-                    }
-                    Heading("Hosts")
-                    Status(message)
-                }
-                if (profiles.isEmpty()) item {
-                    Section("Pair your first host") {
-                        Text("Scan a pairing QR code from your host. Use Add host to paste a pairing URI or add an SSH or TCP host manually.")
-                        Text("SSH opens a managed workspace. TCP lets you pick a standalone session.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                // Storage order must stay intact for HostProfiles.save's stale-write check.
-                val recent = profiles.getOrNull(lastUsed)
-                items(profiles.size) { position ->
-                    val index = when {
-                        recent == null || position > lastUsed -> position
-                        position == 0 -> lastUsed
-                        else -> position - 1
-                    }
-                    HostCard(profiles[index], profiles, index == lastUsed, onOpen, onMore)
+            val width = Modifier.widthIn(max = 640.dp).fillMaxWidth()
+            Row(width.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                AndroidView({ N2tTheme(it).wordmark() }, Modifier.size(76.dp, 28.dp))
+                IconButton(onClick = onReport, modifier = Modifier.size(48.dp)) {
+                    Icon(painterResource(R.drawable.ic_report), "Report a problem",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Surface {
-                Row(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val button = Modifier.weight(1f).heightIn(min = 52.dp)
-                    Button(onScan, button, contentPadding = PaddingValues(8.dp)) {
+            N2tHorizonRule(width)
+            var dismissed by remember(message) { mutableStateOf(false) }
+            val empty = profiles.isEmpty()
+            Box(width.weight(1f)) {
+                LazyColumn(Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, if (empty) 16.dp else 80.dp),
+                    verticalArrangement = if (empty) Arrangement.Center else Arrangement.Top) {
+                    if (message.isNotEmpty() && !dismissed) item {
+                        HostNotice(message) { dismissed = true }
+                    }
+                    item {
+                        if (empty) EmptyHosts(onScan, onAdd) else N2tEyebrow("Hosts")
+                    }
+                    // Storage order must stay intact for HostProfiles.save's stale-write check.
+                    val recent = profiles.getOrNull(lastUsed)
+                    items(profiles.size) { position ->
+                        val index = when {
+                            recent == null || position > lastUsed -> position
+                            position == 0 -> lastUsed
+                            else -> position - 1
+                        }
+                        if (position > 0) N2tHairline()
+                        HostRow(profiles[index], profiles, index == lastUsed, onOpen, onMore)
+                    }
+                }
+                if (!empty) Row(Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HostAction(onScan, Modifier.weight(1f, fill = false)) {
                         ActionLabel(R.drawable.ic_qr, "Scan QR")
                     }
-                    FilledTonalButton(onAdd, button, contentPadding = PaddingValues(8.dp)) {
-                        ActionLabel(R.drawable.ic_add, "Add host")
+                    HostAction(onAdd, Modifier.size(48.dp)) {
+                        Icon(painterResource(R.drawable.ic_add), "Add host")
                     }
                 }
             }
@@ -136,8 +140,47 @@ internal fun HostsScreen(
 }
 
 @Composable
-private fun HostCard(profile: HostProfile, profiles: List<HostProfile>, recent: Boolean,
-                     onOpen: (HostProfile) -> Unit, onMore: (HostProfile, String) -> Unit) {
+private fun HostNotice(message: String, onDismiss: () -> Unit) {
+    Surface(Modifier.padding(bottom = 16.dp), shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer) {
+        Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(message, Modifier.weight(1f).padding(vertical = 12.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+            IconButton(onDismiss, Modifier.size(48.dp)) {
+                Icon(painterResource(R.drawable.ic_close), "Dismiss message")
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Pick up where you left off.", Modifier.semantics { heading() },
+            style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Text("Scan a QR code or add a host to connect.", Modifier.padding(top = 8.dp, bottom = 24.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Button(onScan, Modifier.heightIn(min = 48.dp)) { ActionLabel(R.drawable.ic_qr, "Scan QR") }
+        TextButton(onAdd, Modifier.heightIn(min = 48.dp)) { Text("Add host") }
+    }
+}
+
+@Composable
+private fun HostAction(onClick: () -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(onClick = onClick, modifier = modifier.semantics { role = Role.Button },
+        shape = CircleShape, color = colors.surfaceContainerHigh, contentColor = colors.onSurface,
+        border = BorderStroke(1.dp, colors.outlineVariant), tonalElevation = 2.dp) {
+        Row(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            ProvideTextStyle(MaterialTheme.typography.labelLarge, content)
+        }
+    }
+}
+
+@Composable
+private fun HostRow(profile: HostProfile, profiles: List<HostProfile>, recent: Boolean,
+                    onOpen: (HostProfile) -> Unit, onMore: (HostProfile, String) -> Unit) {
     val endpoint = profile.cardEndpoint(profiles)
     val name = if (endpoint == null) profile.name else "${profile.name} · $endpoint"
     val ssh = profile.sshUser != null
@@ -147,35 +190,45 @@ private fun HostCard(profile: HostProfile, profiles: List<HostProfile>, recent: 
         ssh -> "Open workspace on"
         else -> "Browse standalone sessions on"
     }
-    val detail = (if (ssh) "SSH" else "TCP") + if (recent) " · Last used" else ""
-    Surface(shape = MaterialTheme.shapes.large) {
-        Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(onClickLabel = "$action $name") { onOpen(profile) }
-                .padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(profile.name, style = MaterialTheme.typography.titleMedium, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis)
-                Text(detail, style = MaterialTheme.typography.labelLarge,
-                    color = if (ssh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary)
-                if (endpoint != null) Text(endpoint, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (needsPin) Text("Verify SSH fingerprint", color = MaterialTheme.colorScheme.secondary)
+    val transport = when {
+        profile.irohId != null -> "SSH · P2P"
+        ssh -> "SSH"
+        else -> "TCP"
+    }
+    val detail = transport + endpoint?.let { " · $it" }.orEmpty()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).clickable(onClickLabel = "$action $name") { onOpen(profile) }
+            .semantics { if (recent) stateDescription = "Last used" }
+            .padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(profile.name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (recent) Spacer(Modifier.padding(start = 8.dp).size(6.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape))
             }
-            IconButton(onClick = { onMore(profile, name) }) {
-                Icon(painterResource(R.drawable.ic_more), "More actions for $name")
-            }
+            Text(detail, style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.secondary)
+            if (needsPin) Text("Verify SSH fingerprint", color = MaterialTheme.colorScheme.secondary)
+        }
+        IconButton(onClick = { onMore(profile, name) }, modifier = Modifier.size(48.dp)) {
+            Icon(painterResource(R.drawable.ic_more), "More actions for $name",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
 // MainActivity already applies system bar and IME insets to the parent.
 @Composable
-private fun Form(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun Form(title: String, footer: @Composable () -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Box(Modifier.pageEntrance(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+        Column(Modifier.pageEntrance(), horizontalAlignment = Alignment.CenterHorizontally) {
+            val width = Modifier.widthIn(max = 640.dp).fillMaxWidth()
+            Column(width.weight(1f).verticalScroll(rememberScrollState())
                 .padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Heading(title)
                 content()
             }
+            Box(width) { footer() }
         }
     }
 }
@@ -228,9 +281,12 @@ private class Field(initial: String = "") {
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun Field.Input(label: String, busy: Boolean, type: KeyboardType = KeyboardType.Text,
-                        last: Boolean = false) {
+                        last: Boolean = false, hint: String? = null) {
     val modifier = Modifier.fillMaxWidth().focusRequester(focus)
     LaunchedEffect(state.text) { error = null }
+    val support: (@Composable () -> Unit)? = (error ?: hint)?.let { message ->
+        { Text(message, Modifier.semantics { if (error != null) liveRegion = LiveRegionMode.Polite }) }
+    }
     val keyboard = KeyboardOptions(autoCorrectEnabled = false, keyboardType = type,
         imeAction = if (last) ImeAction.Done else ImeAction.Next)
     InterceptPlatformTextInput(interceptor = { request, next ->
@@ -243,15 +299,12 @@ private fun Field.Input(label: String, busy: Boolean, type: KeyboardType = Keybo
         }
     }) {
         if (type == KeyboardType.Password) {
-            OutlinedSecureTextField(state, modifier, enabled = !busy, label = { Text(label) },
+            OutlinedSecureTextField(state, modifier, enabled = !busy, label = { Text(label) }, supportingText = support,
                 isError = error != null, keyboardOptions = keyboard, textObfuscationMode = TextObfuscationMode.Hidden)
         } else {
-            OutlinedTextField(state, modifier, enabled = !busy, label = { Text(label) },
+            OutlinedTextField(state, modifier, enabled = !busy, label = { Text(label) }, supportingText = support,
                 isError = error != null, keyboardOptions = keyboard, lineLimits = TextFieldLineLimits.SingleLine)
         }
-    }
-    error?.let { message ->
-        Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -276,6 +329,7 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
     val name = Field(saved?.name.orEmpty())
     val host = Field(saved?.host.orEmpty())
     val altHost = Field(saved?.altHost.orEmpty())
+    val irohId = Field(saved?.irohId.orEmpty())
     val port = Field((saved?.port ?: if (ssh) 22 else 7420).toString())
     val login = Field(saved?.sshUser.orEmpty())
     val psk = Field()
@@ -297,13 +351,16 @@ private class HostDraft(private val saved: HostProfile?, private val ssh: Boolea
                 val alternate = altHost.value.ifEmpty { null }
                 if (alternate != null && !PairUri.validAlternate(address, alternate))
                     return altHost.invalid("Enter a different host name or IP address")
+                val endpoint = irohId.value.ifEmpty { null }
+                if (endpoint != null && !PairUri.irohId.matches(endpoint))
+                    return irohId.invalid("Enter a 52-character lowercase z-base-32 ID")
                 val user = login.value
                 if (!HostProfile.validHost(user) || user.startsWith('-'))
                     return login.invalid("Enter a valid SSH user")
                 if (placeholderFingerprint.matches(key))
                     return pin.invalid("Enter a verified SSH fingerprint instead of the placeholder")
                 val profile = try {
-                    HostProfile(title, address, number, "", "", user, key, alternate)
+                    HostProfile(title, address, number, "", "", user, key, alternate, endpoint)
                 } catch (_: IllegalArgumentException) {
                     return pin.invalid("Enter SHA256: followed by 43 base64 characters")
                 }
@@ -329,18 +386,34 @@ internal fun HostEditorScreen(
     val draft = remember { HostDraft(saved, ssh) }
     val focus = LocalFocusManager.current
     val transport = if (ssh) "SSH" else "TCP"
-    Form(if (saved == null) "Add $transport host" else "Edit $transport host") {
+    val title = if (saved == null) "Add $transport host" else "Edit $transport host"
+    Form(title, footer = {
+        Column(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+            N2tHairline()
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onCancel, Modifier.heightIn(min = 48.dp)) { Text("Cancel") }
+                Button({
+                    draft.verify {
+                        focus.clearFocus()
+                        onVerify(it)
+                    }
+                }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = !busy) { Text("Verify and save") }
+            }
+        }
+    }) {
         Section("Connection") {
-            draft.name.Input("Profile name (optional)", busy)
+            draft.name.Input("Profile name", busy, hint = "Optional. Defaults to the host address.")
             draft.host.Input("Host", busy)
-            if (ssh) draft.altHost.Input("Alternate host (e.g. Tailscale)", busy)
+            if (ssh) draft.altHost.Input("Alternate host", busy, hint = "Optional second address, such as a Tailscale name.")
+            if (ssh) draft.irohId.Input("Iroh P2P ID", busy, hint = "Optional. Leave blank to disable P2P.")
             draft.port.Input("Port", busy, KeyboardType.Number)
             if (ssh) draft.login.Input("SSH user", busy, last = !draft.replace)
         }
         Section("Host identity") {
-            if (!ssh) draft.psk.Input(
-                if (saved == null) "PSK (64 hex digits)" else "New PSK (blank keeps saved PSK)",
-                busy, KeyboardType.Password, last = !draft.replace)
+            if (!ssh) draft.psk.Input(if (saved == null) "PSK" else "New PSK",
+                busy, KeyboardType.Password, last = !draft.replace,
+                hint = if (saved == null) "64 hex digits." else "64 hex digits. Leave blank to keep the saved PSK.")
             if (draft.savedPin != null) {
                 Identity("Saved $transport pin\n${draft.savedPin}")
                 Check("Replace $transport pin", draft.replace, !busy && !draft.needsPin) {
@@ -351,33 +424,49 @@ internal fun HostEditorScreen(
             }
             if (draft.replace) {
                 Text(if (ssh) "Get the SSH host key fingerprint through a trusted channel."
-                    else "Verify the server public key through a trusted channel before entering it here.")
-                draft.pin.Input(if (ssh) "SSH host key fingerprint (SHA256:…)" else "Verified server pin (64 hex digits)",
-                    busy, last = true)
+                    else "Verify the server public key through a trusted channel before entering it here.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                draft.pin.Input(if (ssh) "SSH fingerprint" else "Server pin", busy, last = true,
+                    hint = if (ssh) "SHA256: followed by 43 base64 characters." else "64 hex digits.")
             }
         }
         if (ssh) DeviceKey(publicKey, busy, onCopyKey)
-        Status(status)
-        Button({
-            draft.verify {
-                focus.clearFocus()
-                onVerify(it)
-            }
-        }, actionSize, enabled = !busy) { Text("Verify and save") }
+        if (status.isNotEmpty()) {
+            val message = remember { BringIntoViewRequester() }
+            Box(Modifier.bringIntoViewRequester(message)) { Status(status) }
+            LaunchedEffect(status) { message.bringIntoView() }
+        }
         if (saved != null) {
-            FilledTonalButton(onDelete, actionSize, enabled = !busy,
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer)) {
+            N2tHairline()
+            TextButton(onDelete, actionSize, enabled = !busy,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                 ActionLabel(R.drawable.ic_stop, "Delete host")
             }
         }
-        TextButton(onCancel, actionSize) { Text("Cancel") }
     }
 }
 
 internal fun HostProfile.addresses() = "Host · $host\n" +
-    altHost?.let { "Alternate host · $it\n" }.orEmpty() + "Port · $port"
+    altHost?.let { "Alternate host · $it\n" }.orEmpty() +
+    irohId?.let { "Iroh P2P ID · $it\n" }.orEmpty() + "Port · $port"
+
+@Composable
+private fun ReviewRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(2f), style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun ReviewAddresses(profile: HostProfile) {
+    ReviewRow("Host", profile.host)
+    profile.altHost?.let { ReviewRow("Alternate", it) }
+    ReviewRow("Port", profile.port.toString())
+}
 
 // The enrollment token stays in the activity. onVerify gets the candidate and original saved instance.
 @Composable
@@ -386,18 +475,31 @@ internal fun PairingReviewScreen(
     busy: Boolean, status: String, publicKey: String?, onCopyKey: (String) -> Unit,
     onVerify: (HostProfile, HostProfile?) -> Unit, onCancel: () -> Unit
 ) {
-    val matches = profiles.filter(incoming::sameEndpoint)
-    val saved = matches.firstOrNull { sameHost(it.host, incoming.host) } ?: matches.firstOrNull()
-    val conflict = matches.size > 1 &&
-        (incoming.altHost == null || matches.any { it.sshHostKey != saved?.sshHostKey })
     val ssh = incoming.sshUser != null
+    val iroh = remember(incoming) { if (ssh) Field(incoming.irohId.orEmpty()) else null }
+    val endpoint = iroh?.value?.ifEmpty { null }
+    val validId = endpoint == null || PairUri.irohId.matches(endpoint)
+    val candidate = if (validId && endpoint != incoming.irohId) incoming.copy(irohId = endpoint) else incoming
+    val matches = profiles.filter(candidate::sameEndpoint)
+    val saved = matches.firstOrNull { candidate.irohId == null && it.irohId != null }
+        ?: matches.firstOrNull { sameHost(it.host, incoming.host) } ?: matches.firstOrNull()
+    val conflict = matches.size > 1 &&
+        (incoming.altHost == null || matches.any { it.sshHostKey != saved?.sshHostKey } ||
+            matches.mapNotNull { it.irohId }.distinct().size > 1)
     require(!enrolling || ssh)
     Form("Review pairing") {
-        Section("Host identity") {
-            val identity = if (ssh) "SSH user · ${incoming.sshUser}\nHost key fingerprint\n${incoming.sshHostKey}"
-                else "TCP server pin\n${incoming.pin}"
-            Identity("${incoming.addresses()}\n$identity")
-            for (match in matches) Identity("Saved identity for ${match.name}\n${match.sshHostKey ?: match.pin}")
+        Section(if (ssh) "SSH host" else "TCP host") {
+            ReviewAddresses(incoming)
+            iroh?.Input("Iroh P2P ID", busy, last = true, hint = "Optional. Leave blank to skip P2P for this scan.")
+            incoming.sshUser?.let { ReviewRow("User", it) }
+            N2tHairline()
+            val label = if (ssh) "Fingerprint" else "Server pin"
+            ReviewRow(label, incoming.sshHostKey ?: incoming.pin)
+            for (match in matches) {
+                Text("Saved identity for ${match.name}", color = MaterialTheme.colorScheme.secondary)
+                ReviewRow(label, match.sshHostKey ?: match.pin)
+                match.irohId?.let { ReviewRow("Saved Iroh P2P ID", it) }
+            }
         }
         if (conflict || incoming.sshHostKey?.matches(placeholderFingerprint) == true) {
             Status(if (conflict) "Several saved profiles match this address. Resolve duplicates before importing."
@@ -406,14 +508,16 @@ internal fun PairingReviewScreen(
             return@Form
         }
         if (matches.size > 1) Text("Saving will merge these profiles into ${saved?.name}.")
-        if (saved != null && incoming.keepsSavedRoutes(saved))
-            Identity("Keeping both saved addresses\n${saved.addresses()}")
+        if (saved != null && candidate.keepsSavedRoutes(saved)) {
+            Section("Keeping both saved addresses") { ReviewAddresses(saved) }
+        }
         Text("Verify the identity through a trusted channel before saving.")
         if (enrolling) Text("Pairing authorizes this device’s SSH key on the host and opens a managed workspace.")
         else if (ssh) DeviceKey(publicKey, busy, onCopyKey)
         Status(status)
         Button({
-            onVerify(if (saved == null) incoming else incoming.copy(name = saved.name), saved)
+            if (!validId) iroh?.invalid("Enter a 52-character lowercase z-base-32 ID")
+            else onVerify(if (saved == null) candidate else candidate.copy(name = saved.name), saved)
         }, actionSize, enabled = !busy) { Text(if (enrolling) "Pair & Connect" else "Verify and save") }
         TextButton(onCancel, actionSize) { Text("Cancel") }
     }

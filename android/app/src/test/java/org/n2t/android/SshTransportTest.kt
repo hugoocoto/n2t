@@ -3,6 +3,7 @@ package org.n2t.android
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
+import org.n2t.android.SshTransport.Route
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.GeneralSecurityException
@@ -29,29 +31,31 @@ import kotlin.concurrent.thread
 class SshTransportTest {
     @get:Rule val temporary = TemporaryFolder()
     private val dual = HostProfile("desk", "lan", 22, "", "", "user", "SHA256:" + "A".repeat(43), "tail")
+    private val id = "b".repeat(51) + "o"
+    private val triple = dual.copy(irohId = id)
 
     @Test fun fastPrimarySkipsAlternateAndFastFailureStartsItImmediately() {
-        val hosts = mutableListOf<String>()
+        val hosts = mutableListOf<Route>()
         val connection = Closeable {}
         val key = byteArrayOf(42)
         SshTransport.Setup().use { setup ->
-            assertSame(connection, setup.authenticate(dual, key) { host, _, _ ->
+            assertSame(connection, setup.authenticate(triple, key) { host, _, _ ->
                 hosts.add(host)
                 connection
             })
         }
-        assertEquals(listOf("lan"), hosts)
+        assertEquals(listOf(Route.Tcp("lan")), hosts)
         hosts.clear()
         SshTransport.Setup().use { setup ->
             val start = System.nanoTime()
             assertSame(connection, setup.authenticate(dual, key) { host, _, _ ->
                 hosts.add(host)
-                if (host == "lan") throw SshTransport.LoginException("unreachable")
+                if (host == Route.Tcp("lan")) throw SshTransport.LoginException("unreachable")
                 assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 250)
                 connection
             })
         }
-        assertEquals(listOf("lan", "tail"), hosts)
+        assertEquals(listOf(Route.Tcp("lan"), Route.Tcp("tail")), hosts)
         assertArrayEquals(byteArrayOf(42), key)
     }
 
@@ -64,7 +68,7 @@ class SshTransportTest {
         val start = System.nanoTime()
         SshTransport.Setup().use { setup ->
             val winner = setup.authenticate(dual, byteArrayOf(42)) { host, _, attempt ->
-                if (host == "lan") {
+                if (host == Route.Tcp("lan")) {
                     primary = attempt
                     entered.countDown()
                     release.await(5, TimeUnit.SECONDS)
@@ -77,6 +81,104 @@ class SshTransportTest {
             }
             assertSame(connection, winner)
             assertThrows(CancellationException::class.java) { primary.checkActive() }
+            release.countDown()
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun unavailableNativeLibraryLeavesTcpUsable() {
+        assertFalse(IrohBridge.available)
+        IrohBridge().use { bridge ->
+            assertThrows(IOException::class.java) { bridge.openSocket(id, "n2t/ssh/1", null, 1000) }
+        }
+        SshTransport.Setup().use { setup ->
+            val connection = Closeable {}
+            assertSame(connection, setup.authenticate(triple, byteArrayOf()) { route, _, attempt ->
+                when (route) {
+                    Route.Tcp("lan") -> throw SshTransport.LoginException("unreachable")
+                    Route.Tcp("tail") -> connection
+                    else -> attempt.createSocket("lan", 22)
+                }
+            })
+        }
+    }
+
+    @Test fun authenticatedAlternateCancelsPendingIrohWithoutWaitingForLogin() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val cancelled = CountDownLatch(1)
+            val reading = CountDownLatch(1)
+            val connection = Closeable {}
+            val setup = SshTransport.Setup { endpoint, alpn, preface, timeout ->
+                assertEquals(id, endpoint)
+                assertEquals("n2t/ssh/1", alpn)
+                assertEquals(null, preface)
+                assertTrue(timeout > 0)
+                server.localPort to Closeable { cancelled.countDown() }
+            }
+            setup.use {
+                val winner = setup.authenticate(triple, byteArrayOf(42)) { route, _, attempt ->
+                    when (route) {
+                        Route.Tcp("lan") -> throw SshTransport.LoginException("unreachable")
+                        Route.Tcp("tail") -> {
+                            assertTrue(reading.await(2, TimeUnit.SECONDS))
+                            connection
+                        }
+                        else -> {
+                            assertEquals(Route.Iroh(id), route)
+                            val socket = attempt.createSocket("lan", 22)
+                            reading.countDown()
+                            socket.getInputStream().read()
+                            error("Iroh login never authenticated")
+                        }
+                    }
+                }
+                assertSame(connection, winner)
+                assertEquals(0L, cancelled.count)
+                server.accept().use { peer ->
+                    peer.soTimeout = 2_000
+                    assertEquals(-1, peer.getInputStream().read())
+                }
+            }
+        }
+    }
+
+    @Test fun irohCanWinAfterTcpFailuresAndItsHandleLivesUntilClose() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            var closes = 0
+            SshTransport.Setup { _, _, _, _ -> server.localPort to Closeable { closes++ } }.use { setup ->
+                val winner = setup.authenticate(triple, byteArrayOf(42)) { route, _, attempt ->
+                    if (route is Route.Tcp) throw SshTransport.AuthenticationException()
+                    attempt.createSocket("lan", 22)
+                    attempt
+                }
+                assertEquals(0, closes)
+                winner.close()
+            }
+            assertEquals(1, closes)
+        }
+    }
+
+    @Test fun cancellationDuringNativeDialReleasesLateHandle() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        SshTransport.Setup { _, _, _, _ ->
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            1 to Closeable { closed.countDown() }
+        }.use { setup ->
+            val pending = FutureTask {
+                runCatching {
+                    setup.authenticate(triple.copy(altHost = null), byteArrayOf()) { route, _, attempt ->
+                        if (route is Route.Tcp) throw SshTransport.LoginException("unreachable")
+                        attempt.createSocket("lan", 22)
+                    }
+                }
+            }
+            thread(isDaemon = true) { pending.run() }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            setup.close()
+            assertTrue(pending.get(2, TimeUnit.SECONDS).exceptionOrNull() is CancellationException)
             release.countDown()
             assertTrue(closed.await(2, TimeUnit.SECONDS))
         }
@@ -117,8 +219,8 @@ class SshTransportTest {
         for ((reason, other) in listOf(mismatch to network, auth to network, mismatch to auth)) {
             for (endpoint in listOf("lan", "tail")) {
                 val failure = assertThrows(IllegalStateException::class.java) {
-                    SshTransport.Setup().authenticate<Closeable>(dual, byteArrayOf()) { host, _, _ ->
-                        throw if (host == endpoint) reason else other
+                    SshTransport.Setup().authenticate<Closeable>(triple, byteArrayOf()) { host, _, _ ->
+                        throw if (host == Route.Tcp(endpoint)) reason else other
                     }
                 }
                 assertSame(reason, failure)

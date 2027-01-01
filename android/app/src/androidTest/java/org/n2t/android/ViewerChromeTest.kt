@@ -142,6 +142,44 @@ class ViewerChromeTest {
         compose.runOnIdle { assertEquals(listOf(ViewerAction.Ctrl(true), ViewerAction.Ctrl(false)), actions) }
     }
 
+    @Test fun controlsOpenWorkspaceDestinationsDirectlyWhenReady() {
+        state.value = state.value.copy(ready = false)
+        show()
+        val handle = compose.onNodeWithText("Controls")
+        val overview = compose.onNodeWithText("Overview")
+        val tree = compose.onNodeWithText("Session tree")
+        handle.performClick()
+        overview.assertIsNotEnabled()
+        tree.assertIsNotEnabled()
+        compose.runOnIdle { state.value = state.value.copy(ready = true, readOnly = true) }
+        for (destination in listOf(overview, tree)) {
+            destination.performScrollTo().assertIsEnabled().targetBounds()
+            destination.performClick()
+            handle.performClick()
+        }
+        compose.runOnIdle { state.value = state.value.copy(workspace = false) }
+        overview.assertDoesNotExist()
+        tree.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Overview, ViewerCommand.Tree), actions) }
+    }
+
+    @Test fun controlsExposeTheCurrentInputModeAndSeparateDisconnect() {
+        show()
+        val handle = compose.onNodeWithText("Controls")
+        val mode = compose.onNodeWithText("Input mode")
+        handle.performClick()
+        mode.performScrollTo().assertIsOff().assert(hasStateDescription("Touch")).targetBounds()
+        mode.performClick()
+        compose.runOnIdle { state.value = state.value.copy(trackpad = true) }
+        handle.performClick()
+        mode.performScrollTo().assertIsOn().assert(hasStateDescription("Trackpad"))
+        val disconnect = compose.onNodeWithText("Disconnect")
+        val bounds = disconnect.performScrollTo().targetBounds()
+        assertTrue(compose.onNodeWithText("More").targetBounds().bottom < bounds.top)
+        disconnect.performClick()
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Trackpad, ViewerCommand.Disconnect), actions) }
+    }
+
     @Test fun firstTabKeepsNextAvailableAndMoreOpensHub() {
         state.value = state.value.copy(canGoPrevious = false)
         show()
