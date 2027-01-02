@@ -3,16 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>n2t · Pick up where you left off.</title>
-  <meta name="description" content="Keep terminals, browsers, and desktop apps running in one Linux workspace. Reconnect over SSH from your desktop, laptop, or phone.">
+  <title>n2t · Your workspace. Wherever you pick up.</title>
+  <meta name="description" content="Keep terminals, browsers and desktop apps running on your Linux host. Reconnect to the same workspace over SSH.">
   <link rel="canonical" href="https://n2t.hugocoto.com/">
   <meta property="og:url" content="https://n2t.hugocoto.com/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="n2t · Pick up where you left off.">
-  <meta property="og:description" content="Keep terminals, browsers, and desktop apps running in one Linux workspace. Reconnect over SSH from your desktop, laptop, or phone.">
-  <meta property="og:image" content="https://n2t.hugocoto.com/assets/demo.webp">
-  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <meta property="og:site_name" content="n2t">
+  <meta property="og:title" content="n2t · Your workspace. Wherever you pick up.">
+  <meta property="og:description" content="Keep terminals, browsers and desktop apps running on your Linux host. Reconnect to the same workspace over SSH.">
+  <meta property="og:image" content="https://n2t.hugocoto.com/assets/social/homepage.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="n2t · Your workspace. Wherever you pick up.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="n2t · Your workspace. Wherever you pick up.">
+  <meta name="twitter:description" content="Keep terminals, browsers and desktop apps running on your Linux host. Reconnect to the same workspace over SSH.">
+  <meta name="twitter:image" content="https://n2t.hugocoto.com/assets/social/homepage.jpg">
+  <meta name="twitter:image:alt" content="n2t · Your workspace. Wherever you pick up.">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon-slate.svg">
+  <link rel="preload" href="assets/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script src="main.js" defer></script>
 </head>
 <body>
   <div class="bg-stage" aria-hidden="true">
@@ -25,7 +36,7 @@
   <a class="skip-link" href="#top">Skip to content</a>
   <header class="nav nav-home">
     <div class="wrap nav-inner">
-      <a class="brand" href="#top" aria-label="n2t home"><img src="assets/logo.svg" alt="n2t"></a>
+      <a class="brand" href="#top" aria-label="n2t home"><img src="assets/wordmark-slate.svg" alt="n2t"></a>
       <a class="nav-cta nav-cta-mobile" href="#install">Install</a>
       <button type="button" class="nav-menu-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="home-navigation">
         <span aria-hidden="true">☰</span>
@@ -34,6 +45,7 @@
         <a href="#why">Why n2t</a>
         <a href="#features">Features</a>
         <a href="#architecture">Performance</a>
+        <a href="#compatibility">Compatibility</a>
         <a href="#docs">Docs</a>
         <a class="github" href="https://github.com/hugoocoto/n2t">GitHub</a>
         <a class="nav-cta nav-cta-desktop" href="#install">Install</a>
@@ -45,17 +57,17 @@
     <section class="hero" data-bg="0">
       <div class="wrap">
         <div class="hero-top">
-          <div class="hero-logo-mirror"><img src="assets/logo.svg" alt="n2t"></div>
+          <div class="hero-logo-mirror"><img src="assets/wordmark-slate.svg" alt="n2t"></div>
           <h1>Pick up where you left off.</h1>
           <p class="hero-lead">n2t keeps your terminals, browsers, and desktop apps running in one persistent Linux workspace. Reconnect over SSH from your desktop, laptop, or phone.</p>
         </div>
 
         <div class="promo-stage" id="promo">
-          <video id="promo-video" class="promo-video" playsinline preload="metadata" poster="assets/promo-poster.webp" aria-label="n2t launch promo video" tabindex="0">
+          <video id="promo-video" class="promo-video" playsinline preload="metadata" poster="assets/launch-poster-slate.webp" aria-label="n2t launch promo video" tabindex="0">
             <source src="assets/promo.mp4" type="video/mp4">
             <a href="assets/promo.mp4">Watch the n2t promo video (MP4)</a>
           </video>
-          <button type="button" class="promo-sound" id="promo-sound" aria-label="Toggle video sound" aria-pressed="true">Mute</button>
+          <button type="button" class="promo-sound" id="promo-sound" aria-pressed="true">Mute</button>
         </div>
       </div>
     </section>
@@ -64,165 +76,271 @@
       <div class="wrap">
         <div class="eyebrow">Why n2t</div>
         <h2 class="sec-title">Switch devices. Keep your workspace.</h2>
-        <div class="cards">
-          <article>
-            <h3>More than a terminal multiplexer</h3>
-            <p>tmux and screen keep your shells alive. n2t keeps your editors, browser tabs, PDFs, and Linux desktop apps open alongside them. Detach at the office and pick up the same work at home.</p>
-          </article>
-          <article>
-            <h3>Sharper and faster than remote desktop</h3>
-            <p>Text can blur over VNC or RDP. n2t sends compact drawing commands so your device renders sharp terminal text. It can send just the changed parts of an image and use optional H.264 for sustained motion.</p>
-          </article>
-          <article>
-            <h3>Fast, native, and yours to customize</h3>
-            <p>Connect directly with your own SSH keys. Customize the native C11 and SDL3 app with live Lua settings and plugins. You control the host, with no cloud account, relay server, or vendor lock-in.</p>
-          </article>
+        <p class="sec-sub">Start a build in one tab and open the project in Firefox in another. When you leave your desk, detach the viewer. Both apps keep running on the host.</p>
+        <img class="diagram" src="assets/diagrams/workspace.svg" width="1000" height="300" loading="lazy"
+             alt="Detach the desktop viewer. Apps stay open on the Linux host. Reconnect from a laptop over SSH or check a shell in Termux.">
+        <ol class="diagram-flow">
+          <li><strong>Detach</strong>Leave the desktop viewer.</li>
+          <li><strong>Linux host</strong>Your apps stay open.</li>
+          <li><strong>Reconnect</strong>Use SSH from a laptop or check a shell in Termux.</li>
+        </ol>
+        <div class="row">
+          <h3>Leave the build running</h3>
+          <p>Press <kbd>Ctrl</kbd> + <kbd>Space</kbd>, release both keys, then press <kbd>d</kbd>. This pins your writable tabs, saves their order and detaches the window. Closing the last viewer normally can stop a temporary app.</p>
+        </div>
+        <div class="row">
+          <h3>Return to the same tabs</h3>
+          <p><a href="#ssh">Attach over SSH</a> to one pinned tab and the other surviving tabs reopen alongside it. Save before restarting the host. Exiting an app, stopping the server or rebooting ends the live session.</p>
         </div>
       </div>
     </section>
 
     <section class="block" id="features" tabindex="-1" data-bg="2">
       <div class="wrap">
-        <div class="eyebrow">What's inside</div>
-        <h2 class="sec-title">Everything that fits in a workspace</h2>
-        <p class="sec-sub">Run a build, check the result in a browser, and share it with a teammate without leaving your workspace.</p>
-        <div class="cards">
-          <article>
-            <h3>Tearing-free native terminal</h3>
-            <p>See complete editor updates with synchronized redraws. Local rendering keeps truecolor text and inline images crisp even over high-latency SSH links.</p>
-          </article>
-          <article>
-            <h3>Real Wayland, X11, and remote games</h3>
-            <p>Run Firefox, VLC, editors, and GPU-accelerated Linux apps or games beside your shells. Enable H.264 streaming for smoother motion over SSH.</p>
-          </article>
-          <article>
-            <h3>Live Overview &amp; attention badges</h3>
-            <p>Scan up to nine live tab previews in one grid. Activity badges flag builds and agents that finish, fail, or need your input.</p>
-          </article>
-          <article>
-            <h3>Desktop, phone, and browser viewers</h3>
-            <p>Reconnect with the native desktop app, check a shell in Termux with the lightweight TUI viewer, or join from a browser over WebSocket.</p>
-          </article>
-          <article>
-            <h3>Built-in viewers &amp; Lua plugin ecosystem</h3>
-            <p>Open PDFs, images, and web pages on the host where you work. Configure plugins in Lua or build your own with the LGPL plugin SDK.</p>
-          </article>
-          <article>
-            <h3>Read-only sharing &amp; terminal automation</h3>
-            <p>Give a teammate a read-only view while you debug together. Use <code>n2t capture</code> for structured terminal output and <code>n2t wait</code> to coordinate agents and CI jobs.</p>
-          </article>
+        <div class="eyebrow">Features</div>
+        <h2 class="sec-title">From a shell to a full desktop</h2>
+        <div class="row">
+          <h3>Native terminal</h3>
+          <p>Your device draws truecolor text and inline images locally. Synchronized redraws keep an editor update together in one frame.</p>
+        </div>
+        <div class="row">
+          <h3>Wayland and X11</h3>
+          <p>Run a Linux browser, editor or game beside your shells. The bridges keep display traffic local to the host. For sustained motion, you can add the optional H.264 helper.</p>
+        </div>
+        <div class="row">
+          <h3>Live Overview</h3>
+          <p>Press <kbd>Ctrl</kbd> + <kbd>Space</kbd>, then <kbd>o</kbd> to scan up to nine live previews. Badges flag jobs that finish, fail or need input.</p>
+        </div>
+        <div class="row">
+          <h3>Read-only sharing</h3>
+          <p>Attach with <code>--read-only</code> to watch a session without sending input. This limits that viewer only. The SSH account keeps its permissions.</p>
+        </div>
+        <div class="row">
+          <h3>Automation and plugins</h3>
+          <p>Read terminal output with <code>n2t capture</code> and wait for a match with <code>n2t wait</code>. Customize shortcuts and plugins in Lua or build a plugin with the LGPL SDK.</p>
         </div>
       </div>
     </section>
 
     <section class="block alt" id="architecture" tabindex="-1" data-bg="4">
       <div class="wrap">
-        <div class="eyebrow">Performance &amp; architecture</div>
-        <h2 class="sec-title">Why it feels local over SSH</h2>
-        <p class="sec-sub">In tests on emulated links, sending drawing commands and changed image regions cut SSH traffic and halved the time it took to update an image.</p>
-        <div class="metrics">
-          <div class="metric">
-            <div class="metric-val">38.6&times;</div>
-            <div class="metric-label">Less SSH traffic</div>
-            <div class="metric-detail">28.7 KB draw commands vs 1.11 MB full frames per update</div>
+        <div class="eyebrow">Architecture &amp; performance</div>
+        <h2 class="sec-title">What travels over SSH?</h2>
+        <p class="sec-sub">The server keeps the current view of each app. When you connect, the viewer receives that scene, then draws updates locally and sends your input back.</p>
+        <img class="diagram" src="assets/diagrams/architecture.svg" width="1000" height="300" loading="lazy"
+             alt="Shells and graphical apps run beside n2t-server on Linux. It sends drawing commands and image tiles over SSH to the native viewer for local rendering.">
+        <ol class="diagram-flow">
+          <li><strong>Linux apps</strong>Shells and graphical apps run on the host.</li>
+          <li><strong>n2t-server</strong>The local server sends drawing commands and image tiles over SSH.</li>
+          <li><strong>Native viewer</strong>Your device renders the scene and sends input back.</li>
+        </ol>
+        <figure class="bench">
+          <figcaption>
+            <h3>Full frames and incremental updates</h3>
+            <p>The paper’s P7.2 benchmark emulated a 40 ms round trip at 20 Mbit/s each way. The terminal viewer was remote. For raster images, the producer was remote and the viewer replayed frames locally. Each pair starts at zero and uses its own scale.</p>
+          </figcaption>
+          <div class="row">
+            <div>
+              <h4>Terminal rendering</h4>
+              <p>SSH downstream · mean bytes per action</p>
+            </div>
+            <div class="comparison">
+              <strong>38.6× <small>reduction</small></strong>
+              <dl>
+                <dt>Full frame</dt><dd>1,107,264 B<span class="perf-bar" aria-hidden="true" style="width: 100%"></span></dd>
+                <dt>Draw commands</dt><dd>28,664 B<span class="perf-bar" aria-hidden="true" style="width: 2.589%"></span></dd>
+              </dl>
+            </div>
           </div>
-          <div class="metric">
-            <div class="metric-val">65&times;</div>
-            <div class="metric-label">Smaller image updates</div>
-            <div class="metric-detail">1,041 B changed regions vs 67,581 B full uploads over SSH (Zstd)</div>
+          <div class="row">
+            <div>
+              <h4>Raster uploads</h4>
+              <p>SSH + Zstd upstream · mean bytes per action</p>
+            </div>
+            <div class="comparison">
+              <strong>64.9× <small>reduction</small></strong>
+              <dl>
+                <dt>Full upload</dt><dd>67,581 B<span class="perf-bar" aria-hidden="true" style="width: 100%"></span></dd>
+                <dt>Changed regions</dt><dd>1,041 B<span class="perf-bar" aria-hidden="true" style="width: 1.540%"></span></dd>
+              </dl>
+            </div>
           </div>
-          <div class="metric">
-            <div class="metric-val">2&times;</div>
-            <div class="metric-label">Faster WAN response</div>
-            <div class="metric-detail">Median raster upload latency cut from 97.0 ms to 48.5 ms</div>
+          <div class="row">
+            <div>
+              <h4>Raster upload latency</h4>
+              <p>Emulated plaintext WAN with Zstd · median input-to-frame latency</p>
+            </div>
+            <div class="comparison">
+              <strong>2.0× <small>faster</small></strong>
+              <dl>
+                <dt>Full upload</dt><dd>97.0 ms<span class="perf-bar" aria-hidden="true" style="width: 100%"></span></dd>
+                <dt>Changed regions</dt><dd>48.5 ms<span class="perf-bar" aria-hidden="true" style="width: 50%"></span></dd>
+              </dl>
+            </div>
           </div>
-          <div class="metric">
-            <div class="metric-val">12 B</div>
-            <div class="metric-label">Binary wire header</div>
-            <div class="metric-detail">Fixed message header in protocol 1.2</div>
-          </div>
-        </div>
-
-        <div class="arch-flow">
-          <div class="arch-node">
-            <h3><span>01</span> Apps</h3>
-            <p>Terminals send drawing commands. Graphical apps send tiles of pixels.</p>
-          </div>
-          <span class="arrow" aria-hidden="true">&rarr;</span>
-          <div class="arch-node">
-            <h3><span>02</span> n2t-server</h3>
-            <p>The server keeps your session in memory and sends the current view when you reconnect.</p>
-          </div>
-          <span class="arrow" aria-hidden="true">&rarr;</span>
-          <div class="arch-node">
-            <h3><span>03</span> Viewers</h3>
-            <p>Your device draws the scene locally and sends your input back over SSH.</p>
-          </div>
-        </div>
-        <div class="guarantees">
-          <div><strong>Native C11 &amp; SDL3</strong>C server and SDL3 desktop viewer.</div>
-          <div><strong>Zero X11 Forwarding</strong>The X11 bridge keeps round trips local to the app host.</div>
-          <div><strong>Your Own SSH Keys</strong>Keep your existing SSH access rules.</div>
-          <div><strong>Open Specification</strong>Inspect the wire format and message schema.</div>
-        </div>
-        <div class="proof-bar">
-          <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>
-          <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol 1.2 RFC (PDF)</a>
+        </figure>
+        <div class="references">
+          <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical paper (PDF)</a>
+          <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol RFC (PDF)</a>
         </div>
       </div>
     </section>
 
     <section class="block" id="install" tabindex="-1" data-bg="3">
       <div class="wrap">
-        <div class="eyebrow">Get started</div>
-        <h2 class="sec-title">Try n2t</h2>
-        <p class="sec-sub">Run this in an empty directory to open the nightly app and session picker. Linux downloads prebuilt binaries; macOS and BSD build from the embedded source.</p>
-        <p class="install-links"><a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#quick-start">Verify &amp; Install Guide</a> · <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#building-from-source">Building from source</a></p>
-        <div class="code-wrap">
-          <div class="code-head">
-            <span>Linux, macOS &amp; BSD · Pre-alpha</span>
-            <button type="button" id="copy-btn" aria-live="polite">Copy</button>
-          </div>
-<pre class="code-block" id="clone-cmd">curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t
-chmod +x n2t
-./n2t</pre>
+        <div class="eyebrow">Install</div>
+        <h2 class="sec-title">Try the nightly build</h2>
+        <p class="sec-sub">Start in an empty directory on a Linux desktop. Download the pre-alpha launcher and checksum from the same <a href="https://github.com/hugoocoto/n2t/releases/tag/nightly">nightly release</a>. The launcher opens the session picker after setup.</p>
+        <div class="code-head">
+          <span>Linux · Download, verify and run</span>
+          <button type="button" id="copy-btn" aria-live="polite">Copy</button>
         </div>
-        <p class="connect-intro">Replace <code>user@host</code> with your <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-connections-and-recovery">SSH login</a>. Make sure SSH can find <code>n2t</code> on the host’s PATH and sign in without a prompt. In the download directory, use <code>./n2t</code> locally.</p>
-        <div class="cards connect-grid">
-          <article>
-            <h3>From your laptop or desktop (SSH)</h3>
-            <p>Use <code>-c</code> to reopen the last viewer you closed or detached. If a temporary app stopped when you closed it, this can rerun its command and repeat any side effects.</p>
-<pre class="code-block">n2t --host user@host -c
-# or list sessions: n2t --host user@host list</pre>
-          </article>
-          <article>
-            <h3>From your phone (Termux)</h3>
-            <p>Follow the <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#termux-and-headless-hosts">Termux setup</a>, then replace <code>ID</code> with a terminal session ID.</p>
-<pre class="code-block">n2t --host user@host attach ID --viewer tui</pre>
-          </article>
-          <article>
-            <h3>Remote graphical app or game</h3>
-            <p>Install the Wayland plugin and SuperTuxKart on the host, then launch the game from your desktop.</p>
-<pre class="code-block">n2t --host user@host wl supertuxkart</pre>
-          </article>
+        <pre class="code-block" id="clone-cmd">curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t &amp;&amp;
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t.sha256 &amp;&amp;
+sha256sum -c n2t.sha256 &amp;&amp; chmod +x n2t &amp;&amp; ./n2t</pre>
+        <p class="note">Look for <code>n2t: OK</code>. If verification fails, stop and download both files again. The launcher checks the app and runtime archives and can fall back to a <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#building-from-source">source build</a>.</p>
+        <div class="row" id="ssh">
+          <div>
+            <h3>Attach over SSH</h3>
+            <p>Install n2t on both machines. Replace <code>user@host</code> with your login. SSH needs to find <code>n2t</code> on the host’s noninteractive PATH. The <code>--host</code> option needs <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-connections-and-recovery">SSH access without a prompt</a>.</p>
+            <p>Use <code>./n2t</code> in the download directory. List sessions first, then replace <code>ID</code> with a running session’s ID.</p>
+          </div>
+          <dl class="commands">
+            <dt>Find a session</dt>
+            <dd><code>n2t --host user@host list</code></dd>
+            <dt>Desktop viewer</dt>
+            <dd><code>n2t --host user@host attach ID</code></dd>
+            <dt>Termux · Terminal sessions</dt>
+            <dd><code>n2t --host user@host attach ID --viewer tui</code></dd>
+          </dl>
         </div>
       </div>
     </section>
 
-    <section class="block alt" id="docs" tabindex="-1" data-bg="4">
+    <section class="block alt" id="compatibility" tabindex="-1" data-bg="4">
       <div class="wrap">
-        <div class="eyebrow">Explore</div>
-        <h2 class="sec-title">Docs, plugins &amp; specifications</h2>
-        <div class="doc-list">
-          <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#quick-start">Install &amp; User Guide</a>
-          <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#configuration">Plugins &amp; Lua Config</a>
-          <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/pipelines.md">Display Pipelines &amp; H.264</a>
-          <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>
-          <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol 1.2 RFC (PDF)</a>
-          <div class="doc-link">
-            <a href="https://github.com/hugoocoto/n2t/releases/tag/nightly">Nightly Releases</a>,
-            <a href="https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md">Roadmap</a> &amp;
-            <a href="https://github.com/hugoocoto/n2t/blob/main/CONTRIBUTING.md">Contributing</a>
+        <div class="eyebrow">Compatibility</div>
+        <h2 class="sec-title" id="platforms">Where can I run n2t?</h2>
+        <table aria-labelledby="platforms">
+          <thead>
+            <tr><th scope="col">Platform</th><th scope="col">Status</th><th scope="col">Host</th><th scope="col">Viewer</th><th scope="col">Distribution</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M7 9C7 6 7 2 12 2s5 4 5 7c0 3 4 5 3 9l2 3-6 1-1-2H9l-1 2-6-1 2-3c-1-4 3-6 3-9Z"/><path d="m9 9 3 2 3-2M11 7h.1M13 7h.1M8 13l-2 4m10-4 2 4"/></svg>
+                Linux
+              </th>
+              <td data-label="Status"><span class="status primary">Primary</span></td>
+              <td data-label="Host">Terminal, Wayland and X11</td>
+              <td data-label="Viewer">SDL desktop and TUI</td>
+              <td data-label="Distribution"><span><a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#linux-builds">Prebuilt archives</a> for x86-64 and ARM64, glibc or musl</span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M17 3q-1 4-5 4 0-3 5-4Zm3 7c-5 2-4 7 0 8-3 6-5 3-8 3s-5 3-8-4C1 10 5 6 10 8l2 1c3-2 6-2 8 1Z"/></svg>
+                macOS
+              </th>
+              <td data-label="Status"><span class="status source">Source build</span></td>
+              <td data-label="Host">Terminal</td>
+              <td data-label="Viewer">SDL desktop and TUI</td>
+              <td data-label="Distribution"><span>ARM64 or x86-64 under Rosetta. Validation pending.</span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 10Q2 7 3 3q4 0 7 3a8 8 0 0 1 4 0q3-3 7-3 1 4-1 8A8.5 8.5 0 1 1 4 10Z"/><path d="M7 12q-1 5 4 6m4-8 4-5"/></svg>
+                FreeBSD
+              </th>
+              <td data-label="Status"><span class="status source">Source build</span></td>
+              <td data-label="Host">Terminal</td>
+              <td data-label="Viewer">SDL desktop and TUI</td>
+              <td data-label="Distribution"><span>x86-64 · Build with GNU Make (gmake)</span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="m6 8 4 4-4 4m7 0h5"/></svg>
+                Termux
+              </th>
+              <td data-label="Status"><span class="status documented">Documented</span></td>
+              <td data-label="Host">Headless terminal</td>
+              <td data-label="Viewer">TUI · One terminal grid</td>
+              <td data-label="Distribution"><span><a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#termux-and-headless-hosts">Headless build</a> on Android ARM64</span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="m7 8-2-4m12 4 2-4M2 17a10 10 0 0 1 20 0ZM8 13h.2m7.6 0h.2"/></svg>
+                Android
+              </th>
+              <td data-label="Status"><span class="status alpha">Alpha</span></td>
+              <td data-label="Host">No</td>
+              <td data-label="Viewer">Native ARM64 app</td>
+              <td data-label="Distribution"><span><a href="https://github.com/hugoocoto/n2t/blob/main/docs/android-releases.md">Google Play internal testing</a> only</span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>
+                Browser/WASM
+              </th>
+              <td data-label="Status"><span class="status experimental">Experimental</span></td>
+              <td data-label="Host">No</td>
+              <td data-label="Viewer">WebSocket viewer</td>
+              <td data-label="Distribution"><span><a href="https://github.com/hugoocoto/n2t/blob/main/gui/wasm/README.md">Separate Emscripten build</a></span></td>
+            </tr>
+            <tr>
+              <th scope="row">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3 5 21 2v20L3 19ZM11 4v16M3 12h18"/></svg>
+                Windows
+              </th>
+              <td data-label="Status"><span class="status planned">Planned</span></td>
+              <td data-label="Host">No native server</td>
+              <td data-label="Viewer">Native client deferred</td>
+              <td data-label="Distribution"><span>No native release. Run the Linux build in <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#wsl2-manual-checklist">Ubuntu on WSL2</a>.</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note">The macOS and FreeBSD builds omit the Wayland and X11 bridges and the H.264 helper. See <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#platform-support">platform support and test coverage</a>.</p>
+        <div class="row">
+          <h3>Archives and plugins</h3>
+          <div>
+            <p><a href="https://github.com/hugoocoto/n2t/blob/main/LICENSING.md">Public binary archives</a> include the SDL and TUI viewers, terminal, tabs, picker, commands, board and image plugins. Linux archives include Wayland and X11 when built.</p>
+            <p>Development builds can add <code>nvim</code>, <code>pdf</code>, <code>files</code> and <code>web</code> (requires CEF). Public archives omit these four plugins and the prebuilt H.264 helper. To add video, check the <a href="https://github.com/hugoocoto/n2t/blob/main/video/README.md#install-from-a-release">requirements</a> and run <code>n2t install video</code> on both Linux machines.</p>
+          </div>
+        </div>
+        <div class="row">
+          <h3>Iroh P2P and SSH</h3>
+          <div>
+            <p>Prebuilt Linux archives include <code>n2t-iroh</code>. The Android alpha can use it to reach SSH over a peer-to-peer connection or through a relay. SSH still authenticates the user and checks the host key.</p>
+            <p>Live local <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-pairing-and-iroh">SSH pairing</a> can start the helper automatically. Iroh uses LAN discovery and external discovery and relay services that can see connection metadata. Use <code>n2t pair --no-iroh</code> for direct SSH pairing. This leaves any running helper active.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="docs" tabindex="-1" data-bg="4">
+      <div class="wrap">
+        <div class="eyebrow">Docs</div>
+        <h2 class="sec-title">Guides and specifications</h2>
+        <div class="row">
+          <h3>Get started</h3>
+          <div class="references">
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#quick-start">Install and user guide</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#configuration">Plugins and Lua configuration</a>
+          </div>
+        </div>
+        <div class="row">
+          <h3>Explore the protocol</h3>
+          <div class="references">
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/pipelines.md">Display pipelines</a>
+            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical paper (PDF)</a>
+            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol RFC (PDF)</a>
+          </div>
+        </div>
+        <div class="row">
+          <h3>Follow development</h3>
+          <div class="references">
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/releases/tag/nightly">Nightly releases</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md">Roadmap</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/CONTRIBUTING.md">Contributing</a>
           </div>
         </div>
       </div>
@@ -232,7 +350,7 @@ chmod +x n2t
   <footer>
     <div class="wrap foot-inner">
       <div class="brand">
-        <img src="assets/logo.svg" alt="n2t">
+        <img src="assets/wordmark-slate.svg" alt="n2t">
         <span>&copy; 2026 Hugo Coto Fl&oacute;rez &middot; GPLv3 core &amp; apps, LGPL-3.0-only plugin SDK</span>
       </div>
       <div class="foot-links">
@@ -246,172 +364,5 @@ chmod +x n2t
       </div>
     </div>
   </footer>
-
-  <script>
-    {
-      const header = document.querySelector('.nav-home');
-      const toggle = header.querySelector('.nav-menu-toggle');
-      const links = document.getElementById('home-navigation');
-      const mobileInstall = header.querySelector('.nav-cta-mobile');
-      const desktopInstall = header.querySelector('.nav-cta-desktop');
-      const isOpen = () => toggle.getAttribute('aria-expanded') === 'true';
-      const setOpen = open => toggle.setAttribute('aria-expanded', String(open));
-
-      toggle.addEventListener('click', () => setOpen(!isOpen()));
-      document.addEventListener('keydown', event => {
-        if (event.key === 'Escape' && isOpen()) {
-          setOpen(false);
-          toggle.focus();
-        }
-      });
-      document.addEventListener('focusin', event => {
-        if (isOpen() && !header.contains(event.target)) setOpen(false);
-      });
-      document.addEventListener('click', event => {
-        if (!isOpen() || toggle.contains(event.target)) return;
-        const control = event.target.closest('a, button, [tabindex]');
-        if (links.contains(event.target) && !control) return;
-        const active = document.activeElement;
-        setOpen(false);
-        if (!control && (active === document.body || links.contains(active))) {
-          toggle.focus({ preventScroll: true });
-        }
-      });
-      const desktop = matchMedia('(min-width: 801px)');
-      function syncNav() {
-        // Capture focus before changing which controls are visible.
-        const active = document.activeElement;
-        header.classList.toggle('nav-mobile', !desktop.matches);
-        setOpen(false);
-        if (desktop.matches) {
-          if (active === mobileInstall) desktopInstall.focus();
-          if (active === toggle) links.querySelector('a').focus();
-        } else if (links.contains(active)) {
-          (active === desktopInstall ? mobileInstall : toggle).focus();
-        }
-      }
-      desktop.addEventListener('change', syncNav);
-      syncNav();
-      header.classList.add('nav-ready');
-    }
-
-    const video = document.getElementById('promo-video');
-    const sound = document.getElementById('promo-sound');
-    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-    let userPaused = false;
-    let userMuted = false;
-    let inView = false;
-
-    function setMuted(muted) {
-      video.muted = muted;
-      sound.textContent = muted ? 'Sound off · Click for audio' : 'Mute';
-      sound.setAttribute('aria-pressed', String(!muted));
-    }
-
-    async function playPromo(autoplay = false) {
-      try {
-        await video.play();
-      } catch (error) {
-        if (autoplay && error.name === 'NotAllowedError' && !video.muted &&
-            inView && !userPaused && !reducedMotion.matches) {
-          setMuted(true);
-          await playPromo();
-        } else if (error.name !== 'AbortError') {
-          console.warn('Promo playback failed', error);
-        }
-      }
-    }
-
-    function updatePlayback() {
-      if (!inView) {
-        video.pause();
-      } else if (video.paused && !reducedMotion.matches && !userPaused) {
-        setMuted(userMuted);
-        playPromo(true);
-      }
-    }
-
-    new IntersectionObserver(([entry]) => {
-      inView = entry.isIntersecting && entry.intersectionRatio >= 0.35;
-      updatePlayback();
-    }, { threshold: 0.35 }).observe(video);
-
-    video.addEventListener('click', () => {
-      userPaused = !video.paused;
-      if (userPaused) {
-        video.pause();
-      } else {
-        playPromo();
-      }
-    });
-    video.addEventListener('keydown', event => {
-      if (event.key === ' ' || event.key === 'Enter') {
-        event.preventDefault();
-        if (!event.repeat) video.click();
-      }
-    });
-    sound.addEventListener('click', () => {
-      userMuted = !video.muted;
-      setMuted(userMuted);
-      if (!userMuted) {
-        userPaused = false;
-        playPromo();
-      }
-    });
-
-    const frames = document.querySelectorAll('.bg-frame');
-    function showFrame(index) {
-      frames.forEach((frame, i) => frame.classList.toggle('is-active', i === index));
-    }
-    const backgrounds = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) showFrame(Number(entry.target.dataset.bg));
-      }
-    }, { rootMargin: '-35% 0px -35% 0px' });
-
-    function updateBackgrounds() {
-      if (reducedMotion.matches) {
-        backgrounds.disconnect();
-        showFrame(0);
-      } else {
-        document.querySelectorAll('[data-bg]').forEach(section => backgrounds.observe(section));
-      }
-    }
-    updateBackgrounds();
-    reducedMotion.addEventListener('change', () => {
-      if (reducedMotion.matches) video.pause();
-      else updatePlayback();
-      updateBackgrounds();
-    });
-
-    const copy = document.getElementById('copy-btn');
-    const commands = document.getElementById('clone-cmd');
-    let reset;
-    copy.addEventListener('click', async () => {
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(commands.textContent);
-        copied = true;
-      } catch {
-        const field = document.createElement('textarea');
-        field.value = commands.textContent;
-        field.readOnly = true;
-        field.className = 'copy-fallback';
-        document.body.append(field);
-        field.select();
-        try {
-          copied = document.execCommand('copy');
-        } catch {
-          copied = false;
-        }
-        field.remove();
-        copy.focus();
-        if (!copied) window.getSelection().selectAllChildren(commands);
-      }
-      copy.textContent = copied ? 'Copied' : 'Copy manually';
-      clearTimeout(reset);
-      reset = setTimeout(() => copy.textContent = 'Copy', 2000);
-    });
-  </script>
 </body>
 </html>

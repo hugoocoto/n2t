@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" role="img" aria-labelledby="title desc">
+  <title id="title">Detach and reconnect</title>
+  <desc id="desc">Detach the desktop viewer. Apps keep running on the Linux host. Reconnect from a laptop over SSH or open a shell in Termux.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="6" r="1" fill="#94A3B8" opacity=".16"/>
+    </pattern>
+    <radialGradient id="light">
+      <stop stop-color="#DF91AC" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#DF91AC" stop-opacity="0"/>
+    </radialGradient>
+    <g id="panes" stroke-width="4" fill="none">
+      <path stroke="#DF91AC" d="M-58-20l9 8-9 8m16 0h14"/>
+      <path stroke="#94A3B8" d="M-58 11h30m-30 11h17"/>
+      <rect x="-9" y="-28" width="72" height="58" rx="5" fill="#CBD5E1" fill-opacity=".09" stroke="#CBD5E1" stroke-width="2"/>
+      <path d="M-9-13h72M0-21h5" stroke="#CBD5E1" stroke-width="2"/>
+      <path d="M2 17l15-14 10 8L39 0l14 17" stroke="#DF91AC" stroke-width="3"/>
+    </g>
+  </defs>
+  <rect width="1000" height="300" rx="20" fill="#0D1017" fill-opacity=".72"/>
+  <rect x="1" y="1" width="998" height="298" rx="19" fill="url(#grid)" stroke="#FFFFFF" stroke-opacity=".08" stroke-width="2"/>
+  <ellipse cx="451" cy="150" rx="195" ry="150" fill="url(#light)"/>
+  <g font-family="Inter, system-ui, sans-serif" font-weight="650" font-size="32" fill="#F8FAFC" text-anchor="middle" stroke-linecap="round" stroke-linejoin="round">
+    <text x="146" y="61">Detach</text>
+    <text x="451" y="61" fill="#DF91AC">Linux host</text>
+    <text x="797" y="61">Reconnect</text>
+    <g transform="translate(146 150)">
+      <rect x="-84" y="-54" width="168" height="100" rx="10" fill="#11151E" stroke="#CBD5E1" stroke-width="3"/>
+      <path d="M0 47v14m-25 0h50" stroke="#CBD5E1" stroke-width="4"/>
+      <use href="#panes"/>
+    </g>
+    <g transform="translate(451 154)">
+      <g fill="#11151E" stroke="#DF91AC" stroke-width="3">
+        <rect x="-76" y="-53" width="152" height="46" rx="10"/>
+        <rect x="-76" y="7" width="152" height="46" rx="10"/>
+        <path d="M12-36h45M12-24h45M12 24h45M12 36h45" stroke-opacity=".55"/>
+        <g fill="#F8FAFC" stroke="none">
+          <circle cx="-52" cy="-30" r="6"/><circle cx="-52" cy="30" r="6"/>
+          <circle cx="-32" cy="-30" r="4" opacity=".55"/><circle cx="-32" cy="30" r="4" opacity=".55"/>
+        </g>
+      </g>
+    </g>
+    <g fill="none" stroke="#DF91AC" stroke-width="4">
+      <path d="M254 154h98" stroke-dasharray="6 12"/>
+      <path d="M342 145l10 9-10 9"/>
+      <path d="M551 154h17q17 0 17-17v-6q0-17 17-17h29M568 154q17 0 17 17v32q0 17 17 17h29"/>
+      <path d="M621 105l10 9-10 9"/><path d="M621 211l10 9-10 9"/>
+    </g>
+    <g transform="translate(694 112) scale(.47)">
+      <rect x="-81" y="-51" width="162" height="98" rx="8" fill="#0D1017" stroke="#CBD5E1" stroke-width="6"/>
+      <path d="M-97 47H97l-9 10H-88z" fill="#94A3B8"/>
+      <path d="M-16 51h32" stroke="#11151E" stroke-width="6"/>
+      <use href="#panes"/>
+    </g>
+    <g transform="translate(694 220)">
+      <rect x="-24" y="-40" width="48" height="80" rx="8" stroke="#CBD5E1" stroke-width="3" fill="#11151E"/>
+      <path stroke="#DF91AC" stroke-width="3" d="M-12-10l8 7-8 7m14 0h9" fill="none"/>
+      <path d="M-6 31H6" stroke="#94A3B8" stroke-width="3"/>
+    </g>
+    <g font-size="25" font-weight="500" fill="#CBD5E1">
+      <text x="146" y="261">Desktop viewer</text>
+      <text x="451" y="261">Apps stay open</text>
+    </g>
+    <g font-size="27" text-anchor="start">
+      <text x="758" y="123">Laptop <tspan fill="#DF91AC">· SSH</tspan></text>
+      <text x="758" y="229">Termux shell</text>
+    </g>
+  </g>
+</svg>

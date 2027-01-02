@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" role="img" aria-labelledby="title desc">
+  <title id="title">How n2t delivers a workspace</title>
+  <desc id="desc">Linux apps run beside n2t-server. The server sends drawing commands and image tiles over SSH to the native viewer, which renders them locally.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="6" r="1" fill="#94A3B8" opacity=".16"/>
+    </pattern>
+    <radialGradient id="light">
+      <stop stop-color="#DF91AC" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#DF91AC" stop-opacity="0"/>
+    </radialGradient>
+    <g id="panes" stroke-width="4" fill="none">
+      <path stroke="#DF91AC" d="M-58-20l9 8-9 8m16 0h14"/>
+      <path stroke="#94A3B8" d="M-58 11h30m-30 11h17"/>
+      <rect x="-9" y="-28" width="72" height="58" rx="5" fill="#CBD5E1" fill-opacity=".09" stroke="#CBD5E1" stroke-width="2"/>
+      <path d="M-9-13h72M0-21h5" stroke="#CBD5E1" stroke-width="2"/>
+      <path d="M2 17l15-14 10 8L39 0l14 17" stroke="#DF91AC" stroke-width="3"/>
+    </g>
+  </defs>
+  <rect width="1000" height="300" rx="20" fill="#0D1017" fill-opacity=".72"/>
+  <rect x="1" y="1" width="998" height="298" rx="19" fill="url(#grid)" stroke="#FFFFFF" stroke-opacity=".08" stroke-width="2"/>
+  <ellipse cx="500" cy="150" rx="195" ry="150" fill="url(#light)"/>
+  <g font-family="Inter, system-ui, sans-serif" font-weight="650" font-size="32" fill="#F8FAFC" text-anchor="middle" stroke-linecap="round" stroke-linejoin="round">
+    <text x="158" y="61">Linux apps</text>
+    <text x="500" y="61" fill="#DF91AC">n2t-server</text>
+    <text x="842" y="61">Native viewer</text>
+    <g transform="translate(158 154)">
+      <rect x="-84" y="-56" width="146" height="91" rx="9" stroke="#94A3B8" stroke-width="3" fill="#11151E"/>
+      <path d="M-70-44h3m8 0h3m8 0h3" stroke="#94A3B8" stroke-width="4"/>
+      <rect x="-64" y="-34" width="146" height="91" rx="9" stroke="#CBD5E1" stroke-width="3" fill="#11151E"/>
+      <use href="#panes" x="8" y="11"/>
+    </g>
+    <g transform="translate(500 154)">
+      <g fill="#11151E" stroke="#DF91AC" stroke-width="3">
+        <rect x="-76" y="-53" width="152" height="46" rx="10"/>
+        <rect x="-76" y="7" width="152" height="46" rx="10"/>
+        <path d="M12-36h45M12-24h45M12 24h45M12 36h45" stroke-opacity=".55"/>
+        <g fill="#F8FAFC" stroke="none">
+          <circle cx="-52" cy="-30" r="6"/><circle cx="-52" cy="30" r="6"/>
+          <circle cx="-32" cy="-30" r="4" opacity=".55"/><circle cx="-32" cy="30" r="4" opacity=".55"/>
+        </g>
+      </g>
+    </g>
+    <g transform="translate(842 154)">
+      <rect x="-81" y="-51" width="162" height="98" rx="8" fill="#0D1017" stroke="#CBD5E1" stroke-width="3"/>
+      <path d="M-97 47H97l-9 10H-88z" fill="#94A3B8"/>
+      <path d="M-16 51h32" stroke="#11151E" stroke-width="3"/>
+      <use href="#panes"/>
+    </g>
+    <g fill="none" stroke="#DF91AC" stroke-width="4">
+      <path d="M267 154h130m206 0h116"/>
+      <path d="M387 145l10 9-10 9"/><path d="M709 145l10 9-10 9"/>
+    </g>
+    <g font-size="24" fill="#DF91AC">
+      <text x="332" y="133">Local</text>
+      <text x="661" y="133">SSH</text>
+    </g>
+    <g font-size="25" font-weight="500" fill="#CBD5E1">
+      <text x="158" y="261">Shells &amp; GUI apps</text>
+      <text x="500" y="261">Draw commands &amp; tiles</text>
+      <text x="842" y="261">Local rendering</text>
+    </g>
+  </g>
+</svg>
