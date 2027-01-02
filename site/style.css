@@ -132,7 +132,7 @@ button {
 .nav-home.nav-mobile .nav-cta-desktop,
 .nav-home.nav-mobile .nav-menu-toggle[aria-expanded="false"] + .nav-links { display: none; }
 .nav-home .nav-links a:not(.nav-cta):hover, .nav-home .nav-menu-toggle:hover { color: var(--accent); }
-.nav-home .nav-cta {
+.nav-home .nav-cta, a.android-button {
   padding: 8px 16px;
   border: 1px solid var(--accent);
   border-radius: 6px;
@@ -140,7 +140,7 @@ button {
   color: var(--white);
   font-weight: 700;
 }
-.nav-home .nav-cta:hover { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.nav-home .nav-cta:hover, a.android-button:hover { background: color-mix(in srgb, var(--accent) 30%, transparent); }
 
 /* 09 Dark Mirror */
 .hero { position: relative; padding: clamp(36px, 5vw, 72px) 0 44px; }
@@ -307,6 +307,26 @@ kbd { font: .9em var(--mono); color: var(--text-strong); }
 .perf-bar { display: block; height: 7px; background: var(--muted); margin-top: 6px; }
 dd:last-child .perf-bar { background: var(--accent); }
 .bench + .references { border-top: 1px solid var(--border-strong); padding-top: 20px; }
+
+/* Android closed alpha */
+.android { max-width: 640px; padding-top: clamp(32px, 6vw, 64px); }
+.android-steps { margin: 0 0 32px; padding-left: 24px; font-size: 16px; }
+.android-steps li { padding-left: 6px; }
+.android-steps li + li { margin-top: 24px; }
+.android-steps li::marker { color: var(--accent); font-family: var(--mono); }
+a.android-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  width: 100%;
+  text-align: center;
+}
+.android-steps .android-button { margin-top: 10px; }
+#install .android-button { margin-bottom: 32px; color: var(--white); text-decoration: none; }
+@media (min-width: 801px) {
+  #install .android-button { width: auto; }
+}
 
 /* Install and SSH */
 .code-head {

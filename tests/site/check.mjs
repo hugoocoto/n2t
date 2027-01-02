@@ -19,6 +19,7 @@ for (const entry of readdirSync(root, { recursive: true, withFileTypes: true }))
     files.set('/' + relative(root, path), path);
 }
 files.set('/', files.get('/index.html'));
+for (const path of ['/android', '/privacy']) files.set(path, files.get(path + '.html'));
 
 test('authored UI and all SVGs omit Sand', () => {
     for (const [name, path] of files) {
@@ -57,14 +58,15 @@ test('new assets are present and within size budgets', () => {
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium' });
 after(() => browser.close());
 
-async function inspect({ home, sections, installCommand, logos }) {
+async function inspect({ file, sections, installCommand, logos }) {
     const errors = [];
     function check(ok, message) {
         if (!ok) errors.push(message);
     }
 
-    const canonical = location.origin + (home ? '/' : '/brand.html');
-    const social = location.origin + '/assets/social/' + (home ? 'homepage' : 'brand') + '.jpg';
+    const home = file === 'index.html';
+    const canonical = location.origin + (home ? '/' : '/' + file);
+    const social = location.origin + '/assets/social/' + (file === 'brand.html' ? 'brand' : 'homepage') + '.jpg';
     const meta = name => document.querySelector(`meta[name="${name}"], meta[property="${name}"]`)?.content.trim();
     check(document.title.trim() && document.documentElement.lang, 'Missing title or language');
     check(meta('viewport')?.includes('width=device-width'), 'Missing responsive viewport');
@@ -107,8 +109,14 @@ async function inspect({ home, sections, installCommand, logos }) {
         if (declared) check(Number(declared) === actual, 'Incorrect og:image:' + dimension);
     }
     await document.fonts.ready;
+    const visible = el => el?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && el.getBoundingClientRect().width > 0;
+    function checkAndroidButton(link, label, href) {
+        check(visible(link) && link.tabIndex === 0 && link.innerText.trim().replace(/\s+/g, ' ') === label &&
+            link.getAttribute('href') === href, 'Expected keyboard-accessible link: ' + label + ' → ' + href);
+        const rect = link?.getBoundingClientRect();
+        check(rect?.width >= 44 && rect.height >= 44, 'Expected a 44px touch target for ' + label);
+    }
     if (home) {
-        const visible = el => el?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && el.getBoundingClientRect().width > 0;
         const promo = document.querySelector('.hero #promo video#promo-video');
         check(visible(promo) && promo.playsInline && promo.preload === 'metadata' && !promo.controls &&
             promo.tabIndex === 0 && promo.getAttribute('aria-label')?.trim() &&
@@ -120,6 +128,7 @@ async function inspect({ home, sections, installCommand, logos }) {
         check(document.querySelector('script[src="main.js"]'), 'Missing external main.js');
         check(document.querySelector('#install #clone-cmd')?.textContent === installCommand,
             'Expected the exact verified nightly install command');
+        checkAndroidButton(document.querySelector('#install a.android-button'), 'Download for Android', '/android');
         for (const pdf of ['paper/n2t-paper.pdf', 'rfc/n2t-protocol.pdf']) {
             const url = 'https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/' + pdf;
             check([...document.links].some(a => a.href === url && visible(a)), 'Missing direct link to ' + pdf);
@@ -139,6 +148,9 @@ async function inspect({ home, sections, installCommand, logos }) {
             const name = heading?.innerText.trim();
             check(visible(heading) && platforms.delete(name), 'Unexpected or duplicate platform: ' + name);
             check(visible(heading?.querySelector('svg')), 'Missing inline platform icon for ' + name);
+            if (name === 'Android') {
+                check(visible(row.querySelector('a[href="/android"]')), 'Missing Android compatibility link');
+            }
             for (const [i, label] of columns.entries()) {
                 if (i) check(row.cells[i]?.dataset.label === label, 'Missing ' + label + ' label for ' + name);
             }
@@ -183,6 +195,29 @@ async function inspect({ home, sections, installCommand, logos }) {
             const actual = small.getBoundingClientRect().width;
             check(Math.abs(actual - expected) < 1, after + ' bar width ' + actual + ', expected ' + expected);
         }
+    } else if (file === 'android') {
+        const steps = document.querySelector('ol.android-steps')?.querySelectorAll(':scope > li') || [];
+        const actions = [
+            ['Join the testers group', 'https://groups.google.com/g/n2t-android-testers'],
+            ['Become a tester', 'https://play.google.com/apps/testing/org.n2t.android'],
+            ['Install n2t', 'https://play.google.com/store/apps/details?id=org.n2t.android'],
+        ];
+        check(steps.length === actions.length, 'Expected three ordered Android steps');
+        for (const [i, [label, href]] of actions.entries()) {
+            checkAndroidButton(steps[i]?.querySelector('a.android-button'), label, href);
+        }
+        const guidance = document.querySelector('main')?.innerText.replace(/\s+/g, ' ') || '';
+        for (const pattern of [
+            /closed alpha/i, /(?:same|one) Google account/i, /Play Store/i,
+            /automatic/i, /(?:no|without)\b.*approval|approval (?:is )?not/i,
+            /accept.*invit/i, /enrol.*once|one[- ]time enrol/i,
+            /updates?.*Google Play|Google Play.*updates?/i,
+        ]) {
+            check(pattern.test(guidance), 'Missing Android guidance: ' + pattern);
+        }
+        for (const href of ['https://github.com/hugoocoto/n2t/issues', '/privacy']) {
+            check(visible(document.querySelector(`a[href="${href}"]`)), 'Missing Android link: ' + href);
+        }
     } else {
         for (const name of Object.keys(logos)) {
             const path = 'assets/' + name + '.svg';
@@ -193,7 +228,9 @@ async function inspect({ home, sections, installCommand, logos }) {
     const { scrollWidth, clientWidth } = document.documentElement;
     check(scrollWidth <= clientWidth, `Horizontal overflow: ${scrollWidth} > ${clientWidth}`);
     const refs = [...document.querySelectorAll('a[href], link[href], [src], [poster]')].flatMap(el =>
-        ['href', 'src', 'poster'].filter(attr => el.hasAttribute(attr)).map(attr => el.getAttribute(attr)));
+        ['href', 'src', 'poster'].filter(attr => el.hasAttribute(attr)).map(attr => ({
+            ref: el.getAttribute(attr), resource: attr !== 'href' || !el.matches('a'),
+        })));
     return { errors, refs, ids };
 }
 
@@ -368,7 +405,7 @@ for (const js of [true, false]) {
             const errors = new Set();
             const ids = new Map();
             const fragments = [];
-            for (const file of ['index.html', 'brand.html']) {
+            for (const file of ['index.html', 'brand.html', 'android']) {
                 const home = file === 'index.html';
                 const page = await browser.newPage({
                     viewport: { width, height: home && width === 320 ? 568 : 900 },
@@ -395,16 +432,17 @@ for (const js of [true, false]) {
                     }, true);
                 }, js);
                 await page.goto(origin + '/' + file);
-                const result = await page.evaluate(inspect, { home, sections, installCommand, logos });
+                const result = await page.evaluate(inspect, { file, sections, installCommand, logos });
                 result.errors.forEach(fail);
                 ids.set('/' + file, result.ids);
-                for (const ref of result.refs) {
+                for (const { ref, resource } of result.refs) {
                     if (!ref.trim() || !URL.canParse(ref, page.url())) {
                         fail('Invalid link: ' + ref);
                         continue;
                     }
                     const url = new URL(ref, page.url());
                     if (url.origin !== origin) {
+                        if (file === 'android' && resource) fail('External resource: ' + ref);
                         if (!['https:', 'mailto:', 'tel:', 'data:'].includes(url.protocol)) fail('Invalid URL: ' + ref);
                         continue;
                     }
