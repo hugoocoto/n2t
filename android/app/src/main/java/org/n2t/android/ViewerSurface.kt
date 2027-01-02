@@ -144,7 +144,7 @@ internal fun scrollDelta(last: Cursor, point: Cursor, density: Float, slop: Int)
 
 // Points stay in contact order even if Android reorders the pointer indices.
 internal abstract class ViewerGesture(val target: Fit, cursor: Cursor?, private val density: Float,
-                                      private val slop: Int) {
+                                      private val slop: Int, private val directDrag: Boolean = false) {
     private enum class Motion { WAIT, ARMED, DRAG, CURSOR, SCROLL, PAN, PINCH, DONE }
 
     private val trackpad = cursor != null
@@ -236,7 +236,8 @@ internal abstract class ViewerGesture(val target: Fit, cursor: Cursor?, private 
         if (motion == Motion.WAIT || motion == Motion.ARMED) {
             if (center.distance(start) <= slop) return center
             motion = when {
-                motion == Motion.ARMED -> if (pointer(point, 1, 1)) Motion.DRAG else Motion.DONE
+                motion == Motion.ARMED || directDrag && !trackpad && fingers == 1 && zoom.factor == 1f ->
+                    if (pointer(point, 1, 1)) Motion.DRAG else Motion.DONE
                 trackpad && fingers == 1 -> Motion.CURSOR
                 !trackpad && zoom.factor > 1f -> Motion.PAN
                 // Standalone scroll carries no coordinates, so position the pointer first.
@@ -722,7 +723,7 @@ internal class ViewerSurface(context: Context, private val status: (String, Bool
     @Volatile private var gesture: Gesture? = null
 
     private inner class Gesture(target: Fit) :
-        ViewerGesture(target, viewport.cursor, density, config.scaledTouchSlop), Runnable {
+        ViewerGesture(target, viewport.cursor, density, config.scaledTouchSlop, client.directDrag), Runnable {
         override fun pointer(point: Cursor, action: Int, button: Int): Boolean {
             if (trackpadMode && viewport.cursor != point) viewport = viewport.copy(cursor = point)
             val sent = client.pointer(target.x(point.x), target.y(point.y), button, action, mods, target.stamp)

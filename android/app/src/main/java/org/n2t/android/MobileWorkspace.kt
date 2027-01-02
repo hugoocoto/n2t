@@ -72,8 +72,8 @@ internal data class MobileState(val sequence: Long, val selected: MobileKey?, va
 internal data class MobileTab(val key: MobileKey, val spectator: Boolean = false, val group: String = "")
 
 // Local tab metadata only. Never persist session names, commands, paths or snapshot bodies.
-internal class MobileGroups(private val prefs: SharedPreferences, profile: HostProfile) {
-    private val storageKey: String
+internal class MobileGroups() {
+    private var persist: ((String) -> Unit)? = null
     private val members = linkedMapOf<MobileKey, String>()
     private val groups = linkedSetOf<String>()
     val names get() = groups.toList()
@@ -84,11 +84,12 @@ internal class MobileGroups(private val prefs: SharedPreferences, profile: HostP
     var selected: MobileTab? = null
         private set
 
-    init {
+    constructor(prefs: SharedPreferences, profile: HostProfile) : this() {
         val host = if ('%' in profile.host) profile.host else profile.host.lowercase()
         val endpoint = listOf(host, profile.port, profile.sshUser, profile.sshHostKey).joinToString("\u0000")
-        storageKey = MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray())
+        val storageKey = MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray())
             .joinToString("") { "%02x".format(it) }
+        persist = { prefs.edit().putString(storageKey, it).apply() }
         val saved = prefs.getString(storageKey, null)
         if (saved != null) try {
             val root = JSONObject(saved)
@@ -154,6 +155,7 @@ internal class MobileGroups(private val prefs: SharedPreferences, profile: HostP
     }
 
     private fun save() {
+        val write = persist ?: return
         val rows = JSONArray()
         val open = tabs.associateBy { it.key }
         for (key in open.keys + members.keys) {
@@ -162,6 +164,6 @@ internal class MobileGroups(private val prefs: SharedPreferences, profile: HostP
             rows.put(row)
         }
         val data = JSONObject().put("groups", JSONArray(groups.toList())).put("rows", rows)
-        prefs.edit().putString(storageKey, data.toString()).apply()
+        write(data.toString())
     }
 }

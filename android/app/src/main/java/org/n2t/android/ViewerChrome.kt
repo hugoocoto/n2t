@@ -64,7 +64,8 @@ internal data class ViewerChromeState(
     val groups: List<String> = emptyList(),
     val folders: Map<String, String> = emptyMap(),
     val tabPosition: String = "",
-    val canGoPrevious: Boolean = true
+    val canGoPrevious: Boolean = true,
+    val demo: Boolean = false
 )
 
 private val ViewerChromeState.canInput: Boolean
@@ -264,7 +265,7 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
         PanelTitle(if (more) "More" else "Controls", back)
         if (!more) {
             command(ViewerCommand.Keyboard, state.canInput)
-            command(ViewerCommand.Paste, state.canInput)
+            if (!state.demo) command(ViewerCommand.Paste, state.canInput)
             val mode = if (state.trackpad) "Trackpad" else "Touch"
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.trackpad, role = Role.Switch) {
                 dispatch(ViewerCommand.Trackpad)
@@ -306,7 +307,7 @@ private fun ControlMenu(state: ViewerChromeState, more: Boolean, back: () -> Uni
                 }
             }
             command(ViewerCommand.ResetZoom)
-            command(ViewerCommand.Report)
+            if (!state.demo) command(ViewerCommand.Report)
             state.active?.let { row ->
                 N2tHairline(Modifier.padding(vertical = 8.dp))
                 for (action in row.actions) {

@@ -123,7 +123,7 @@ class HostsScreenTest {
         compose.setContent {
             DarkMirrorTheme {
                 HostsScreen(profiles, -1, message.value, { actions.add("scan") }, { actions.add("add") },
-                    {}, {}, { _, _ -> })
+                    {}, { actions.add("demo") }, { actions.add("privacy") }, {}, { _, _ -> })
             }
         }
         val dismiss = compose.onNodeWithContentDescription("Dismiss message")
@@ -135,10 +135,10 @@ class HostsScreenTest {
         compose.onNodeWithText("Connection failed").assertDoesNotExist()
         dismiss.assertDoesNotExist()
 
-        for (action in listOf(hasText("Scan QR"), add)) {
+        for (action in listOf(hasText("Scan QR"), add, hasText("Try offline demo"), hasText("Privacy policy"))) {
             compose.onNode(action).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
         }
-        assertEquals(listOf("scan", "add"), actions)
+        assertEquals(listOf("scan", "add", "demo", "privacy"), actions)
         compose.runOnIdle { message.value = "Host unavailable" }
         compose.onNodeWithText("Host unavailable").assertIsDisplayed()
     }

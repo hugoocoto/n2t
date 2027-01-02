@@ -85,7 +85,7 @@ private fun ActionLabel(icon: Int, label: String) {
 @Composable
 internal fun HostsScreen(
     profiles: List<HostProfile>, lastUsed: Int, message: String,
-    onScan: () -> Unit, onAdd: () -> Unit, onReport: () -> Unit,
+    onScan: () -> Unit, onAdd: () -> Unit, onReport: () -> Unit, onDemo: () -> Unit, onPrivacy: () -> Unit,
     onOpen: (HostProfile) -> Unit, onMore: (HostProfile, String) -> Unit
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -94,6 +94,8 @@ internal fun HostsScreen(
             Row(width.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 AndroidView({ N2tTheme(it).wordmark() }, Modifier.size(76.dp, 28.dp))
+                Spacer(Modifier.weight(1f))
+                TextButton(onPrivacy) { Text("Privacy policy") }
                 IconButton(onClick = onReport, modifier = Modifier.size(48.dp)) {
                     Icon(painterResource(R.drawable.ic_report), "Report a problem",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -110,7 +112,12 @@ internal fun HostsScreen(
                         HostNotice(message) { dismissed = true }
                     }
                     item {
-                        if (empty) EmptyHosts(onScan, onAdd) else N2tEyebrow("Hosts")
+                        if (empty) EmptyHosts(onScan, onAdd, onDemo)
+                        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            N2tEyebrow("Hosts")
+                            TextButton(onDemo) { Text("Try offline demo") }
+                        }
                     }
                     // Storage order must stay intact for HostProfiles.save's stale-write check.
                     val recent = profiles.getOrNull(lastUsed)
@@ -151,10 +158,11 @@ private fun HostNotice(message: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit) {
+private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit, onDemo: () -> Unit) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Button(onScan, Modifier.heightIn(min = 48.dp)) { ActionLabel(R.drawable.ic_qr, "Scan QR") }
         TextButton(onAdd, Modifier.heightIn(min = 48.dp)) { Text("Add host") }
+        TextButton(onDemo, Modifier.heightIn(min = 48.dp)) { Text("Try offline demo") }
     }
 }
 
