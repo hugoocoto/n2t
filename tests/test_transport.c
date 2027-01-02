@@ -1002,6 +1002,25 @@ static void test_ssh(void)
 static void test_ipv4(void) { test_tcp("127.0.0.1", AF_INET); }
 static void test_ipv6(void) { test_tcp("::1", AF_INET6); }
 
+static void report_added_fd(int fd)
+{
+    struct stat st;
+    fprintf(stderr, "  added fd %d", fd);
+    if (fstat(fd, &st) == 0)
+        fprintf(stderr, " mode=%#o dev=%ju ino=%ju", (unsigned)st.st_mode,
+                (uintmax_t)st.st_dev, (uintmax_t)st.st_ino);
+    else
+        fprintf(stderr, " fstat failed (errno=%d)", errno);
+#ifdef F_GETPATH
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path) >= 0)
+        fprintf(stderr, " path=%s", path);
+    else
+        fprintf(stderr, " F_GETPATH failed (errno=%d)", errno);
+#endif
+    fputc('\n', stderr);
+}
+
 static void run(const char *name, void (*test)(void))
 {
     skipped = 0;
@@ -1010,10 +1029,17 @@ static void run(const char *name, void (*test)(void))
     test();
     int after = count_fds(after_fds);
     if (after != before) {
+        int saved = errno;
         fprintf(stderr, "%s: descriptor count before=%d after=%d\n", name, before, after);
-        for (int fd = 0; fd < fd_scan_limit; ++fd)
-            if (before_fds[fd] != after_fds[fd])
-                fprintf(stderr, "  %s fd %d\n", before_fds[fd] ? "removed" : "added", fd);
+        for (int fd = 0; fd < fd_scan_limit; ++fd) {
+            if (before_fds[fd] == after_fds[fd])
+                continue;
+            if (after_fds[fd])
+                report_added_fd(fd);
+            else
+                fprintf(stderr, "  removed fd %d\n", fd);
+        }
+        errno = saved;
     }
     CHECK(after == before);
     if (skipped)

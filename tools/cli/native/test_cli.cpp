@@ -1900,8 +1900,34 @@ void ssh_prompts(const fs::path &root)
         check(tcsetattr(tty, TCSANOW, &original), "enable fixture terminal echo");
         pid_t pid = check(fork());
         if (!pid) {
-            if (setsid() < 0 || ioctl(tty, TIOCSCTTY, 0) < 0 || dup2(tty, 0) || dup2(tty, 1) != 1 ||
-                dup2(tty, 2) != 2 || chdir(root.c_str()))
+            if (setsid() < 0 || ioctl(tty, TIOCSCTTY, 0) < 0)
+                _exit(125);
+            // macOS can revoke the slave when its session leader exits.
+            master = Fd();
+            // Ignore Ctrl-C before the CLI can display its first prompt.
+            auto previous_sigint = signal(SIGINT, SIG_IGN);
+            if (previous_sigint == SIG_ERR)
+                _exit(125);
+            pid_t cli = fork();
+            if (cli < 0)
+                _exit(125);
+            if (cli) {
+                try {
+                    int status = wait_child(cli);
+                    termios restored{};
+                    check(tcgetattr(tty, &restored), "read restored mode");
+                    if (!(restored.c_lflag & ECHO))
+                        throw runtime_error("echo not restored (before " + to_string(original.c_lflag) +
+                                            ", after " + to_string(restored.c_lflag) + ")");
+                    _exit(status);
+                } catch (const exception &e) {
+                    std::cerr << "SSH PTY scenario " << scenario << ": " << e.what() << "\n";
+                    _exit(125);
+                }
+            }
+            if (signal(SIGINT, previous_sigint) == SIG_ERR)
+                _exit(125);
+            if (dup2(tty, 0) || dup2(tty, 1) != 1 || dup2(tty, 2) != 2 || chdir(root.c_str()))
                 _exit(125);
             if (scenario == "redirected" && !freopen("/dev/null", "r", stdin))
                 _exit(125);
@@ -1953,16 +1979,6 @@ void ssh_prompts(const fs::path &root)
         REQUIRE(output.find("fixture-response") == string::npos);
         if (scenario == "offline")
             REQUIRE(output.find("Connection refused") != string::npos);
-        termios restored{};
-        if (tcgetattr(tty, &restored) < 0) {
-            int error = errno;
-            throw std::system_error(error, std::generic_category(),
-                                    "SSH PTY scenario " + scenario + ": read restored mode (before " +
-                                    to_string(original.c_lflag) + ")");
-        }
-        if (!(restored.c_lflag & ECHO))
-            throw runtime_error("SSH PTY scenario " + scenario + ": echo not restored (before " +
-                                to_string(original.c_lflag) + ", after " + to_string(restored.c_lflag) + ")");
         for (auto &entry : fs::directory_iterator(root))
             REQUIRE(entry.path().filename().string().rfind("n2t-connect-", 0) != 0);
     };

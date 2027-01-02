@@ -25,7 +25,12 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund @commitlint/cli@21.3.0 @commitlint/config-conventional@21
+          npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund \
+            @commitlint/cli@21.3.0 \
+            @commitlint/config-conventional@21.3.0 \
+            @commitlint/lint@21.3.0 \
+            @commitlint/load@21.3.0 \
+            @commitlint/resolve-extends@21.3.0
           echo "module.exports = { extends: ['@commitlint/config-conventional'], defaultIgnores: false }" > "$RUNNER_TEMP/commitlint.cjs"
           lint=("$RUNNER_TEMP/node_modules/.bin/commitlint" --config "$RUNNER_TEMP/commitlint.cjs" --verbose)
           if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
