@@ -99,7 +99,7 @@ dependencies {
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.core:core:1.17.0")
+    implementation("androidx.core:core:1.20.0")
     implementation("com.github.mwiede:jsch:2.28.10")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
