@@ -1,4 +1,4 @@
-name: Android Play internal
+name: Android Play testing
 
 on:
   push:
@@ -13,6 +13,11 @@ on:
       - .github/publish-android.sh
       - tests/test_android_play.sh
   workflow_dispatch:
+    inputs:
+      discover_tracks:
+        description: List Play testing track IDs without publishing
+        type: boolean
+        default: false
 
 concurrency:
   group: android-alpha-${{ github.ref }}
@@ -23,7 +28,7 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.discover_tracks
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -155,7 +160,8 @@ jobs:
             done <<< "$alignments"
           done
 
-      - name: Get Google Play access token
+      - &play-auth
+        name: Get Google Play access token
         id: auth
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
@@ -166,13 +172,29 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
 
-      - name: Publish to Google Play internal
+      - name: Publish to Google Play testing
         env:
           PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           PLAY_INTERNAL_TRACK: ${{ vars.PLAY_INTERNAL_TRACK }}
+          PLAY_CLOSED_TRACK: ${{ vars.PLAY_CLOSED_TRACK }}
           VERSION_CODE: ${{ needs.build.outputs.version_code }}
         run: bash .github/publish-android.sh "$RUNNER_TEMP/signed.aab" "$VERSION_CODE"
 
       - name: Remove signed bundle
         if: always()
         run: rm -f "$RUNNER_TEMP/signed.aab"
+
+  discover:
+    if: github.ref == 'refs/heads/main' && inputs.discover_tracks
+    runs-on: ubuntu-24.04
+    environment: google-play-internal
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout
+      - *play-auth
+      - name: List Google Play tracks
+        env:
+          PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: bash .github/publish-android.sh --discover

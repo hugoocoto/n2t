@@ -1,7 +1,11 @@
 # Android releases
 
 `.github/workflows/android-alpha.yml` publishes an ARM64 Android App Bundle
-(AAB) with Iroh for `org.n2t.android` to **Google Play internal testing only**.
+(AAB) with Iroh for `org.n2t.android` to **Google Play Internal testing and
+Closed testing (Alpha)**. The workflow builds and signs one AAB, uploads it
+once, assigns its version code to both tracks as a completed release, then
+validates and commits one Play edit. An update failure discards the edit.
+The workflow targets these two testing tracks and leaves tester lists alone.
 It runs on manual dispatch from `main` and pushes to `main` touching
 `android/**`, `iroh/**`, `libn2t/**`, `platform/**`, `protocol/**`, the workflow
 itself, `.github/publish-android.sh` or `tests/test_android_play.sh`.
@@ -39,11 +43,12 @@ An active run finishes. A newer pending run can replace an older pending run.
    Only after verification succeeds, complete the declarations and roll out
    the signed AAB under **Testing → Internal testing**.
 
-3. Record the current **Internal testing** release's version code and the
+3. Record the current **Internal testing** and **Closed testing → Alpha**
+   release version codes and the
    highest code ever uploaded across all tracks, including inactive bundles
-   and drafts. Configure the
-   [tester list](https://support.google.com/googleplay/android-developer/answer/9845334?hl=en)
-   and share the opt-in link with testers.
+   and drafts. Confirm Alpha is the existing track with the intended tester
+   group. Record the codes for track discovery and keep the existing group
+   and its membership in place.
 
 ### Google Cloud and Play permissions
 
@@ -85,7 +90,7 @@ and required read access. Leave production and account-wide permissions off.
 
 ### Required review queue setup
 
-Before setting `PLAY_INTERNAL_TRACK`, secure the app's review queue.
+Before enabling publishing, secure the app's review queue.
 A [Play API commit](https://developers.google.com/android-publisher/concurrency-considerations)
 can send unrelated pending Console changes for review, even when CI updates
 only the internal track. `ERROR_IF_IN_REVIEW` blocks commits while changes
@@ -93,8 +98,10 @@ are already in review. It does **not** protect unsent changes.
 
 1. In **Publishing overview**, submit or discard all unsent changes for this
    app and wait for any active reviews to finish.
-2. Enable [managed publishing](https://support.google.com/googleplay/android-developer/answer/9859654)
-   for production when eligible. Internal testing is exempt and stays automatic.
+2. Check [managed publishing](https://support.google.com/googleplay/android-developer/answer/9859654)
+   in Publishing overview. If enabled, an approved Alpha release can require
+   **Publish changes**. Internal testing is generally exempt. Decide whether
+   the app-wide setting should remain enabled with the Play Console owner.
 3. Keep the app's review queue exclusive to this workflow. Before anyone
    makes changes in Play Console or through another publisher, run
    `gh workflow disable android-alpha.yml` and wait for all in-flight and
@@ -103,6 +110,11 @@ are already in review. It does **not** protect unsent changes.
 
 If you cannot guarantee exclusive access, require a reviewer on the
 `google-play-internal` environment to check the queue before each deployment.
+The workflow leaves `changesNotSentForReview` unset so Play can submit the
+release when permitted. A successful commit records both releases in Play.
+Check Publishing overview for Alpha review, approval, and availability. If
+Play requires declarations or other setup, complete them in Console before
+retrying.
 
 ### GitHub Actions
 
@@ -124,21 +136,37 @@ Protect `main` and restrict the [deployment environment](https://docs.github.com
 | Variable `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
 | Variable `GCP_SERVICE_ACCOUNT` | Service account email |
 | Required variable `PLAY_INTERNAL_TRACK` | Exact verified identifier, `internal` or `qa` |
+| Required variable `PLAY_CLOSED_TRACK` | Exact verified identifier for the existing Alpha track |
 | Secret `ANDROID_UPLOAD_KEYSTORE_BASE64` | Single-line Base64 of the upload keystore |
 | Secret `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
 | Secret `ANDROID_KEY_ALIAS` | Upload key alias |
 | Secret `ANDROID_KEY_PASSWORD` | Upload key password |
 
-Leave `PLAY_INTERNAL_TRACK` unset for the first dispatch, including at the
-repository and organization levels. The publisher lists
-only recognized identifiers and numeric release codes from
-[tracks.list](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.tracks/list),
-discards the edit and fails without uploading. Match the recorded **Internal
-testing** code to exactly one identifier in the log. A custom closed track
-can be named `qa`. Never guess, even if only one name appears. If the match is
-missing or ambiguous, leave the variable unset. Once verified, complete the
-[review queue setup](#required-review-queue-setup) before setting it in
-`google-play-internal` and dispatching again. The pinned name must occur exactly once.
+### Verify track identifiers
+
+Use the discovery input from remote `main` to call
+[tracks.list](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.tracks/list)
+with the same Actions identity and concurrency group as deploy.
+
+```sh
+gh workflow run android-alpha.yml --ref main -f discover_tracks=true
+```
+
+In the **List Google Play tracks** step, check the sanitized identifiers,
+release statuses, and version codes. Discovery creates and deletes a
+temporary edit without building, signing, uploading, or committing. Keep
+other publishers idle during discovery because a new edit can invalidate
+another edit opened by the same identity.
+
+Match the API IDs to the existing **Internal testing** and **Closed testing →
+Alpha** tracks in Play Console. If releases are absent or share the same
+code, use the Console track details to confirm the mapping before setting
+the variables. A custom closed track can be named `qa`. Publishing requires
+two distinct IDs, each appearing exactly once in the API response. Missing
+or ambiguous IDs cause the run to list the available tracks and fail before
+uploading. The workflow's first qualifying push can fail at this check if
+the Alpha variable is still unset. Complete the
+[review queue setup](#required-review-queue-setup) before a publishing dispatch.
 
 ## Run and recover
 
@@ -154,15 +182,20 @@ devices or emulators. The separate deploy job signs and verifies the AAB with
 `jarsigner` and checks [16 KB ELF LOAD alignment](https://developer.android.com/guide/practices/page-sizes)
 in both `libn2t_android.so` and `libn2t_iroh.so`.
 
-- Confirm the code in Internal testing after deployment. If a review blocks
-  the commit, wait for it to finish and check Play before retrying.
+- Confirm the same version code in **Testing → Internal testing** and
+  **Testing → Closed testing → Alpha**. Verify the release is available to
+  testers and check **Publishing overview** for any review or manual publish
+  step. If an active review blocked the commit, wait for it to finish.
 - For a transient failure before upload, use `gh run rerun RUN_ID --failed`
   only if the base is unchanged and the commit is still the tip of `main`.
   The deploy job checks the tip before signing, even when you rerun only
   failed jobs. If it cannot confirm a match, dispatch a fresh run on `main`.
   Signing again can change the AAB's SHA-256.
-  The publisher rejects a reused code with a different signed hash.
-  After an uncertain commit, check Play first. If already live, stop.
+  The publisher accepts a reused code only if the signed hash matches and
+  both tracks already contain the expected completed release. It rejects
+  partial or conflicting states. After an uncertain commit, check both
+  tracks before retrying. If the release is already committed to both,
+  follow its status in Publishing overview.
   For a used code or a rollback,
   dispatch a fresh run on corrected or reverted `main` with a higher code.
   If external uploads overtook CI, raise the base to the new historical maximum first.
