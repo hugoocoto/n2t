@@ -604,7 +604,8 @@ jobs:
             export PATH="$bin:$PATH"
             break
           done
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          sdkmanager "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          test -f "$ANDROID_HOME/platforms/android-37.2/android.jar"
           ./gradlew --no-daemon -Pn2tIroh=false :app:testDebugUnitTest :app:assembleDebug
           entries=$(unzip -Z1 app/build/outputs/apk/debug/app-debug.apk)
           if grep -Eq '(^|/)libn2t_iroh\.so$' <<< "$entries"; then

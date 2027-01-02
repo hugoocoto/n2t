@@ -9,7 +9,11 @@ val irohEnabled = providers.gradleProperty("n2tIroh").orNull != "false"
 
 android {
     namespace = "org.n2t.android"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
     ndkVersion = "28.2.13676358"
     buildFeatures {
         buildConfig = true

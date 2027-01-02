@@ -4,8 +4,11 @@ mod transport;
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use jni::{
-    JNIEnv,
-    objects::{JByteArray, JObject, JString},
+    Env, EnvUnowned,
+    errors::LogErrorAndDefault,
+    jni_str,
+    objects::{JByteArray, JClass, JLongArray, JObject, JString, Reference},
+    strings::JNIString,
     sys::{jint, jlong, jlongArray},
 };
 use std::{
@@ -92,35 +95,43 @@ fn close(id: i64) {
     }
 }
 
-fn jni_call<T: Default>(mut env: JNIEnv, f: impl FnOnce(&mut JNIEnv) -> Result<T>) -> T {
-    let error = match catch_unwind(AssertUnwindSafe(|| f(&mut env))) {
-        Ok(Ok(value)) => return value,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "Iroh bridge failed".into(),
-    };
-    if !env.exception_check().unwrap_or(true) {
-        let _ = env.throw_new("java/io/IOException", error);
-    }
-    T::default()
+fn jni_call<'local, T: Default>(
+    mut env: EnvUnowned<'local>,
+    f: impl FnOnce(&mut Env<'local>) -> Result<T>,
+) -> T {
+    env.with_env(|env| -> jni::errors::Result<T> {
+        let error = match catch_unwind(AssertUnwindSafe(|| f(env))) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "Iroh bridge failed".into(),
+        };
+        if !env.exception_check() {
+            env.throw_new(jni_str!("java/io/IOException"), JNIString::new(error))?;
+        }
+        Ok(T::default())
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeInit(
-    env: JNIEnv,
-    _: JObject,
-    context: JObject,
+pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeInit<'local>(
+    env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    context: JObject<'local>,
 ) {
     jni_call(env, |env| {
         ensure!(!context.is_null(), "Missing application context");
         #[cfg(target_os = "android")]
         {
-            static CONTEXT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+            use jni::{jni_sig, objects::Global};
+
+            static CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
             let vm = env.get_java_vm()?;
             let app = env
                 .call_method(
                     context,
-                    "getApplicationContext",
-                    "()Landroid/content/Context;",
+                    jni_str!("getApplicationContext"),
+                    jni_sig!("()Landroid/content/Context;"),
                     &[],
                 )?
                 .l()?;
@@ -130,7 +141,7 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeInit(
                 // Both the VM and this global application reference live for the process.
                 unsafe {
                     iroh::dns::install_android_jni_context(
-                        vm.get_java_vm_pointer().cast(),
+                        vm.get_raw().cast(),
                         app.as_obj().as_raw().cast(),
                     );
                 }
@@ -153,27 +164,27 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeInit(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDialAuthenticated(
-    env: JNIEnv,
-    _: JObject,
-    id: JString,
-    alpn: JString,
-    preface: JByteArray,
+pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDialAuthenticated<'local>(
+    env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    id: JString<'local>,
+    alpn: JString<'local>,
+    preface: JByteArray<'local>,
     timeout_ms: jint,
-    token: JByteArray,
+    token: JByteArray<'local>,
 ) -> jlongArray {
     jni_call(env, |env| {
         let rt = RUNTIME.get().context("Iroh is not initialized")?;
         ensure!(timeout_ms > 0, "Invalid Iroh timeout");
-        let remote = parse_id(&String::from(env.get_string(&id)?))?;
-        let protocol: String = env.get_string(&alpn)?.into();
+        let remote = parse_id(&id.try_to_string(env)?)?;
+        let protocol = alpn.try_to_string(env)?;
         let read32 = |array: &JByteArray| -> Result<[u8; 32]> {
             ensure!(
-                !array.is_null() && env.get_array_length(array)? == 32,
+                !array.is_null() && array.len(env)? == 32,
                 "Invalid Iroh field length"
             );
             let mut bytes = [0; 32];
-            env.get_byte_array_region(array, 0, &mut bytes)?;
+            array.get_region(env, 0, &mut bytes)?;
             Ok(bytes.map(|b| b as u8))
         };
         let token = read32(&token)?;
@@ -184,8 +195,8 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDialAuthenticated(
         };
         let listener = rt.block_on(TcpListener::bind(("127.0.0.1", 0)))?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let result = env.new_long_array(2)?;
-        env.set_long_array_region(&result, 0, &[id, listener.local_addr()?.port().into()])?;
+        let result = JLongArray::new(env, 2)?;
+        result.set_region(env, 0, &[id, listener.local_addr()?.port().into()])?;
         let cancel = CancellationToken::new();
         HANDLES.lock().unwrap().insert(id, cancel.clone());
         rt.spawn(async move {
@@ -198,9 +209,9 @@ pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeDialAuthenticated(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeClose(
-    env: JNIEnv,
-    _: JObject,
+pub extern "system" fn Java_org_n2t_android_IrohBridge_nativeClose<'local>(
+    env: EnvUnowned<'local>,
+    _: JClass<'local>,
     id: jlong,
 ) {
     jni_call(env, |_| {
