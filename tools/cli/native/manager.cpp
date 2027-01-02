@@ -407,8 +407,10 @@ struct Legacy {
     ~Legacy() { cleanup(); }
     void reap()
     {
-        siginfo_t info{};
-        while (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid) {
+        for (;;) {
+            siginfo_t info{};
+            if (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) != 0 || !info.si_pid)
+                return;
             if (info.si_pid == server)
                 return;
             for (auto &[id, app] : apps)

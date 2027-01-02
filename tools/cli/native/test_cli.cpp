@@ -1894,6 +1894,10 @@ void ssh_prompts(const fs::path &root)
         check(grantpt(master));
         check(unlockpt(master));
         Fd tty(check(open(ptsname(master), O_RDWR | O_NOCTTY | O_CLOEXEC)));
+        termios original{};
+        check(tcgetattr(tty, &original), "read fixture terminal mode");
+        original.c_lflag |= ECHO;
+        check(tcsetattr(tty, TCSANOW, &original), "enable fixture terminal echo");
         pid_t pid = check(fork());
         if (!pid) {
             if (setsid() < 0 || ioctl(tty, TIOCSCTTY, 0) < 0 || dup2(tty, 0) || dup2(tty, 1) != 1 ||
@@ -1950,7 +1954,15 @@ void ssh_prompts(const fs::path &root)
         if (scenario == "offline")
             REQUIRE(output.find("Connection refused") != string::npos);
         termios restored{};
-        REQUIRE(!tcgetattr(tty, &restored) && (restored.c_lflag & ECHO));
+        if (tcgetattr(tty, &restored) < 0) {
+            int error = errno;
+            throw std::system_error(error, std::generic_category(),
+                                    "SSH PTY scenario " + scenario + ": read restored mode (before " +
+                                    to_string(original.c_lflag) + ")");
+        }
+        if (!(restored.c_lflag & ECHO))
+            throw runtime_error("SSH PTY scenario " + scenario + ": echo not restored (before " +
+                                to_string(original.c_lflag) + ", after " + to_string(restored.c_lflag) + ")");
         for (auto &entry : fs::directory_iterator(root))
             REQUIRE(entry.path().filename().string().rfind("n2t-connect-", 0) != 0);
     };

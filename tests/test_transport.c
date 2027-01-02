@@ -31,27 +31,42 @@
     }                                                                         \
 } while (0)
 
-static int fd_count(void)
+enum { fd_scan_limit = 4096 };
+
+static int count_fds(unsigned char *open_fds)
 {
     DIR *dir = opendir("/proc/self/fd");
     if (dir) {
         int count = 0;
         errno = 0;
-        while (readdir(dir))
+        struct dirent *entry;
+        const int scan_fd = dirfd(dir);
+        while ((entry = readdir(dir))) {
             ++count;
+            if (open_fds && entry->d_name[0] != '.') {
+                long fd = strtol(entry->d_name, NULL, 10);
+                if (fd >= 0 && fd < fd_scan_limit && fd != scan_fd)
+                    open_fds[fd] = 1;
+            }
+        }
         CHECK(errno == 0);
         CHECK(closedir(dir) == 0);
         return count;
     }
     struct rlimit lim;
-    int max = getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < 4096
-              ? (int)lim.rlim_cur : 4096;
+    int max = getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < fd_scan_limit
+              ? (int)lim.rlim_cur : fd_scan_limit;
     int count = 0;
     for (int fd = 0; fd < max; ++fd)
-        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF)
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF) {
             ++count;
+            if (open_fds)
+                open_fds[fd] = 1;
+        }
     return count;
 }
+
+static int fd_count(void) { return count_fds(NULL); }
 
 static void check_fd(int fd)
 {
@@ -990,9 +1005,17 @@ static void test_ipv6(void) { test_tcp("::1", AF_INET6); }
 static void run(const char *name, void (*test)(void))
 {
     skipped = 0;
-    int before = fd_count();
+    unsigned char before_fds[fd_scan_limit] = {0}, after_fds[fd_scan_limit] = {0};
+    int before = count_fds(before_fds);
     test();
-    CHECK(fd_count() == before);
+    int after = count_fds(after_fds);
+    if (after != before) {
+        fprintf(stderr, "%s: descriptor count before=%d after=%d\n", name, before, after);
+        for (int fd = 0; fd < fd_scan_limit; ++fd)
+            if (before_fds[fd] != after_fds[fd])
+                fprintf(stderr, "  %s fd %d\n", before_fds[fd] ? "removed" : "added", fd);
+    }
+    CHECK(after == before);
     if (skipped)
         printf("SKIP %s (%s)\n", name, strerror(skipped));
     else

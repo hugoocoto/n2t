@@ -1029,8 +1029,15 @@ else:
         restored = home / 'restored'
         managed = dict(settings, STARTER='manager')
         def server(action):
-            subprocess.run([cli, 'server', action], env=managed, check=True,
-                           stdout=subprocess.PIPE, timeout=8)
+            # Wait for the CLI itself, without waiting for daemon stdout to close.
+            with subprocess.Popen([cli, 'server', action], env=managed,
+                                  stdout=subprocess.DEVNULL) as proc:
+                try:
+                    status = proc.wait(timeout=8)
+                except subprocess.TimeoutExpired as exc:
+                    proc.kill()
+                    raise AssertionError(f'server {action} process still running after 8 seconds') from exc
+                assert status == 0, (action, status)
         try:
             server('start')
             assert restored.exists() == (addr is not None)
