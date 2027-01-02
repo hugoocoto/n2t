@@ -54,11 +54,13 @@ class StartupTest {
         val x = initial.width / 2
         val y = initial.height / 2
         assertEquals(0x91 / 255f, initial[x, y].green, 0.02f)
-        // The reflected lower bar of the 2 sits below the bright horizon.
         val zoom = with(compose.density) {
             (initial.width * 0.2f).coerceIn(168.dp.toPx(), 264.dp.toPx())
                 .coerceAtMost(minOf(initial.width * 0.85f, initial.height.toFloat())) / 240f
         }
+        // Sample the left stem of the slate n before the sweep.
+        assertEquals(0xE1 / 255f, initial[x - (99 * zoom).toInt(), y].blue, 0.02f)
+        // The reflected lower bar of the 2 sits below the bright horizon.
         val reflection = initial[x, y + (50 * zoom).toInt()]
         assertTrue(reflection.red in 0.22f..0.48f)
         assertTrue(initial[x, y + (66 * zoom).toInt()].red < 0.15f)

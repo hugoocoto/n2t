@@ -11,6 +11,6 @@
     <color name="n2t_strong">#F8FAFC</color>
     <color name="n2t_text">#CBD5E1</color>
     <color name="n2t_muted">#94A3B8</color>
-    <color name="n2t_sand">#C9BD99</color>
+    <color name="n2t_slate">@color/n2t_text</color>
     <color name="n2t_rose">#DF91AC</color>
 </resources>

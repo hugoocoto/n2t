@@ -86,13 +86,13 @@ internal fun Startup(
             val halfHeight = 65.dp.toPx() / 2f
             val horizon = y + MARK_HEIGHT * zoom * 0.94f - 32.dp.toPx() + halfHeight
             val halfLine = 1.dp.toPx() / 2f
-            val sand = colors.secondary.toArgb()
+            val slate = colors.secondary.toArgb()
             val rose = colors.primary.toArgb()
-            val mark = StartupMark(sand, rose)
+            val mark = StartupMark(slate, rose)
             val line = Paint().apply {
                 shader = LinearGradient(-halfWidth, 0f, halfWidth, 0f,
-                    intArrayOf(setAlphaComponent(sand, 0), setAlphaComponent(sand, 0x33),
-                        setAlphaComponent(rose, 0x99), setAlphaComponent(sand, 0x33), setAlphaComponent(sand, 0)),
+                    intArrayOf(setAlphaComponent(slate, 0), setAlphaComponent(slate, 0x33),
+                        setAlphaComponent(rose, 0x99), setAlphaComponent(slate, 0x33), setAlphaComponent(slate, 0)),
                     floatArrayOf(0f, 0.32f, 0.5f, 0.68f, 1f), CLAMP)
             }
             val glow = Paint().apply {
@@ -119,7 +119,7 @@ internal fun Startup(
         })
 }
 
-private class StartupMark(sand: Int, rose: Int) {
+private class StartupMark(slate: Int, rose: Int) {
     private val letterPath = N2tTheme.letters
     private val twoPath = N2tTheme.two
     private val light = LinearGradient(-40f, 0f, 0f, 0f,
@@ -135,9 +135,9 @@ private class StartupMark(sand: Int, rose: Int) {
         return Paint().apply { shader = ComposeShader(base, light, PorterDuff.Mode.SRC_ATOP) }
     }
 
-    private val letters = fill(sand, false)
+    private val letters = fill(slate, false)
     private val two = fill(rose, false)
-    private val mirroredLetters = fill(sand, true)
+    private val mirroredLetters = fill(slate, true)
     private val mirroredTwo = fill(rose, true)
 
     fun draw(canvas: Canvas, offset: Float) {

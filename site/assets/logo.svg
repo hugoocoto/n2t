@@ -21,9 +21,9 @@
     </clipPath>
   </defs>
   <!-- Official n2t Bevel Cut lettermark -->
-  <path id="n2t-n" d="M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z" fill="#C9BD99"/>
+  <path id="n2t-n" d="M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z" fill="#CBD5E1"/>
   <path id="n2t-2" d="M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z" fill="#DF91AC"/>
-  <path id="n2t-t" d="M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z" fill="#C9BD99"/>
+  <path id="n2t-t" d="M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z" fill="#CBD5E1"/>
   <g clip-path="url(#n2t-letters)">
     <g transform="skewX(-20)">
       <rect id="n2t-sheen" x="-40" width="40" height="88" fill="url(#n2t-light)"/>

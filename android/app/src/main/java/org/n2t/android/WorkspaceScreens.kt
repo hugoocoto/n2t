@@ -306,7 +306,7 @@ private fun WorkspaceHub(modifier: Modifier, hostName: String, active: Workspace
             Column(Modifier.padding(bottom = 24.dp)) {
                 header()
                 if (hostName.isNotBlank()) Text(hostName, style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(session ?: "No active tab", style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

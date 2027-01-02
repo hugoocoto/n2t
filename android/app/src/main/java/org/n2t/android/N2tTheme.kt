@@ -171,10 +171,10 @@ internal fun DarkMirrorTheme(content: @Composable () -> Unit) {
             darkColorScheme(
                 primary = ComposeColor(rose), onPrimary = ComposeColor(bg),
                 primaryContainer = ComposeColor(tonal), onPrimaryContainer = ComposeColor(rose),
-                secondary = ComposeColor(sand), onSecondary = ComposeColor(bg),
+                secondary = ComposeColor(slate), onSecondary = ComposeColor(bg),
                 secondaryContainer = ComposeColor(tonal), onSecondaryContainer = ComposeColor(rose),
-                tertiary = ComposeColor(sand), onTertiary = ComposeColor(bg),
-                tertiaryContainer = ComposeColor(raised), onTertiaryContainer = ComposeColor(sand),
+                tertiary = ComposeColor(slate), onTertiary = ComposeColor(bg),
+                tertiaryContainer = ComposeColor(raised), onTertiaryContainer = ComposeColor(slate),
                 background = ComposeColor(bg), onBackground = ComposeColor(strong),
                 surface = ComposeColor(surface), onSurface = ComposeColor(strong),
                 surfaceVariant = ComposeColor(raised), onSurfaceVariant = ComposeColor(text),
@@ -200,10 +200,10 @@ internal fun N2tHairline(modifier: Modifier = Modifier) {
 
 @Composable
 internal fun N2tHorizonRule(modifier: Modifier = Modifier) {
-    val sand = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f)
+    val slate = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f)
     val rose = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
     Spacer(modifier.fillMaxWidth().height(1.dp).background(Brush.horizontalGradient(
-        0f to ComposeColor.Transparent, 0.32f to sand, 0.5f to rose, 0.68f to sand, 1f to ComposeColor.Transparent
+        0f to ComposeColor.Transparent, 0.32f to slate, 0.5f to rose, 0.68f to slate, 1f to ComposeColor.Transparent
     )))
 }
 
@@ -270,7 +270,7 @@ internal class N2tTheme(private val context: Context) {
     val strong = context.getColor(R.color.n2t_strong)
     val text = context.getColor(R.color.n2t_text)
     val muted = context.getColor(R.color.n2t_muted)
-    val sand = context.getColor(R.color.n2t_sand)
+    val slate = context.getColor(R.color.n2t_slate)
     val rose = context.getColor(R.color.n2t_rose)
 
     fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
@@ -298,10 +298,10 @@ internal class N2tTheme(private val context: Context) {
         val focused = android.R.attr.state_focused
         val accent = if (fill == destructiveSurface) destructive else rose
         addState(disabled, box(canvas, border, radius))
-        addState(checked + pressed, box(sand, strong, radius))
+        addState(checked + pressed, box(slate, strong, radius))
         addState(checked + focused, box(rose, strong, radius))
         addState(checked, box(rose, rose, radius))
-        addState(intArrayOf(pressed), box(if (fill == rose) sand else bg, accent, radius))
+        addState(intArrayOf(pressed), box(if (fill == rose) slate else bg, accent, radius))
         addState(intArrayOf(focused), box(fill, if (fill == rose) strong else accent, radius))
         addState(intArrayOf(android.R.attr.state_selected), box(fill, accent, radius))
         addState(normal, box(fill, line, radius))
@@ -598,7 +598,7 @@ internal class N2tTheme(private val context: Context) {
                 intrinsicHeight = MARK_HEIGHT
             }
         return ImageView(context).apply {
-            setImageDrawable(LayerDrawable(arrayOf(shape(letters, sand), shape(two, rose))))
+            setImageDrawable(LayerDrawable(arrayOf(shape(letters, slate), shape(two, rose))))
             scaleType = ImageView.ScaleType.FIT_START
             contentDescription = "n2t"
         }

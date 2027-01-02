@@ -62,7 +62,7 @@ private fun Heading(title: String) {
 @Composable
 private fun Status(message: String) {
     if (message.isNotEmpty()) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        color = MaterialTheme.colorScheme.secondary)
+        color = MaterialTheme.colorScheme.primary)
 }
 
 @Composable
@@ -220,7 +220,7 @@ private fun HostRow(profile: HostProfile, profiles: List<HostProfile>, recent: B
             }
             Text(detail, style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.secondary)
-            if (needsPin) Text("Verify SSH fingerprint", color = MaterialTheme.colorScheme.secondary)
+            if (needsPin) Text("Verify SSH fingerprint", color = MaterialTheme.colorScheme.primary)
         }
         IconButton(onClick = { onMore(profile, name) }, modifier = Modifier.size(48.dp)) {
             Icon(painterResource(R.drawable.ic_more), "More actions for $name",
@@ -538,7 +538,7 @@ internal fun PairingReviewScreen(
             val label = if (ssh) "Fingerprint" else "Server pin"
             ReviewRow(label, incoming.sshHostKey ?: incoming.pin)
             for (match in matches) {
-                Text("Saved identity for ${match.name}", color = MaterialTheme.colorScheme.secondary)
+                Text("Saved identity for ${match.name}", color = MaterialTheme.colorScheme.primary)
                 ReviewRow(label, match.sshHostKey ?: match.pin)
             }
         }

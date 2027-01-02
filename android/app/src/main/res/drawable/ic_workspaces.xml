@@ -2,6 +2,6 @@
     android:width="22dp" android:height="22dp"
     android:viewportWidth="24" android:viewportHeight="24">
     <path android:pathData="M7,4 H21 V16 H7 Z M3,8 V20 H17"
-        android:strokeColor="@color/n2t_sand" android:strokeWidth="2"
+        android:strokeColor="@color/n2t_slate" android:strokeWidth="2"
         android:strokeLineCap="round" android:strokeLineJoin="round" />
 </vector>

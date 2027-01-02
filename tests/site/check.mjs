@@ -20,11 +20,21 @@ for (const entry of readdirSync(root, { recursive: true, withFileTypes: true }))
 }
 files.set('/', files.get('/index.html'));
 
-test('authored UI, diagrams and slate SVGs omit Sand', () => {
+test('authored UI and all SVGs omit Sand', () => {
     for (const [name, path] of files) {
-        if (/\.(html|css|js)$|^\/assets\/diagrams\/.*\.svg$|-slate\.svg$/.test(name)) {
+        if (/\.(html|css|js|svg)$/.test(name)) {
             assert.doesNotMatch(readFileSync(path, 'utf8'), /\bsand\b|#c9bd99|201[,\s]+189[,\s]+153/i, name);
         }
+    }
+});
+
+const logos = { logo: 'wordmark-slate', favicon: 'favicon-slate', 'app-icon': 'app-icon-slate' };
+test('Dark Mirror logos match their compatibility assets and use slate, rose, slate', () => {
+    for (const [name, alias] of Object.entries(logos)) {
+        const svg = readFileSync(join(root, 'assets', name + '.svg'), 'utf8');
+        assert.equal(svg, readFileSync(join(root, 'assets', alias + '.svg'), 'utf8'), name);
+        const fills = Array.from(svg.matchAll(/<path\b[^>]*\bfill="([^"]+)"/g), match => match[1]);
+        assert.deepEqual(fills, ['#CBD5E1', '#DF91AC', '#CBD5E1'], name);
     }
 });
 
@@ -47,7 +57,7 @@ test('new assets are present and within size budgets', () => {
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium' });
 after(() => browser.close());
 
-async function inspect({ home, sections, installCommand }) {
+async function inspect({ home, sections, installCommand, logos }) {
     const errors = [];
     function check(ok, message) {
         if (!ok) errors.push(message);
@@ -172,6 +182,12 @@ async function inspect({ home, sections, installCommand }) {
             const expected = full.getBoundingClientRect().width * value(after) / value(before);
             const actual = small.getBoundingClientRect().width;
             check(Math.abs(actual - expected) < 1, after + ' bar width ' + actual + ', expected ' + expected);
+        }
+    } else {
+        for (const name of Object.keys(logos)) {
+            const path = 'assets/' + name + '.svg';
+            check(document.querySelector(`a[download][href="${path}"] img[src="${path}"]`),
+                'Expected matching preview and download for ' + path);
         }
     }
     const { scrollWidth, clientWidth } = document.documentElement;
@@ -379,7 +395,7 @@ for (const js of [true, false]) {
                     }, true);
                 }, js);
                 await page.goto(origin + '/' + file);
-                const result = await page.evaluate(inspect, { home, sections, installCommand });
+                const result = await page.evaluate(inspect, { home, sections, installCommand, logos });
                 result.errors.forEach(fail);
                 ids.set('/' + file, result.ids);
                 for (const ref of result.refs) {
