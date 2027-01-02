@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 
 private val placeholderFingerprint = Regex("""SHA256:(.)\1{42}""")
@@ -85,7 +87,7 @@ private fun ActionLabel(icon: Int, label: String) {
 @Composable
 internal fun HostsScreen(
     profiles: List<HostProfile>, lastUsed: Int, message: String,
-    onScan: () -> Unit, onAdd: () -> Unit, onReport: () -> Unit, onDemo: () -> Unit, onPrivacy: () -> Unit,
+    onScan: () -> Unit, onAdd: () -> Unit, onReport: () -> Unit, onPrivacy: () -> Unit,
     onOpen: (HostProfile) -> Unit, onMore: (HostProfile, String) -> Unit
 ) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -94,8 +96,6 @@ internal fun HostsScreen(
             Row(width.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 AndroidView({ N2tTheme(it).wordmark() }, Modifier.size(76.dp, 28.dp))
-                Spacer(Modifier.weight(1f))
-                TextButton(onPrivacy) { Text("Privacy policy") }
                 IconButton(onClick = onReport, modifier = Modifier.size(48.dp)) {
                     Icon(painterResource(R.drawable.ic_report), "Report a problem",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -112,12 +112,8 @@ internal fun HostsScreen(
                         HostNotice(message) { dismissed = true }
                     }
                     item {
-                        if (empty) EmptyHosts(onScan, onAdd, onDemo)
-                        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            N2tEyebrow("Hosts")
-                            TextButton(onDemo) { Text("Try offline demo") }
-                        }
+                        if (empty) EmptyHosts(onScan, onAdd)
+                        else N2tEyebrow("Hosts")
                     }
                     // Storage order must stay intact for HostProfiles.save's stale-write check.
                     val recent = profiles.getOrNull(lastUsed)
@@ -139,6 +135,10 @@ internal fun HostsScreen(
                     FloatingAddButton("Add host", onAdd)
                 }
             }
+            TextButton(onPrivacy, Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = colorResource(R.color.n2t_muted))) {
+                Text("Privacy policy", style = MaterialTheme.typography.labelMedium, fontSize = 12.sp)
+            }
         }
     }
 }
@@ -158,11 +158,10 @@ private fun HostNotice(message: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit, onDemo: () -> Unit) {
+private fun EmptyHosts(onScan: () -> Unit, onAdd: () -> Unit) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Button(onScan, Modifier.heightIn(min = 48.dp)) { ActionLabel(R.drawable.ic_qr, "Scan QR") }
         TextButton(onAdd, Modifier.heightIn(min = 48.dp)) { Text("Add host") }
-        TextButton(onDemo, Modifier.heightIn(min = 48.dp)) { Text("Try offline demo") }
     }
 }
 

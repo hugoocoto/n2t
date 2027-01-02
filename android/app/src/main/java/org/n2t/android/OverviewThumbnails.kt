@@ -32,14 +32,10 @@ internal class OverviewThumbnails<T : Any> {
             if (pending !== request) return
             pending = null
             if (image == null || presented() != request.stamp) return
-            put(request.key, image)
+            images[request.key.rowKey] = image
+            if (images.size > 8) images.remove(images.keys.first())
+            version.intValue++
         }
-    }
-
-    @Synchronized fun put(key: MobileKey, image: T) {
-        images[key.rowKey] = image
-        if (images.size > 8) images.remove(images.keys.first())
-        version.intValue++
     }
 
     @Synchronized fun clear() {

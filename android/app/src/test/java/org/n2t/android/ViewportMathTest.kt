@@ -43,17 +43,6 @@ class ViewportMathTest {
         assertNull(scrollDelta(point, point, 2f, 0))
     }
 
-    @Test fun directDragMovesWithOneFingerAndEndsOnRelease() {
-        val gesture = RecordingGesture(directDrag = true)
-        val start = Cursor(120f, 130f)
-        val end = Cursor(190f, 170f)
-        gesture.update(listOf(start))
-        gesture.update(listOf(end))
-        assertFalse(gesture.release(false, 2400f, 50))
-        assertEquals(listOf(Pointer(start, PRESS, LEFT), Pointer(end, MOVE, LEFT),
-            Pointer(end, RELEASE, LEFT)), gesture.events)
-    }
-
     @Test fun trackpadScrollContinuesWithDecreasingFrameDeltasAndStopsBothAxes() {
         val cursor = Cursor(250f, 200f)
         val gesture = RecordingGesture(cursor)
@@ -384,9 +373,8 @@ class ViewportMathTest {
 
     private class RecordingGesture(
         cursor: Cursor? = null,
-        target: Fit = Fit(Output(500, 400, 1f), 500, 400),
-        directDrag: Boolean = false
-    ) : ViewerGesture(target, cursor, 1f, 5, directDrag) {
+        target: Fit = Fit(Output(500, 400, 1f), 500, 400)
+    ) : ViewerGesture(target, cursor, 1f, 5) {
         val events = mutableListOf<Any>()
 
         override fun pointer(point: Cursor, action: Int, button: Int): Boolean {

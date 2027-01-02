@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -123,7 +124,7 @@ class HostsScreenTest {
         compose.setContent {
             DarkMirrorTheme {
                 HostsScreen(profiles, -1, message.value, { actions.add("scan") }, { actions.add("add") },
-                    {}, { actions.add("demo") }, { actions.add("privacy") }, {}, { _, _ -> })
+                    { actions.add("report") }, { actions.add("privacy") }, {}, { _, _ -> })
             }
         }
         val dismiss = compose.onNodeWithContentDescription("Dismiss message")
@@ -135,10 +136,22 @@ class HostsScreenTest {
         compose.onNodeWithText("Connection failed").assertDoesNotExist()
         dismiss.assertDoesNotExist()
 
-        for (action in listOf(hasText("Scan QR"), add, hasText("Try offline demo"), hasText("Privacy policy"))) {
-            compose.onNode(action).assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        val scan = compose.onNodeWithText("Scan QR")
+        val addHost = compose.onNode(add)
+        val privacy = compose.onNodeWithText("Privacy policy")
+        val privacyTop = privacy.fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Privacy policy must be below Scan QR",
+            privacyTop >= scan.fetchSemanticsNode().boundsInRoot.bottom)
+        assertTrue("Privacy policy must be below Add host",
+            privacyTop >= addHost.fetchSemanticsNode().boundsInRoot.bottom)
+
+        for (action in listOf(scan, addHost, privacy)) {
+            action.assertIsDisplayed().assertHasClickAction()
+                .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
         }
-        assertEquals(listOf("scan", "add", "demo", "privacy"), actions)
+        compose.onNode(hasContentDescription("Report a problem") or hasText("Report a problem"))
+            .assertIsDisplayed().assertHasClickAction().performClick()
+        assertEquals(listOf("scan", "add", "privacy", "report"), actions)
         compose.runOnIdle { message.value = "Host unavailable" }
         compose.onNodeWithText("Host unavailable").assertIsDisplayed()
     }

@@ -307,7 +307,6 @@ class MainActivity : ComponentActivity() {
                     style = MaterialTheme.typography.titleLarge)
                 Text("Try reloading first. If the device key or data is invalid, erase saved hosts and enroll again.")
                 MenuAction("Reload", R.drawable.ic_refresh) { loadHosts() }
-                MenuAction("Try offline demo", R.drawable.ic_terminal) { showDemo { storageError() } }
                 MenuAction("Privacy policy", R.drawable.ic_lock, onClick = ::openPrivacy)
                 MenuAction("Report a problem", R.drawable.ic_report) { reporting = true }
                 MenuAction("Erase and re-enroll", R.drawable.ic_stop, destructive = true) {
@@ -336,7 +335,7 @@ class MainActivity : ComponentActivity() {
     private fun showHosts(message: String = "") {
         page(backToHosts = false) {
             HostsScreen(profiles, lastUsed, message, ::scanQr, ::addHost, { reporting = true },
-                { showDemo { showHosts() } }, ::openPrivacy, { profile ->
+                ::openPrivacy, { profile ->
                 when {
                     profile.canOpenWorkspace() -> openWorkspace(profile) { showHosts(it) }
                     profile.sshUser != null -> editHost(profile)
@@ -617,12 +616,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showDemo(close: () -> Unit) = showViewer(null, null, false) { close() }
-
     private fun showViewer(
-        profile: HostProfile?, session: NativeClient.SessionRow?, fromStandalone: Boolean, onFinished: (String) -> Unit
+        profile: HostProfile, session: NativeClient.SessionRow?, fromStandalone: Boolean, onFinished: (String) -> Unit
     ) {
-        require(if (profile == null) session == null else session != null || profile.canOpenWorkspace())
+        require(session != null || profile.canOpenWorkspace())
         if (viewer != null) return
         val next = Viewer(profile, session, fromStandalone, onFinished)
         viewer = next
@@ -631,7 +628,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class Viewer(
-        val profile: HostProfile?, val session: NativeClient.SessionRow?, val fromStandalone: Boolean,
+        val profile: HostProfile, val session: NativeClient.SessionRow?, val fromStandalone: Boolean,
         val onFinished: (String) -> Unit
     ) {
         private val retry = ViewerRetry()
@@ -671,21 +668,19 @@ class MainActivity : ComponentActivity() {
                 FullScreenDialog(::dismissWorkspace) {
                     WorkspaceScreen(page, rows, send, groups = state.groups,
                         canCreate = state.ready && !state.readOnly, folders = state.folders,
-                        thumbnails = connection.thumbnails, hostName = profile?.name ?: "Offline demo",
+                        thumbnails = connection.thumbnails, hostName = profile.name,
                         backDescription = if (fromStandalone) "Back to Standalone sessions" else "Back to Hosts")
                 }
             }
         }
 
         fun connect() {
-            if (profile != null) {
-                surface.scalePreset = preferredScale()
-                surface.trackpadMode = preferences.getBoolean("trackpad", false)
-            }
+            surface.scalePreset = preferredScale()
+            surface.trackpadMode = preferences.getBoolean("trackpad", false)
             surface.updateFocus(resumed, hasWindowFocus())
             chrome = ViewerChromeState(null, workspace = session == null, ready = false, canSwitch = false,
                 canGoPrevious = false, trackpad = surface.trackpadMode, scale = surface.scalePreset,
-                demo = profile == null, status = "Connecting…")
+                status = "Connecting…")
             if (session == null) {
                 surface.onSwitchTab = ::switchTab
                 surface.onOpenOverview = { stamp ->
@@ -696,8 +691,8 @@ class MainActivity : ComponentActivity() {
                     refreshWorkspace()
                 }
                 client.onMobileStateChanged = { refreshWorkspace() }
-                if (profile == null) client.connectDemo() else client.connectDesktop(profile, noBackupFilesDir)
-            } else client.connect(checkNotNull(profile), noBackupFilesDir, session)
+                client.connectDesktop(profile, noBackupFilesDir)
+            } else client.connect(profile, noBackupFilesDir, session)
         }
 
         private fun refreshWorkspace() {
@@ -755,12 +750,12 @@ class MainActivity : ComponentActivity() {
                     surface.hasWindowFocus() && client.canEdit
                 ViewerCommand.Trackpad -> {
                     surface.trackpadMode = !surface.trackpadMode
-                    if (profile != null) preferences.edit().putBoolean("trackpad", surface.trackpadMode).apply()
+                    preferences.edit().putBoolean("trackpad", surface.trackpadMode).apply()
                     chrome = chrome.copy(trackpad = surface.trackpadMode)
                 }
                 is ViewerAction.Scale -> {
                     surface.scalePreset = action.preset
-                    if (profile != null) preferences.edit().putString("scale", action.preset.name).apply()
+                    preferences.edit().putString("scale", action.preset.name).apply()
                     chrome = chrome.copy(scale = action.preset)
                 }
                 ViewerCommand.ResetZoom -> surface.resetZoom()
@@ -849,13 +844,13 @@ class MainActivity : ComponentActivity() {
                 connected = true
                 attempts = 0
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                if (profile != null) lastUsed = profiles.indexOfFirst { it === profile }
+                lastUsed = profiles.indexOfFirst { it === profile }
             }
             if (client.isReadOnly && !chrome.readOnly) hideKeyboard()
             if (session == null) refreshWorkspace()
             val status = when (phase) {
                 ViewerPhase.CONNECTED -> ""
-                ViewerPhase.EMPTY -> "No active tab · ${profile?.name ?: "Offline demo"}"
+                ViewerPhase.EMPTY -> "No active tab · ${profile.name}"
                 else -> text
             }
             chrome = chrome.copy(status = status, readOnly = client.isReadOnly,

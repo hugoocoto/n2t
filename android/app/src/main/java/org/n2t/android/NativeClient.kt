@@ -292,11 +292,11 @@ internal class NativeClient(
             LockSupport.unpark(worker)
         }
 
-        fun close(wait: Boolean = true) {
+        fun close() {
             closed = true
             pending.set(null)
             LockSupport.unpark(worker)
-            if (wait) worker.join()
+            worker.join()
         }
     }
 
@@ -325,59 +325,7 @@ internal class NativeClient(
         private set
     val thumbnails = OverviewThumbnails<Bitmap>()
 
-    private var demo: OfflineDemo? = null
-    private var demoRenderer: Renderer? = null
-    private var demoPending = false
-    val directDrag get() = demo?.isGraphics == true
-
-    fun connectDemo() {
-        val local = OfflineDemo()
-        desktop = true
-        maxText = 1024
-        mobileGroups = local.groups
-        demo = local
-        demoRenderer = Renderer()
-        publishDemo(local)
-    }
-
-    private fun publishDemo(local: OfflineDemo) {
-        val state = local.state
-        if (mobileState?.inputEpoch != state.inputEpoch)
-            writer = if (state.selected != null && !local.readOnly) Any() else null
-        mobileState = state
-        isReadOnly = local.readOnly
-        val name = state.sessions.find { it.key == state.selected }?.name ?: "No active tab"
-        viewer.contentDescription = "Offline demo · $name"
-        viewerPhase = if (state.selected == null) ViewerPhase.EMPTY else ViewerPhase.CONNECTED
-        status("", false)
-        wake()
-    }
-
-    private fun drawDemo() {
-        synchronized(this) { demoPending = false }
-        val local = demo ?: return
-        val renderer = demoRenderer ?: return
-        if (renderer.failure != null) {
-            status("Unable to display the demo", true)
-            return
-        }
-        val viewport = viewer.viewport
-        val output = viewport.output ?: return
-        val selected = local.state.selected
-        if (selected != null) local.draw(scene, output, selected)
-        renderer.submit(viewport, hide = selected == null)
-    }
-
     fun requestThumbnail() {
-        demo?.let { local ->
-            val output = viewer.viewport.output ?: return
-            for (session in local.state.sessions) {
-                val preview = Scene()
-                local.draw(preview, output, session.key)
-                preview.thumbnail(viewer.canvasColor)?.let { thumbnails.put(session.key, it) }
-            }
-            return
-        }
         thumbnails.request(mobileState, viewer.presentedDesktop)
         wake()
     }
@@ -385,14 +333,7 @@ internal class NativeClient(
     @Synchronized fun mobileCommand(action: MobileAction, key: MobileKey? = null,
                                     argument: String = "", mode: Int = 0,
                                     done: (MobileResult?) -> Unit = {}): Boolean {
-        if (!desktop || stopped) return false
-        demo?.let { local ->
-            if (!local.command(action, key, argument, mode)) return false
-            publishDemo(local)
-            done(MobileResult(++nextRequest, 0, key))
-            return true
-        }
-        if (wakeFd < 0 || requests.size >= 64) return false
+        if (!desktop || stopped || wakeFd < 0 || requests.size >= 64) return false
         val state = snapshot
         if (state == null) {
             if (action != MobileAction.REFRESH || key != null || argument.isNotEmpty() || mode != 0) return false
@@ -612,19 +553,12 @@ internal class NativeClient(
     fun stop() {
         thumbnails.clear()
         connection.cancel(closeNow = !writable)
-        demoRenderer?.close(wait = false)
-        demoRenderer = null
-        demo = null
         wake()
     }
 
     // Serialize writes with descriptor retirement so a late UI event cannot hit a reused fd.
     @Synchronized fun wake() {
         if (wakeFd >= 0) nativeWake(wakeFd)
-        if (demo != null && !stopped && !demoPending) {
-            demoPending = true
-            main.post(::drawDemo)
-        }
     }
 
     fun latencySummary(): String? = timings.summary()
@@ -670,19 +604,12 @@ internal class NativeClient(
     private inline fun enqueue(stamp: DesktopStamp? = viewer.presentedDesktop, move: Boolean = false,
                                gesture: Boolean = false, pointerRelease: Boolean = false,
                                typing: Boolean = false, bytes: Int = 0,
-                               local: OfflineDemo.() -> Unit,
                                crossinline send: (Long, Long, Long) -> Int): Boolean {
         // A root can be replaced between checking writability and offering the event.
         val painted = paintedSize
         val generation = inputGeneration ?: return false
         if (!viewer.viewport.acceptsInput(desktop, stamp, viewer.presentedDesktop, pointerRelease) ||
             bytes > maxText) return false
-        demo?.let {
-            if (!it.state.matches(stamp)) return false
-            it.local()
-            wake()
-            return true
-        }
         val start = if (typing) System.nanoTime() else null
         val queued = input.offer(Input(painted, gesture, start, bytes >= 65536) {
             if (desktop && (generation !== writer || snapshot?.matches(stamp) != true ||
@@ -697,8 +624,7 @@ internal class NativeClient(
     fun pointer(x: Float, y: Float, button: Int, action: Int, mods: Int,
                 stamp: DesktopStamp? = viewer.presentedDesktop): Boolean {
         val size = paintedSize
-        return enqueue(stamp, action == 0, gesture = true, pointerRelease = action == 2,
-            local = { pointer(checkNotNull(viewer.viewport.output), x, y, button, action) }) { handle, revision, epoch ->
+        return enqueue(stamp, action == 0, gesture = true, pointerRelease = action == 2) { handle, revision, epoch ->
             if (!desktop && action != 2 && size !== rootSize) return@enqueue 0
             if (!capture.accept(action, button, stamp)) return@enqueue 0
             if (desktop) return@enqueue nativePointer(handle, x, y, button, action, mods, revision, epoch)
@@ -711,7 +637,7 @@ internal class NativeClient(
     fun scroll(dx: Float, dy: Float, mods: Int, stops: Int = 0, x: Float = 0f, y: Float = 0f,
                stamp: DesktopStamp? = viewer.presentedDesktop): Boolean {
         val size = paintedSize
-        return enqueue(stamp, gesture = true, local = { scroll(dy) }) { handle, revision, epoch ->
+        return enqueue(stamp, gesture = true) { handle, revision, epoch ->
             if (!gestures && stops != 0) return@enqueue 0
             if (!desktop) {
                 if (stops == 0 && size !== rootSize) return@enqueue 0
@@ -723,7 +649,7 @@ internal class NativeClient(
     }
 
     fun key(hid: Int, mods: Int, stamp: DesktopStamp?, text: ByteArray? = null) =
-        enqueue(stamp, typing = true, bytes = text?.size ?: 0, local = { key(hid, mods) }) { handle, revision, epoch ->
+        enqueue(stamp, typing = true, bytes = text?.size ?: 0) { handle, revision, epoch ->
             val press = nativeKey(handle, hid, 1, mods, revision, epoch)
             if (press < 0) return@enqueue press
             // The router pairs a commit with the preceding press, including unbound shortcuts.
@@ -733,7 +659,7 @@ internal class NativeClient(
         }
 
     fun paste(bytes: ByteArray, stamp: DesktopStamp?, authorized: (readOnly: Boolean) -> Boolean): Boolean =
-        enqueue(stamp, bytes = bytes.size, local = { return false }) { handle, revision, epoch ->
+        enqueue(stamp, bytes = bytes.size) { handle, revision, epoch ->
             synchronized(this) {
                 // A receive batch can change the scene before the next paint.
                 if (desktop && (!scene.desktopHasLayers || stamp != scene.desktopStamp)) return@enqueue 0
@@ -745,8 +671,7 @@ internal class NativeClient(
 
     fun editText(before: Int, after: Int, text: ByteArray, stamp: DesktopStamp?): Boolean {
         if (before !in 0..64 || after !in 0..64) return false
-        return enqueue(stamp, typing = true, bytes = text.size,
-            local = { if (!edit(before, text.decodeToString())) return false }) { handle, revision, epoch ->
+        return enqueue(stamp, typing = true, bytes = text.size) { handle, revision, epoch ->
             nativeText(handle, text, revision, epoch, before, after)
         }
     }
