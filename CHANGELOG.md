@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.5.0](https://github.com/hugoocoto/n2t/compare/v0.4.0...v0.5.0) (2027-01-02)
+
+
+### Features
+
+* **android,protocol,cli:** add Jetpack Compose mobile UI, headless desktop-stdio, thumbnails, symbols, and status-bar cutout insets ([6549573](https://github.com/hugoocoto/n2t/commit/654957390da58fea502c021112001ad5cf8e2381))
+* **android:** add clipboard sync, single-row dock, LAN+Tailscale failover, and Workspace Hub ([bbf7efb](https://github.com/hugoocoto/n2t/commit/bbf7efb0b7f888a03f899719feac2460338149a4))
+* **android:** add Dark Mirror touch-first Android viewer with 1-scan SSH pairing and mobile gestures ([eb7d10e](https://github.com/hugoocoto/n2t/commit/eb7d10eca5d20c8b65f52dba07300cf5e9a20f76))
+* **android:** add offline demo mode, privacy policy link, and Play review assets ([867c195](https://github.com/hugoocoto/n2t/commit/867c1954e1e00201fc4f7cffbbd8f2a0a88be986))
+* **android:** add opt-in Iroh P2P transport and Dark Mirror UI redesign ([b3413ce](https://github.com/hugoocoto/n2t/commit/b3413ce96781a8156948a047a3798a5745677cb7))
+* **android:** align Dark Mirror slate branding, remove offline demo, and move privacy link to footer ([e53331e](https://github.com/hugoocoto/n2t/commit/e53331ef425c7206b6a6a1f0b6d51e6813b94837))
+* **android:** map controls pill drag left to previous tab and right to next tab ([2d5b78f](https://github.com/hugoocoto/n2t/commit/2d5b78f64c309af410af260b8ca423f77a90884e))
+* **android:** move back-to-hosts arrow from viewer to workspace headers ([8045bad](https://github.com/hugoocoto/n2t/commit/8045bad45d502f0d2ce4f03e6e025229147761b5))
+* **android:** unify search bar and add button, add viewer back button, and respect full usable-screen insets ([cec492f](https://github.com/hugoocoto/n2t/commit/cec492f47122fdb40310925f2f3f8e9cf875b9d8))
+* automatic Iroh pairing and Android reflection splash ([60c5f59](https://github.com/hugoocoto/n2t/commit/60c5f5916a059bc59cee46fd69a75cb38f55f87c))
+* **cli,config:** add config reload, fix reload bugs, and align portable defaults ([9307d56](https://github.com/hugoocoto/n2t/commit/9307d5608041fb80ad5d9e6f81bd3292b78b2d11))
+* **cli,iroh,libn2t:** add interactive SSH password fallback and harden desktop Iroh pairing ([43f3881](https://github.com/hugoocoto/n2t/commit/43f388188e31cc5b8b9d7ea3a179565b379672e3))
+* **cli,libn2t:** add auto-started n2t-iroh, v3 QR pairing, and zero-config saved desktop hosts ([5a3b406](https://github.com/hugoocoto/n2t/commit/5a3b4062f29dc635df5b4d3c5b9fca83009a9d95))
+* **cli,picker:** add n2t desktop-stdio, touch-friendly picker taps, and built-in n2t pair TUI/GUI ([949df48](https://github.com/hugoocoto/n2t/commit/949df484f5742f1a39cce2266061a0661dfcda79))
+* **cli:** emit combined v2 LAN and Tailscale pairing QR ([ab910ee](https://github.com/hugoocoto/n2t/commit/ab910ee44194a4cdf4a3597e5fdee453ded7a8c8))
+* **cli:** lower pair QR density and add Kitty graphics and truecolor rendering ([abf1966](https://github.com/hugoocoto/n2t/commit/abf1966a13c3d75b1fa6bcc78dd636842f243c43))
+* **desktop:** add Dark Mirror branded desktop app icon ([267ea08](https://github.com/hugoocoto/n2t/commit/267ea08d3e70e0bd0c5a76cc105dc061cb12c0d8))
+* **iroh:** add opt-in Rust Iroh P2P daemon, stdio dial proxy, and Android JNI transport ([9bdfc38](https://github.com/hugoocoto/n2t/commit/9bdfc38897d33acf6302e37642de98491ae1e1d4))
+* **platform,ci:** add Tier 1/2 CI matrix, platform abstraction layer, and CI -Werror ([5a0c772](https://github.com/hugoocoto/n2t/commit/5a0c7724d9a42f3c9eab68245918e47e54bd0393))
+* **site:** add Android closed alpha installation page ([0b4c390](https://github.com/hugoocoto/n2t/commit/0b4c390fd84f88f9dc6e90f260181f1b012695fb))
+* **site:** redesign responsive header with mobile menu ([a85342a](https://github.com/hugoocoto/n2t/commit/a85342aca1aa52f3ae6faefd70d95285d0618ce4))
+* **site:** refine Dark Mirror site with editorial rows, diagrams, real perf bars, and visual compatibility matrix ([a449856](https://github.com/hugoocoto/n2t/commit/a4498565df8ace8ef41662465331c7a6e9b2d11d))
+
+
+### Bug Fixes
+
+* **android:** canonicalize Iroh enrollment selector and authenticate loopback bridge ([662f332](https://github.com/hugoocoto/n2t/commit/662f3325221fd6c7de933c2214250b0f7b0126dc))
+* **android:** migrate iroh JNI bridge to jni 0.22.5 and bump compileSdk to 37.2 ([e3b7bef](https://github.com/hugoocoto/n2t/commit/e3b7befae56b36f55f1a16137c5ba7bd1073e0fa))
+* **ci,platform:** stabilize multiplatform builds, tests, and tiered CI ([b5f5705](https://github.com/hugoocoto/n2t/commit/b5f57056ea9835b59a559c90e427684fa6716cb9))
+* **ci:** pin commitlint 21.3.0, restore release trigger, fix BSD PTY test, and log Darwin FDs ([c5476a4](https://github.com/hugoocoto/n2t/commit/c5476a4714ea8f20d7eb5ea8b5504e4038bbef5b))
+* **ci:** repair macOS/FreeBSD native tests, update commits workflow, and add Dependabot ([1a047a4](https://github.com/hugoocoto/n2t/commit/1a047a4d41ae98e83ec9794f6cef02e0ede73a8e))
+* **ci:** repair platform guard, Linux OpenSSH deps, and pairing socket path ([d136ad4](https://github.com/hugoocoto/n2t/commit/d136ad45c40889f79873e579634951ebbc577657))
+* **cli,libn2t,ci:** harden saved SSH configs, pin ControlPath, add stdin pair import and Iroh SSH tests ([063770e](https://github.com/hugoocoto/n2t/commit/063770e771239800890558a281e08fc8d2436e3f))
+* **desktop:** repair SSH uploads, activity, picker refresh, and pairing ([45e9a27](https://github.com/hugoocoto/n2t/commit/45e9a2792dc1f5021cac3846211508826d85c0ce))
+* **iroh:** validate SSH banner, bound EOF drain, and authenticate Android loopback bridge ([ed5d30c](https://github.com/hugoocoto/n2t/commit/ed5d30c4faa20e4d7c352c441052c601c8bc237b))
+* **platform,ci:** fix OpenBSD SHM coherence, 32-bit overflow, and CI triggers ([d5a4497](https://github.com/hugoocoto/n2t/commit/d5a449704fc5bd7fd7a56b7c204dd39b5363cfbd))
+* **platform:** include remaining platform callers, tests, and bench wiring ([a133dda](https://github.com/hugoocoto/n2t/commit/a133ddac9e88ad181cb0759d26cf010a4319302b))
+* **tests:** use n2t_tmp_dir in portable tests for read-only /tmp ([46ce240](https://github.com/hugoocoto/n2t/commit/46ce240e35ac7aba4ccb5aec499660653058a0a2))
+* **wl:** deliver IME text via text-input-v3 with XKB fallback ([5c9323a](https://github.com/hugoocoto/n2t/commit/5c9323a945b5ea38ee50bee86c7bdc003a48f649))
+
+
+### Performance Improvements
+
+* **bridge,android:** cut typing latency with immediate writes, input yield, render worker, and deadlines ([5d7b17a](https://github.com/hugoocoto/n2t/commit/5d7b17abc71e1c60d7771672e9949c7fddb04763))
+* **gui:** defer terminal row decode, batch glyphs in atlas, and reduce idle wakeups ([9f1d6ff](https://github.com/hugoocoto/n2t/commit/9f1d6ff2747ca3bead3cf26b432612491c35e084))
+* **gui:** retain painted frames and recover from SDL renderer resets ([b192797](https://github.com/hugoocoto/n2t/commit/b1927977eecc5dd345e99ba9d7c0f9efb1f899e3))
+* **gui:** retain terminal texture with row damage, background skip, and scroll reuse ([462f885](https://github.com/hugoocoto/n2t/commit/462f885ad3564d4d1fe0ed35f228fb111d8e1158))
+
 ## [0.4.0](https://github.com/hugoocoto/n2t/compare/v0.3.0...v0.4.0) (2026-12-29)
 
 
