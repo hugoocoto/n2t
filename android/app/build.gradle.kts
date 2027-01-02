@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val irohEnabled = providers.gradleProperty("n2tIroh").orNull == "true"
+val irohEnabled = providers.gradleProperty("n2tIroh").orNull != "false"
 
 android {
     namespace = "org.n2t.android"

@@ -189,6 +189,7 @@ jobs:
               command -v Xvfb || { echo "Missing Xvfb" >&2; exit 1; }
               # Pass warnings via CFLAGS and CXXFLAGS instead of the Makefile default including -Wpedantic.
               export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
+              export IROH=0
               make print-ci-programs print-ci-tests check-ci-features check-program-deps CI_EXPECT_TESTS="$NATIVE_TESTS" \
                 REQUIRE_WL=1 REQUIRE_WL_DMABUF=1 REQUIRE_GUI_WAYLAND_SCROLL=1 \
                 REQUIRE_X11=1 REQUIRE_KEYMAP=1 REQUIRE_FONTCONFIG=1
@@ -254,6 +255,7 @@ jobs:
               set -e
               export CXX=c++ SDL_VIDEODRIVER=dummy
               export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
+              export IROH=0
               test -s build/ghostty-vt/lib/libghostty-vt.so
               gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
                 REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS tests/bin/test_wayland_scroll"
@@ -316,6 +318,7 @@ jobs:
               poppler cairo fontconfig libxkbcommon
             export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
             export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
+            export IROH=0
             gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
               REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS"
             gmake -j4 programs
@@ -567,15 +570,15 @@ jobs:
             break
           done
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          ./gradlew --no-daemon -Pn2tIroh=false :app:testDebugUnitTest :app:assembleDebug
           entries=$(unzip -Z1 app/build/outputs/apk/debug/app-debug.apk)
           if grep -Eq '(^|/)libn2t_iroh\.so$' <<< "$entries"; then
-            echo "Default debug APK unexpectedly contains libn2t_iroh.so"
+            echo "Debug APK built with -Pn2tIroh=false unexpectedly contains libn2t_iroh.so"
             exit 1
           fi
           rustup default stable
           rustup target add aarch64-linux-android
-          ./gradlew --no-daemon -Pn2tIroh=true :app:assembleDebug
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
           unzip -tq app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libn2t_iroh.so
       - *upload_logs
 

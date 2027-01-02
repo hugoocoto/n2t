@@ -1,6 +1,7 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
+IROH ?= 1
 
 # Honor cross-compiler targets (including clang --target) before probing the host.
 TARGET_TRIPLE ?= $(shell $(CC) $(CPPFLAGS) $(CFLAGS) -dumpmachine 2>/dev/null)

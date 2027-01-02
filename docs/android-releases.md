@@ -29,7 +29,7 @@ An active run finishes. A newer pending run can replace an older pending run.
 
    ```bash
    set -eo pipefail
-   android/gradlew -p android -Pn2tIroh=true -Pn2tVersionCode=1 :app:bundleRelease
+   android/gradlew -p android -Pn2tVersionCode=1 :app:bundleRelease
    jarsigner -keystore "$HOME/n2t-upload.jks" -signedjar "$HOME/n2t-first.aab" \
      android/app/build/outputs/bundle/release/app-release.aab upload
    jarsigner -verify -strict -keystore "$HOME/n2t-upload.jks" \
@@ -173,12 +173,22 @@ in both `libn2t_android.so` and `libn2t_iroh.so`.
 
 ## Local checks and APKs
 
+Debug and release builds include Iroh by default. The Iroh build requires
+Linux x86-64 and Rust with the Android ARM64 target
+(`rustup target add aarch64-linux-android`).
+To build and run Android unit tests without Rust, pass `-Pn2tIroh=false`.
+This omits `libn2t_iroh.so` and the `ACCESS_NETWORK_STATE` permission from the APK.
+
+```sh
+android/gradlew -p android -Pn2tIroh=false :app:testDebugUnitTest :app:assembleDebug
+```
+
 From the repository root, run these independently as needed.
 
 ```sh
 bash tests/test_android_play.sh
 (cd iroh && cargo test --locked -p n2t-iroh-android)
-android/gradlew -p android -Pn2tIroh=true :app:testDebugUnitTest :app:testReleaseUnitTest
+android/gradlew -p android :app:testDebugUnitTest :app:testReleaseUnitTest
 android/gradlew -p android :app:assembleDebug
 android/gradlew -p android -Pn2tQa=true :app:assembleDebug
 ```

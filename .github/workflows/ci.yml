@@ -196,7 +196,7 @@ jobs:
               cp -R /src/. .
               command -v wayland-scanner || { echo "Missing wayland-scanner" >&2; exit 1; }
               command -v Xvfb || { echo "Missing Xvfb" >&2; exit 1; }
-              export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
+              export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror" IROH=0
               make print-ci-programs print-ci-tests check-ci-features check-program-deps CI_EXPECT_TESTS="$NATIVE_TESTS" \
                 REQUIRE_WL=1 REQUIRE_WL_DMABUF=1 REQUIRE_GUI_WAYLAND_SCROLL=1 \
                 REQUIRE_X11=1 REQUIRE_KEYMAP=1 REQUIRE_FONTCONFIG=1
@@ -246,7 +246,7 @@ jobs:
           export XDG_STATE_HOME="$PWD/ci-logs"
           mkdir -p ci-logs
           exec > >(tee ci-logs/test.log) 2>&1
-          export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
+          export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror" IROH=0
           make package
           unzip -q n2t-source.zip -d /tmp
           cd /tmp/n2t-source
@@ -284,7 +284,7 @@ jobs:
           brew install make pkgconf lua lz4 zstd libsodium jsoncpp json-c libpng sdl3 sdl3_ttf \
             poppler cairo fontconfig libxkbcommon
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
-          export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
+          export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror" IROH=0
           gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
             REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS"
           gmake -j4 programs

@@ -127,7 +127,11 @@ The launcher needs `unzip` for source builds. Use a path without spaces because 
 
 The launcher tries the bundled `libghostty-vt` for your system, then checks installed libraries for compatibility and Kitty graphics support. If none works, it needs Git and Zig 0.17.x to fetch and build the pinned Ghostty source. To override detection, run `GHOSTTY=/path/to/ghostty-vt ./n2t` with a compatible prefix containing `include/` and `lib/`.
 
-The lists below cover a first desktop build with a compatible library. They include the optional Wayland and X11 bridges, which Make detects automatically. If dependencies are missing, `./n2t` suggests an install command for the detected package manager. It never runs the command.
+Both `make programs` and the launcher's desktop source fallback build the [Iroh helper](#ssh-pairing-and-iroh) by default (`IROH=1`). Install Rust 1.91 or newer with Cargo, a C toolchain and CA certificates. Cargo uses `iroh/Cargo.lock` and needs access to the locked crates on the first build.
+
+To build without Rust, run `make programs IROH=0` or set `IROH=0` in the environment before the launcher builds from source. This skips the helper without removing an existing copy. Headless builds (`make core` and `make term`) need no Rust.
+
+The lists below cover the remaining desktop dependencies with a compatible Ghostty library. They include the optional Wayland and X11 bridges, which Make detects automatically. If dependencies are missing, `./n2t` suggests an install command for the detected package manager. It never runs the command.
 
 <details>
 <summary>Arch Linux</summary>
@@ -203,7 +207,7 @@ make -j4 programs
 build/n2t
 ```
 
-Plain `make programs` and the launcher's source fallback need no Rust. For [Iroh](#ssh-pairing-and-iroh), install Rust 1.91 or newer with Cargo, a C toolchain and CA certificates. Run `make programs IROH=1` to include `build/n2t-iroh`, or `make n2t-iroh` to add just the helper. Cargo uses `iroh/Cargo.lock` and needs access to the locked crates on the first build. Keep the helper next to `n2t` or in a directory listed by absolute path in `PATH`.
+To add just the helper later, run `make n2t-iroh`. Keep `build/n2t-iroh` next to `n2t` or in a directory listed by absolute path in `PATH`.
 
 Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL viewer starts in **All**. Choose an app or session to open it in the same window. Run `n2t APP --help` for launch arguments.
 

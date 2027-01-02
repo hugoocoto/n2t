@@ -14,13 +14,13 @@ app=n2t-linux-x86_64-gnu.tar.gz
 runtime=n2t-runtime-linux-x86_64-gnu.tar.gz
 mkdir -p "$assets" "$root"/{bin,app,runtime/lib}
 
-# Keep the ordinary source build usable without a Rust installation.
 unset IROH
-make -n programs PKG_CONFIG=false > "$root/plain"
-if grep -E '^cargo |^for t in .* cargo rustc;' "$root/plain"; then exit 1; fi
-make -n programs IROH=1 PKG_CONFIG=false > "$root/iroh"
+make -n programs PKG_CONFIG=false > "$root/iroh"
+grep -q '^for t in .* cargo rustc;' "$root/iroh"
 grep -q '^cargo build --locked .*--package n2t-iroh' "$root/iroh"
-echo 'PASS only IROH=1 adds the locked helper build to programs'
+make -n programs IROH=0 PKG_CONFIG=false > "$root/plain"
+if grep -E '^cargo |^for t in .* (cargo|rustc)[ ;]' "$root/plain"; then exit 1; fi
+echo 'PASS programs builds Iroh by default and skips Rust with IROH=0'
 
 # Exercise the packager's install step with a mixed development build.
 required=(sdl tui term tabs default-picker commands board image)
