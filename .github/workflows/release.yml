@@ -26,7 +26,7 @@ jobs:
       contents: read
     steps: &build_ghostty_steps
       - &checkout_ghostty
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
@@ -249,7 +249,7 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps: &binary_steps
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
@@ -340,7 +340,7 @@ jobs:
       commit: ${{ steps.version.outputs.commit }}
       release_id: ${{ steps.version.outputs.release_id }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -594,7 +594,7 @@ jobs:
       BUILD_SHA: ${{ needs.release.outputs.commit }}
       VERSION_TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
