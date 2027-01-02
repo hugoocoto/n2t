@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "n2t_shm.h"
 #include "n2t_fd_internal.h"
+#include "n2t_io_internal.h"
 #include "n2t_tmp_internal.h"
 #include "n2t_transport.h"
 
@@ -11,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sodium.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <stdio.h>
@@ -556,7 +558,9 @@ static void test_tcp(const char *host, int family)
 
 static void test_refused(void)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd, retries = 1;
+retry:
+    fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0 && sandbox_denied(-errno))
         return;
     CHECK(fd >= 0);
@@ -578,6 +582,17 @@ static void test_refused(void)
     }
     wait_ready(n2t_transport_get_write_fd(t), POLLOUT);
     int error = n2t_transport_finish_connect(t);
+    if (!error && retries) {
+        /* Retry only if the released port was reused (including a TCP self-connect). */
+        struct sockaddr_in peer;
+        len = sizeof peer;
+        CHECK(getpeername(n2t_transport_get_fd(t), (struct sockaddr *)&peer, &len) == 0);
+        CHECK(peer.sin_family == AF_INET && peer.sin_addr.s_addr == addr.sin_addr.s_addr &&
+              peer.sin_port == addr.sin_port);
+        n2t_transport_destroy(t);
+        --retries;
+        goto retry;
+    }
     CHECK(error == -ECONNREFUSED || error == -ECONNRESET);
     CHECK(n2t_transport_finish_connect(t) == error);
     CHECK(n2t_transport_write(t, "x", 1) == error);
@@ -936,9 +951,10 @@ static void test_ssh(void)
         CHECK(errno == ENOENT);
     }
     /* macOS can briefly report a pending child after a failed spawn. */
+    int64_t until = deadline(1000);
     pid_t rc = waitpid(-1, NULL, WNOHANG);
-    for (int i = 0; rc == 0 && i < 10; ++i) {
-        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+    while ((rc == 0 || (rc < 0 && errno == EINTR)) && remaining(until)) {
+        CHECK(!nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL) || errno == EINTR);
         rc = waitpid(-1, NULL, WNOHANG);
     }
     if (rc != -1 || errno != ECHILD) {
@@ -1055,6 +1071,8 @@ static void run_isolated(const char *name, void (*test)(void))
     CHECK(pid >= 0);
     if (!pid) {
         if (test == test_ssh) {
+            /* Hashing saved ssh_config can leave libsodium's /dev/urandom open on macOS. */
+            CHECK(sodium_init() >= 0);
             /* OpenBSD libc keeps /var/run/dev.db open after the first PTY
              * name lookup. Warm that cache before run() counts descriptors. */
             int master = posix_openpt(O_RDWR | O_NOCTTY);

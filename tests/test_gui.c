@@ -3618,6 +3618,15 @@ static void video_event(n2t_client *owner, uint16_t op, bool active)
     CHECK(len == 1 && *p == active);
 }
 
+static void video_barrier(n2t_client *owner, unsigned through)
+{
+    CHECK(!n2t_client_ping(owner, through) && !n2t_client_flush(owner, 1000));
+    size_t len;
+    const uint8_t *p = video_reply(owner, N2T_OP_PONG, &len);
+    n2t_pong pong;
+    CHECK(n2t_decode_pong(&pong, p, len) == (int)len && pong.nonce == through);
+}
+
 #include "../tools/bench/game-scene.h"
 
 enum { MAX_FRAMES = 480, INPUTS = 20 };
@@ -3632,15 +3641,14 @@ struct video_source {
     Uint64 start, sent[MAX_FRAMES + 1], flushed;
 };
 
-static void *produce_video(void *arg)
+static void produce_frames(struct video_source *s, unsigned first, unsigned last, Uint64 start)
 {
-    struct video_source *s = arg;
     n2t_raster_tile tile = {.w = W, .h = H, .stride = W * 4,
         .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {s->screen->pixels, W * H * 4}};
-    for (unsigned seq = 1; seq <= frames; ++seq) {
-        Uint64 due = s->start + (seq - 1) * 1000000000ULL / 60;
+    for (unsigned seq = first; seq <= last; ++seq) {
+        Uint64 due = start + (seq - first) * 1000000000ULL / 60;
         Uint64 now = SDL_GetTicksNS();
-        if (now < due) SDL_DelayNS(due - now);
+        if (start && now < due) SDL_DelayNS(due - now);
         s->input[seq] = s->input[seq - 1];
         while (paired) {
             int rc = n2t_client_step(s->owner, 0);
@@ -3681,6 +3689,12 @@ static void *produce_video(void *arg)
         CHECK(!n2t_client_send_raster_tile(s->owner, s->root, &tile, 0));
         CHECK(!n2t_client_frame_commit(s->owner, s->root, seq) && !n2t_client_flush(s->owner, 3000));
     }
+}
+
+static void *produce_video(void *arg)
+{
+    struct video_source *s = arg;
+    produce_frames(s, production ? 5 : 1, frames, production ? SDL_GetTicksNS() : s->start);
     s->flushed = SDL_GetTicksNS();
     return NULL;
 }
@@ -3718,6 +3732,12 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
     struct video_source source = {.owner = owner, .root = a->root, .map = map,
                                   .screen = screen, .start = SDL_GetTicksNS()};
     pthread_t producer;
+    if (production) {
+        /* Hold the only exact credit until the server sees all three broad changes. */
+        produce_frames(&source, 1, 4, 0);
+        video_barrier(owner, 4);
+    }
+    /* Keep motion live while the cold IDR is encoded and decoded. */
     CHECK(!pthread_create(&producer, NULL, produce_video, &source));
     Uint64 first = 0, transfer_end;
     sent[0] = source.start;
@@ -3740,6 +3760,19 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
             CHECK(committed <= frames);
             bool video = video_pending;
             video_pending = false;
+            if (production && count < 3) {
+                /* The first prediction may skip frames coalesced during codec startup. */
+                bool expected = !count ? committed == 1 && !video :
+                                count == 1 ? committed == 4 && video && idrs == 1 :
+                                committed > 4 && video && predicted == 1;
+                if (!expected || (video && !a->decoder_stream)) {
+                    fprintf(stderr, "expected exact 1, IDR 4, P from 4; last=%u seq=%llu "
+                            "video=%d decoder=%u IDR=%u P=%u commits=%u elapsed_ms=%.2f\n",
+                            last, (unsigned long long)committed, video, a->decoder_stream,
+                            idrs, predicted, video_commits, (now - source.start) / 1e6);
+                    exit(EXIT_FAILURE);
+                }
+            }
             if (video) {
                 CHECK(committed == a->video.sequence && !shown[committed]);
                 if (!a->decoder_stream) {
@@ -3870,7 +3903,6 @@ static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
 
 static void check_video(n2t_client *owner, app *viewer, SDL_Surface *target)
 {
-    size_t len;
     uint8_t rgba[WIDTH * HEIGHT * 4];
     n2t_raster_tile tile = {.w = WIDTH, .h = HEIGHT, .stride = WIDTH * 4,
         .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {rgba, sizeof rgba}};
@@ -3890,10 +3922,7 @@ static void check_video(n2t_client *owner, app *viewer, SDL_Surface *target)
             CHECK(!n2t_client_send_raster_tile(owner, viewer->root, &tile, 0));
             CHECK(!n2t_client_frame_commit(owner, viewer->root, source) && !n2t_client_flush(owner, 1000));
         }
-        if (through > seq) {
-            CHECK(!n2t_client_ping(owner, through) && !n2t_client_flush(owner, 1000));
-            video_reply(owner, N2T_OP_PONG, &len);
-        }
+        if (through > seq) video_barrier(owner, through);
         unsigned commits = video_commits;
         Uint64 end = SDL_GetTicks() + 3000;
         do {

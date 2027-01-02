@@ -8,6 +8,22 @@
 
 namespace smoke
 {
+static void sync_dialog(Window w)
+{
+    // SDL processes earlier X11 events before replying to the ping.
+    auto root = DefaultRootWindow(display);
+    XSelectInput(display, root, SubstructureNotifyMask);
+    auto ping = wm_request(w, "_NET_WM_PING");
+    XEvent reply{};
+    wait_for([&] {
+        if (SDL_WasInit(SDL_INIT_VIDEO))
+            SDL_PumpEvents();
+        return XCheckTypedWindowEvent(display, root, ClientMessage, &reply);
+    }, "dialog ping");
+    XSelectInput(display, root, 0);
+    CHECK(std::equal(ping.xclient.data.l, ping.xclient.data.l + 3, reply.xclient.data.l));
+}
+
 static void dialog(Process &p, const string &name, unsigned accent = overview_accent)
 {
     wait_for(
@@ -15,32 +31,38 @@ static void dialog(Process &p, const string &name, unsigned accent = overview_ac
             p.alive();
             std::map<Window, string> titles;
             windows(&titles);
-            if (titles.size() != 1 || !has(titles.begin()->second, name))
-                return false;
-            XWindowAttributes attr{};
-            return XGetWindowAttributes(display, titles.begin()->first, &attr) &&
-                   attr.map_state == IsViewable;
+            return titles.size() == 1 && has(titles.begin()->second, name);
         },
         name);
     wait_for([&] { return pixels(name == "SSH confirmation" ? 0x282828 : accent) > 100; },
              "initial dialog frame");
-    focus(only_window());
-    sleep_for(100ms);
+    auto w = only_window();
+    focus(w);
+    Window current;
+    int revert;
+    XGetInputFocus(display, &current, &revert);
+    CHECK(current == w);
+    sync_dialog(w);
 }
 
 static void paste(const string &text)
 {
-    // Serve both the clipboard format query and the paste request.
-    auto serve = [] {
-        for (int i = 0; i < 20; ++i) {
-            SDL_PumpEvents();
-            sleep_for(10ms);
-        }
-    };
+    static const Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
+    static bool requested;
     CHECK(SDL_SetClipboardText(text.c_str()));
-    serve();
+    sync_dialog(only_window());
+    requested = false;
+    SDL_SetX11EventHook([](void *, XEvent *event) {
+        if (event->type == SelectionRequest && event->xselectionrequest.target == utf8)
+            requested = true;
+        return true;
+    }, nullptr);
     ctrl(XK_v);
-    serve();
+    wait_for([] {
+        SDL_PumpEvents();
+        return requested;
+    }, "clipboard request for UTF8_STRING");
+    SDL_SetX11EventHook(nullptr, nullptr);
 }
 
 static void appearance()
@@ -77,6 +99,10 @@ static void appearance()
 static void scaled_login()
 {
     Fixture f;
+    // XRandR can advertise a larger desktop than the Xvfb screen.
+    auto screen = DefaultScreen(display);
+    f.env[SDL_HINT_DISPLAY_USABLE_BOUNDS] = "0,0," + to_string(DisplayWidth(display, screen)) +
+                                           "," + to_string(DisplayHeight(display, screen));
     // 80 by 15 cells make a square taller than the test display.
     f.env["N2T_TERM_CELL_W"] = "12";
     f.env["N2T_TERM_CELL_H"] = "64";
@@ -84,7 +110,7 @@ static void scaled_login()
     dialog(p, "Connect");
     XWindowAttributes attr{};
     CHECK(XGetWindowAttributes(display, only_window(), &attr));
-    CHECK(attr.width == attr.height && attr.height == DisplayHeight(display, DefaultScreen(display)));
+    CHECK(attr.width == attr.height && attr.height == DisplayHeight(display, screen));
     // Click Cancel at column 60, row 12.5 in logical coordinates.
     CHECK(XTestFakeMotionEvent(display, -1, attr.x + attr.width * 3 / 4,
                                attr.y + attr.height * 5 / 6, 0));
@@ -188,6 +214,7 @@ static void prompt(string mode, string name, int status, string output, char sho
         wait_for([&] { return field().front() == green; }, "password cursor");
         auto empty = field();
         type("iiii");
+        wait_for([&] { return field()[4 * 10] == green; }, "cursor after four characters");
         auto masked = field();
         CHECK(masked != empty);
         ctrl(XK_u);
@@ -228,6 +255,9 @@ static void small_confirmation()
 {
     Fixture f;
     compact_grid(f);
+    // The dialog grows to fit short rows. Constrain its width below the modal's minimum.
+    f.env[SDL_HINT_DISPLAY_USABLE_BOUNDS] = "0,0,64,800";
+    f.env["N2T_TERM_CELL_W"] = "1";
     f.env["N2T_TERM_CELL_H"] = "10";
     f.env["SSH_ASKPASS_PROMPT"] = "confirm";
     int fd[2];
@@ -283,8 +313,13 @@ static void fallback()
         script += " " + quote(key + "=" + value);
     write_file(f.root / "remote-command", script + " /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n", true);
     write_file(f.shell, reconnect_shell, true);
-    auto [p, w] = f.open({"term", "--shell", f.shell});
-    wm_request(w);
+    auto &p = f.launch({"term", "--shell", f.shell});
+    // Sample the screen while the terminal window settles to its final size.
+    wait_for([&] {
+        p.alive();
+        return windows().size() == 1 && pixels(green) > 100;
+    }, "rendered remote terminal", 10);
+    wm_request(only_window());
     CHECK(p.wait() == 0);
     auto commands = read_file(f.remote / "commands");
     CHECK(commands.find("n2t _rpc") == 0 && commands.rfind("n2t _rpc") == 0);

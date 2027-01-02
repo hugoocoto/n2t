@@ -27,7 +27,8 @@ struct Terminal : Fixture {
 echo $$ >> shells
 cd listing || exit 1
 printf '\033[48;2;0;255;0mREADY\033[0m\r\n'
-while printf '> ' && IFS= read -r line; do
+prompt='> '
+while printf '%b' "$prompt" && IFS= read -r line; do
     echo $$ >> ../receivers
     printf '%s\n' "$line" >> ../input
     if [ "$line" = clip ]; then
@@ -39,6 +40,8 @@ while printf '> ' && IFS= read -r line; do
         printf '\033[0m'
         # Force the prompt into a later PTY read and draw-list update.
         while [ ! -e ../resume ]; do sleep .02; done
+    elif [ -z "$line" ]; then
+        prompt='\033[48;2;255;128;0m> \033[0m'
     fi
 done
 )sh",
@@ -148,12 +151,16 @@ void terminal_tests()
         write_file(f.root / "resume");
         tap(XK_Return);
         f.wait([&] { return read_file(f.input) == "ls\n\n"; }, "second Enter");
-        sleep_for(250ms);
-        CHECK(listing() && pixels(green) > 100);
+        auto retained = [] {
+            auto image = capture();
+            return std::count(image.begin(), image.end(), orange) > 100 &&
+                   std::count(image.begin(), image.end(), 0xff0000) > 100 &&
+                   std::count(image.begin(), image.end(), green) > 100;
+        };
+        f.wait(retained, "READY, listing and prompt after second Enter");
         f.children.pop_back();
         f.start(f.gui);
-        f.wait(listing, "listing after reattach");
-        CHECK(pixels(green) > 100);
+        f.wait(retained, "READY, listing and prompt after reattach");
     });
 }
 } // namespace smoke

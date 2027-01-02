@@ -923,19 +923,32 @@ if sys.argv[1] == 'serve':
             print(sys.argv[3], file=f)
     else:
         assert sys.argv[3:] == ['127.0.0.1:2222']
-    if mode in ('timeout', 'loser'):
+    if mode in ('timeout', 'loser', 'late-loser'):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         with open('starter.pid', 'w') as f:
             print(os.getpid(), file=f)
         if mode == 'timeout':
             time.sleep(8)
+        else:
+            with open('starter.ready', 'w') as ready:
+                print(os.getpid(), file=ready)
+            if mode == 'late-loser':
+                signal.alarm(6)
+                while os.path.exists('starter.pid'):
+                    time.sleep(.01)
         sys.exit(1)
-    if mode == 'winner':
-        for _ in range(300):
-            if os.path.exists('starter.pid'):
+    if mode in ('winner', 'early-winner'):
+        signal.alarm(4)
+        with open('starter.ready') as ready:
+            loser = int(ready.read())
+        # Only the early winner publishes before waitpid. A zombie still answers kill(0).
+        while mode == 'winner':
+            try:
+                os.kill(loser, 0)
+            except ProcessLookupError:
                 break
             time.sleep(.01)
-        time.sleep(.2)
+        signal.alarm(0)
     with socket.socket(socket.AF_UNIX) as control:
         control.bind('n2t/iroh.sock')
         control.listen()
@@ -987,12 +1000,22 @@ else:
             tty.read(waiting)
             if 'STARTER' in settings:
                 # Check before the parent exits so even an unreaped zombie fails.
-                pid = home / 'starter.pid'
-                try:
-                    os.kill(int(pid.read_text()), 0)
-                    raise AssertionError('starter still present')
-                except ProcessLookupError:
-                    pid.unlink()
+                pid_file = home / 'starter.pid'
+                pid = int(pid_file.read_text())
+                # Release the late loser only after the CLI has accepted the winning ID.
+                late = settings['STARTER'] == 'late-loser'
+                if late:
+                    assert b'&iroh=' in tty.out
+                    os.kill(pid, 0)
+                pid_file.unlink()
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    assert late and time.monotonic() < deadline, settings['STARTER'] + ' still present'
+                    time.sleep(.01)
             tty.proc.send_signal(signal.SIGINT)
             out = tty.finish(status=130)
         assert socket_path.exists() == starts
@@ -1006,10 +1029,12 @@ else:
     startup(dict(default, N2T_IROH_AUTO='yes'), starts=True)
     startup(enabled, starts=True)
     startup(dict(enabled, STARTER='timeout'))
-    with subprocess.Popen([tools / 'n2t-iroh', 'serve', '--ssh-addr', '127.0.0.1:2222'],
-                          env=dict(local, STARTER='winner'), start_new_session=True) as winner:
-        startup(dict(enabled, STARTER='loser'), starts=True)
-        assert winner.wait(timeout=3) == 0
+    os.mkfifo('starter.ready')
+    for winner_mode, loser_mode in [('winner', 'loser'), ('early-winner', 'late-loser')]:
+        with subprocess.Popen([tools / 'n2t-iroh', 'serve', '--ssh-addr', '127.0.0.1:2222'],
+                              env=dict(local, STARTER=winner_mode), start_new_session=True) as winner:
+            startup(dict(enabled, STARTER=loser_mode), starts=True)
+            assert winner.wait(timeout=3) == 0
     startup(enabled, '--no-iroh')
     startup(enabled, '--iroh', endpoint, route=endpoint)
     startup(local, '--iroh', endpoint, route=endpoint)

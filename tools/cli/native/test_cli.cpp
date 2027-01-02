@@ -15,6 +15,7 @@ extern "C" {
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <tuple>
+#include <utility>
 
 using namespace cli;
 namespace cli
@@ -55,6 +56,24 @@ string config_text(const fs::path &path)
     std::ifstream file(path);
     REQUIRE(file);
     return string(std::istreambuf_iterator<char>(file), {});
+}
+void expect_auto_rejection(const string &source, const string &diagnostic)
+{
+    auto log = fs::path(env("XDG_STATE_HOME")) / "n2t/n2t.log";
+    auto offset = fs::exists(log) ? fs::file_size(log) : 0;
+    auto path = config_path();
+    REQUIRE(std::ofstream(path + ".new") << source);
+    fs::rename(path + ".new", path);
+    // Wait for this edit's rejection without forcing a manual reload.
+    for (auto end = now() + 5; now() < end;) {
+        std::ifstream in(log);
+        in.seekg(offset);
+        for (string line; std::getline(in, line);)
+            if (line.find(diagnostic) != string::npos)
+                return;
+        usleep(10000);
+    }
+    throw runtime_error("missing automatic reload diagnostic: " + diagnostic);
 }
 struct Sandbox {
     fs::path root;
@@ -1035,7 +1054,9 @@ int ssh(Args args)
     set("N2T_PLUGIN_PATH",env("REMOTE_PLUGINS"));
     fs::current_path(env("REMOTE"));
     if (args.back() == "n2t bridge") {
-        execlp("n2t", "n2t", "bridge", nullptr);
+        auto socket = env("TEST_TTY_SOCKET");
+        REQUIRE(!socket.empty());
+        execlp("n2t", "n2t", "bridge", "--socket", socket.c_str(), nullptr);
         check(-1);
     }
     if (args.back().rfind("n2t _view ", 0) == 0) {
@@ -1518,8 +1539,8 @@ int gui(Args args)
                 };
                 auto tabs = fs::path(env("N2T_PLUGIN_PATH")) / "n2t-test-tabs";
                 fs::rename(tabs, tabs.string() + ".removed");
-                std::ofstream(config_path()) << config.substr(0, config.size() - 1) << ",theme={base00='010203'}}";
-                usleep(800000);
+                expect_auto_rejection(config.substr(0, config.size() - 1) + ",theme={base00='010203'}}",
+                                      "unavailable plugin test-tabs");
                 string theme;
                 REQUIRE(std::getline(std::ifstream(env("N2T_LIVE_CONFIG")), theme) && theme == "N2T_THEME=");
                 fs::rename(tabs.string() + ".removed", tabs);
@@ -1534,8 +1555,8 @@ int gui(Args args)
                 REQUIRE(width == "12" && height == "24");
                 tap(41);
                 wait_scene(false);
-                std::ofstream(config_path()) << "return {leader='C-b',desktop={tabs='default-picker'}}";
-                usleep(800000);
+                expect_auto_rejection("return {leader='C-b',desktop={tabs='default-picker'}}",
+                                      "wrong provider for desktop.tabs");
                 for (auto key : {9, 44}) { // f, Space
                     overview();
                     tap(5, N2T_MODIFIER_CTRL);
@@ -1883,16 +1904,44 @@ int gui(Args args)
 }
 void ssh_prompts(const fs::path &root)
 {
+    struct Child {
+        pid_t pid;
+        bool group = false;
+        void kill_group()
+        {
+            // The unreaped PTY leader keeps its process group ID from being reused.
+            if (group)
+                kill(-pid, SIGKILL);
+        }
+        int wait()
+        {
+            REQUIRE(pid > 0);
+            kill_group();
+            return wait_child(std::exchange(pid, 0));
+        }
+        ~Child()
+        {
+            if (!pid)
+                return;
+            kill(pid, SIGKILL);
+            kill_group();
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        }
+    };
     auto bin = root / "bin";
+    auto socket = root / "tty.sock";
     fs::create_symlink(binary.parent_path() / "n2t-term", bin / "n2t-term");
     auto run = [&](string scenario, string steps, bool success, Args command = {"--host", "me@dev", "ls"}) {
-        fs::remove(root / "steps");
+        auto label = scenario + (fs::exists(root / "n2t/ssh_config") ? " pinned" : " unpinned") +
+                     (command.front() == "--connect" ? " term" : " rpc");
+        REQUIRE(std::ofstream(root / "steps"));
         if (scenario == "json")
             command.push_back("--json");
         command.insert(command.begin(), bin / "n2t");
         Fd master(check(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC)));
         check(grantpt(master));
         check(unlockpt(master));
+        check(n2t_configure_fd(master, true));
         Fd tty(check(open(ptsname(master), O_RDWR | O_NOCTTY | O_CLOEXEC)));
         termios original{};
         check(tcgetattr(tty, &original), "read fixture terminal mode");
@@ -1921,7 +1970,7 @@ void ssh_prompts(const fs::path &root)
                                             ", after " + to_string(restored.c_lflag) + ")");
                     _exit(status);
                 } catch (const exception &e) {
-                    std::cerr << "SSH PTY scenario " << scenario << ": " << e.what() << "\n";
+                    std::cerr << "SSH PTY scenario " << label << ": " << e.what() << "\n";
                     _exit(125);
                 }
             }
@@ -1934,6 +1983,7 @@ void ssh_prompts(const fs::path &root)
             set("PATH", bin.string() + ":/usr/bin:/bin");
             set("REMOTE", root / "remote");
             set("TEST_TTY", scenario);
+            set("TEST_TTY_SOCKET", socket);
             set("TMPDIR", scenario == "missing-tmp" ? root / "missing" : root);
             set("N2T_SSH_BATCH", scenario == "batch" ? "1" : "0");
             set("N2T_SSH_AUTO", scenario == "disabled" ? "0" : "1");
@@ -1947,14 +1997,28 @@ void ssh_prompts(const fs::path &root)
             execv(argv[0], argv.data());
             _exit(126);
         }
+        Child child{pid, true};
         string output;
+        auto read_output = [&] {
+            char buf[4096];
+            ssize_t n;
+            do {
+                n = read(master, buf, sizeof buf);
+            } while (n < 0 && errno == EINTR);
+            if (!n || (n < 0 && (errno == EIO || errno == EAGAIN)))
+                return false;
+            output.append(buf, check(n, "read fixture terminal"));
+            REQUIRE(output.size() <= 64 * 1024);
+            if (output.find("fixture-response") != string::npos ||
+                (scenario == "retry" && output.find("wrong") != string::npos))
+                throw runtime_error("SSH PTY scenario echoed a response: " + label);
+            return true;
+        };
         int prompts = 0;
         double end = now() + 15;
         while (!exited(pid) && now() < end) {
-            if (!readable(master, 50))
+            if (!readable(master, 50) || !read_output())
                 continue;
-            char buf[4096];
-            output.append(buf, check(read(master, buf, sizeof buf)));
             string answer;
             if (output.find("Trust fixture? ") != string::npos)
                 answer = "yes\n";
@@ -1964,19 +2028,24 @@ void ssh_prompts(const fs::path &root)
                          scenario == "retry" && prompts == 1 ? "wrong\n" : "fixture-response\n";
             }
             if (!answer.empty()) {
-                REQUIRE(output.find("fixture-response") == string::npos);
                 REQUIRE(write(master, answer.data(), answer.size()) == ssize_t(answer.size()));
                 output.clear();
             }
         }
         if (!exited(pid))
-            kill(-pid, SIGKILL);
-        int status = wait_child(pid);
-        if (status != (success ? 0 : 1) || config_text(root / "steps") != steps)
-            throw runtime_error("SSH PTY scenario failed: " + scenario + " status " + to_string(status) +
-                                " steps " + config_text(root / "steps"));
+            throw runtime_error("SSH PTY scenario timed out: " + label);
+        int status = child.wait();
+        // The last diagnostic can arrive with the leader's exit. The parent still holds the slave.
+        while (read_output()) {}
+        auto actual = config_text(root / "steps");
+        if (status != (success ? 0 : 1) || actual != steps) {
+            for (auto pos = output.find(root); pos != string::npos; pos = output.find(root))
+                output.replace(pos, root.string().size(), "<fixture>");
+            throw runtime_error("SSH PTY scenario failed: " + label + " status " + to_string(status) +
+                                " steps " + safe(actual, 32) + " expected " + steps +
+                                " output " + safe(output, 2048));
+        }
         REQUIRE(prompts == (scenario == "retry" ? 2 : int(steps.find('I') != string::npos)));
-        REQUIRE(output.find("fixture-response") == string::npos);
         if (scenario == "offline")
             REQUIRE(output.find("Connection refused") != string::npos);
         for (auto &entry : fs::directory_iterator(root))
@@ -1991,6 +2060,22 @@ void ssh_prompts(const fs::path &root)
     run("unknown", "BGIR", true);
     run("cancel", "BGI", false);
     run("encrypted", "BGIRVR", true, {"--host", "me@dev", "picker", "--running"});
+    // The real terminal bridge must work independently of the picker's managed destination.
+    Child server{Process({binary, "server", "run", "--socket", socket}).spawn()};
+    {
+        Peer probe;
+        auto end = now() + 5;
+        do {
+            probe.client.reset(n2t_client_connect_unix(socket.c_str()));
+            if (probe.get())
+                break;
+            if (errno != ENOENT && errno != ECONNREFUSED)
+                check(-1, "connect to PTY fixture server");
+            REQUIRE(!exited(server.pid) && now() < end);
+            usleep(10000);
+        } while (true);
+        REQUIRE(!n2t_client_handshake(probe.get(), N2T_CLIENT_ROLE_ADMIN, N2T_CAP_DRAW_LIST, "tty-test"));
+    }
     Args term{"--connect", "me@dev", "term", "--session", "tty-test", "--", "/bin/true"};
     run("key", "T", true, term);
     run("missing-tmp", "T", true, term);
@@ -2008,6 +2093,12 @@ void ssh_prompts(const fs::path &root)
     run("pinned", "T", false, term);
     run("key", "T", true, term);
     run("encrypted", "TIT", true, term);
+    check(kill(server.pid, SIGTERM));
+    for (auto end = now() + 3; !exited(server.pid);) {
+        REQUIRE(now() < end);
+        usleep(10000);
+    }
+    REQUIRE(server.wait() == 0 && !fs::exists(socket));
     run("encrypted", "BIR", true);
     run("repaired", "BI", false);
     fs::remove(root / "n2t/ssh_config");
@@ -3125,10 +3216,11 @@ void live_config_test()
     REQUIRE(valid == "N2T_THEME=base00=abcdefff\nN2T_GUI_COLORS=bg=112233ff\n"
                      "N2T_TERM_COLORS=selection_fg=aabbccff\nN2T_TERM_FONT_PATH=/my font\n"
                      "N2T_TERM_FONT_SIZE=14\nN2T_TERM_HIDE_MOUSE=0\nN2T_TERM_SELECTION=112233/445566\n");
-    for (auto invalid : {"return {", "return {desktop={commands='missing-provider'}}",
-                         "return {desktop={overview='tabs'}}"}) {
-        std::ofstream(config_path()) << invalid;
-        usleep(800000);
+    for (auto &[invalid, diagnostic] : Env{
+             {"\nreturn {", "cli.lua:2:"},
+             {"return {desktop={commands='missing-provider'}}", "unavailable plugin missing-provider"},
+             {"return {desktop={overview='tabs'}}", "wrong provider for desktop.overview"}}) {
+        expect_auto_rejection(invalid, diagnostic);
         REQUIRE(!stat(path.c_str(), &before) && before.st_ino == after.st_ino && config_text(path) == valid);
     }
     REQUIRE(request("", "list", obj())["sessions"][0]["launch_id"] == app["session"]["launch_id"]);

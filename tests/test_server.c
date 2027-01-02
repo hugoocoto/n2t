@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -41,6 +42,7 @@ static const bool snapshots = false;
 static char directory[] = "/tmp/n2t-server-XXXXXX";
 static char path[128];
 static n2t_server *server;
+static _Thread_local int64_t video_ms;
 
 static void write_file(const void *data, size_t size)
 {
@@ -2547,6 +2549,18 @@ static bool listener_denied(const char *name, int rc)
 enum peer_fault { PEER_OK, WRONG_UID, CRED_ERROR, SHORT_CRED };
 static enum peer_fault peer_fault;
 
+int __real_clock_gettime(clockid_t, struct timespec *);
+
+/* Only the video replay driver advances time. Helper processes and poll stay real. */
+int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    if (clock == CLOCK_MONOTONIC && video_ms) {
+        *ts = (struct timespec){video_ms / 1000, (video_ms % 1000) * 1000000};
+        return 0;
+    }
+    return __real_clock_gettime(clock, ts);
+}
+
 int __real_getsockopt(int, int, int, void *, socklen_t *);
 
 int __wrap_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
@@ -3149,7 +3163,7 @@ static void isolated(void (*test)(void))
 
 static void video_replay(const char *scenario)
 {
-    enum { W = 128, H = 96, BYTES = W * H * 4 };
+    enum { W = 128, H = 96, BYTES = W * H * 4, IDLE_MS = 350, START_MS = 1000 };
     peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
     uint32_t room = create_session(&owner), id = create_surface(&owner, room, W, H);
     peer peers[] = {inject(N2T_CONN_RAW), inject(N2T_CONN_RAW)};
@@ -3172,8 +3186,7 @@ static void video_replay(const char *scenario)
     SEND(v, FOCUS_EVENT, id, focus_event, 1);
     EXPECT(&owner, FOCUS_EVENT, id, focus_event, 1);
     uint8_t rgba[BYTES], decoded[BYTES], compressed[256];
-    /* After a slow video ACK, keep draining cheap broad exact frames promptly. */
-    unsigned last = stalled ? 6 : limited || delayed ? 4 : motion ? 12 : 9;
+    unsigned last = stalled ? 6 : limited || delayed ? 4 : motion ? 14 : 9;
     for (unsigned seq = 1; seq <= last; ++seq) {
         memset(rgba, 255, BYTES);
         for (unsigned i = 0; i < BYTES; i += 4) rgba[i] = seq * 25;
@@ -3209,7 +3222,7 @@ static void video_replay(const char *scenario)
                     failed = 8;
                 }
                 if (!strcmp(scenario, "overlap-timeout")) {
-                    usleep(450000);
+                    video_ms += IDLE_MS;
                     quiet(v);
                     SEND(v, FRAME_ACK, id, frame_ack, 5, 2);
                 } else
@@ -3226,7 +3239,8 @@ static void video_replay(const char *scenario)
                 SEND(v, FRAME_ACK, id, frame_ack, seq - 3, 1);
             if (!i && motion && seq >= 5 && seq <= 9) {
                 quiet(v);
-                usleep(220000);
+                /* Refresh motion before idle, but reach the IDR ACK deadline at nine. */
+                video_ms += START_MS / 5;
                 if (seq < 9) continue;
                 SEND(v, FRAME_ACK, id, frame_ack, 4, 2);
                 EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
@@ -3236,7 +3250,15 @@ static void video_replay(const char *scenario)
                 quiet(v);
                 continue;
             }
-            if (!i && (stalled ? seq == last : seq == 4 || (!motion && seq == 7))) {
+            /* The same broad motion stays exact with prompt ACKs through 12.
+             * Hold its single credit for two updates, then require a fresh IDR. */
+            bool reenter = motion && seq == 14;
+            if (!i && motion && seq >= 13) {
+                quiet(v);
+                if (!reenter) continue;
+                SEND(v, FRAME_ACK, id, frame_ack, 12, 1);
+            }
+            if (!i && (stalled ? seq == last : seq == 4 || (!motion && seq == 7) || reenter)) {
                 if (resize) {
                     SEND(&owner, SURFACE_CONFIGURE, id, surface_configure, W + 2, H, 1);
                     EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W + 2, H, 1);
@@ -3248,23 +3270,26 @@ static void video_replay(const char *scenario)
                     EXPECT(&owner, FOCUS_EVENT, id, focus_event, 0);
                 } else if (timeout) {
                     ping(&owner);
+                    video_ms += IDLE_MS - 1;
                     quiet(v);
-                    for (int j = 0; j < 32; ++j) CHECK(!n2t_server_step(server, 100));
+                    ++video_ms;
+                    step();
                 } else if (delayed) {
                     /* Open exact credit after motion expires. */
                     quiet(v);
-                    usleep(450000);
+                    video_ms += IDLE_MS;
                     SEND(v, FRAME_ACK, id, frame_ack, 1, 2);
                 } else if (!limited) {
                     n2t_h264_frame m;
                     READ(v, H264_FRAME, id, h264_frame, m);
-                    CHECK(m.sequence == seq && m.width == W && m.height == H && m.packet.len > 4);
+                    CHECK(m.sequence == seq && !m.base_sequence && m.width == W &&
+                          m.height == H && m.packet.len > 4);
                     EXPECT(v, FRAME_COMMIT, id, frame_commit, seq);
                     if (overlap) {
                         SEND(v, FRAME_ACK, id, frame_ack, seq, 2);
                         continue;
                     }
-                    if (motion) continue;
+                    if (motion && seq == 4) continue;
                     if (feedback && seq == 4) {
                         SEND(&owner, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
                         EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
@@ -3302,8 +3327,8 @@ static void video_replay(const char *scenario)
             }
             CHECK(!memcmp(rgba, decoded, BYTES));
             EXPECT(p, FRAME_COMMIT, id, frame_commit, seq);
-            if (i || (seq != 1 && seq != 4) || seq == last)
-                SEND(p, FRAME_ACK, id, frame_ack, seq, 2);
+            if (i || (seq != 1 && seq != 4 && !(motion && seq == 12)) || seq == last)
+                SEND(p, FRAME_ACK, id, frame_ack, seq, !i && motion && seq == 11 ? 1 : 2);
             if (!i && motion && seq >= 9) ping(v);
         }
     }
@@ -3456,6 +3481,9 @@ int main(int argc, char **argv)
                       !strcmp(argv[1], "limited") || !strcmp(argv[1], "resize") ||
                       !strcmp(argv[1], "delayed") || !strcmp(argv[1], "timeout") || !strcmp(argv[1], "blur"))) {
         CHECK(sodium_init() >= 0);
+        if (!strcmp(argv[1], "motion") || !strcmp(argv[1], "delayed") ||
+            !strcmp(argv[1], "timeout") || !strcmp(argv[1], "overlap-timeout"))
+            video_ms = 1000;
         start(defaults());
         video_replay(argv[1]);
         n2t_server_destroy(server);

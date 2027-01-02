@@ -227,7 +227,16 @@ std::pair<string, uint16_t> saved_iroh_address()
     return {host, port};
 }
 
-string ensure_iroh_daemon(const string &dir, int ssh_port, const string &host = "127.0.0.1")
+void reap_iroh_starter(pid_t &pid)
+{
+    if (!pid)
+        return;
+    auto result = waitpid(pid, nullptr, WNOHANG);
+    if (result > 0 || (result < 0 && errno == ECHILD))
+        pid = 0;
+}
+
+string ensure_iroh_daemon(const string &dir, int ssh_port, const string &host, pid_t *live_starter = nullptr)
 {
     const double end = now() + 3;
     auto reply = iroh_request(dir, "ID", end);
@@ -247,15 +256,15 @@ string ensure_iroh_daemon(const string &dir, int ssh_port, const string &host = 
             usleep(50000);
             reply = iroh_request(dir, "ID", end);
             // A competing starter may hold the runtime lock before its socket is ready.
-            if (starter.pid) {
-                auto result = waitpid(starter.pid, nullptr, WNOHANG);
-                if (result > 0 || (result < 0 && errno == ECHILD))
-                    starter.pid = 0;
-            }
+            reap_iroh_starter(starter.pid);
             if (!reply.empty()) {
                 auto id = local_id(reply, ssh_port);
-                if (!id.empty())
+                if (!id.empty()) {
+                    // A competitor may serve ID before our starter exits.
+                    if (live_starter)
+                        *live_starter = starter.pid;
                     starter.pid = 0;
+                }
                 return id;
             }
         }
@@ -742,7 +751,7 @@ bool local_host(const string &host)
 }
 
 // Only register enrollment with a daemon serving the advertised ID and SSH port.
-string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, bool live)
+string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, pid_t *live_starter)
 {
     if (flags.count("--no-iroh"))
         return {};
@@ -758,10 +767,10 @@ string add_iroh(vector<PairCard> &cards, const Env &flags, bool toggle, bool liv
     }
     const string runtime = env("XDG_RUNTIME_DIR");
     const int port = card.port;
-    if (fs::path(runtime).is_absolute() && (live || id.empty())) {
+    if (fs::path(runtime).is_absolute() && (live_starter || id.empty())) {
         dir = runtime + "/n2t";
-        auto local = live && id.empty() ? ensure_iroh_daemon(dir, port)
-                                        : local_id(iroh_request(dir, "ID"), port);
+        auto local = live_starter && id.empty() ? ensure_iroh_daemon(dir, port, "127.0.0.1", live_starter)
+                                                : local_id(iroh_request(dir, "ID"), port);
         if (id.empty())
             id = local;
         if (local != id)
@@ -888,6 +897,7 @@ string enroll_selector(const unsigned char *token)
 
 struct PairEnrollServer {
     Fd listener, unix_listener, client;
+    pid_t iroh_starter = 0;
     string socket_path, iroh_dir, selector;
     in_addr primary{}, alternate{};
     fs::path path;
@@ -1013,6 +1023,7 @@ struct PairEnrollServer {
 
     bool step()
     {
+        reap_iroh_starter(iroh_starter);
         if (now() >= deadline)
             throw runtime_error("pairing timed out");
         if (client < 0) {
@@ -1797,7 +1808,7 @@ int pair_command(const Args &args)
         enrollment.listen_direct(flags, cards.items[selected]);
     string iroh_dir;
     if (base.transport == "ssh")
-        iroh_dir = add_iroh(cards.items, flags, toggle, live);
+        iroh_dir = add_iroh(cards.items, flags, toggle, live ? &enrollment.iroh_starter : nullptr);
     const auto &card = cards.items[selected];
     if (flags.count("--psk-stdin"))
         psk.read_line();

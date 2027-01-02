@@ -387,6 +387,11 @@ static struct wl_buffer *gpu_buffer(struct wl_display *d, bool invert, uint32_t 
 }
 #endif
 
+static void hold_clock(int fd, int64_t ms) {
+    struct timespec tick = {ms / 1000, ms % 1000 * 1000000};
+    assert(pwrite(fd, &tick, sizeof tick, 0) == sizeof tick);
+}
+
 static uint32_t commit_frame(struct wl_display *d, struct wl_surface *target) {
     uint32_t previous = frame_time;
     frame = false;
@@ -644,12 +649,22 @@ static int app(const char *mode) {
         else fprintf(stderr, "wl dmabuf skipped (no matching EGL modifier)\n");
 #endif
     }
+    enum { INITIAL_MS = 10000, RESUME_MS = INITIAL_MS + 1100, PACED_MS = INITIAL_MS + 16 };
+    bool pacing = !strcmp(mode, "shm") || !strcmp(mode, "software");
+    int clock_fd = -1;
+    if (version == 6 || pacing) {
+        const char *clock_env = getenv("N2T_TEST_CLOCK");
+        assert(clock_env);
+        clock_fd = atoi(clock_env);
+        hold_clock(clock_fd, INITIAL_MS);
+    }
     wl_surface_attach(surface, first, 0, 0);
     wl_surface_damage_buffer(surface, 2, 3, 7, 9);
     LISTEN(wl_surface_frame(surface), wl_callback);
     wl_surface_commit(surface);
     if (version == 6) {
         while (!frame) assert(wl_display_dispatch(d) >= 0);
+        assert(frame_time == INITIAL_MS);
         for (int i = 0; i < 2; i++) {
             while (!suspended) assert(wl_display_dispatch(d) >= 0);
             frame = false;
@@ -673,26 +688,29 @@ static int app(const char *mode) {
                 wl_buffer_destroy(latest);
             }
             assert(wl_display_roundtrip(d) >= 0 && !frame && suspended);
+            /* Cross two background ticks while hidden, then freeze through both resumes. */
+            if (!i) hold_clock(clock_fd, RESUME_MS);
+            assert(wl_display_roundtrip(d) >= 0 && !frame && suspended);
             assert(write(1, "H", 1) == 1);
             while (!frame) assert(wl_display_dispatch(d) >= 0);
+            assert(frame_time == RESUME_MS);
         }
+        assert(!ftruncate(clock_fd, 0));
+        close(clock_fd);
     }
     while (!(frame && key)) assert(wl_display_dispatch(d) >= 0);
     if (!strcmp(mode, "shm")) assert(keymap == 2);
-    if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
-        /* Let the initial frame's interval expire, then hold producer time across both commits. */
-        const char *clock_env = getenv("N2T_TEST_CLOCK");
-        assert(clock_env);
-        int clock_fd = atoi(clock_env);
-        struct timespec tick;
-        assert(!usleep(16000) && !clock_gettime(CLOCK_MONOTONIC, &tick));
-        assert(pwrite(clock_fd, &tick, sizeof tick, 0) == sizeof tick);
+    if (pacing) {
+        /* Advance past the initial interval, then hold time across both commits. */
+        assert(frame_time == INITIAL_MS);
+        hold_clock(clock_fd, PACED_MS);
         commit_frame(d, surface);
-        assert(frame_time == (uint32_t)(tick.tv_sec * 1000ull + tick.tv_nsec / 1000000));
+        assert(frame_time == PACED_MS);
         /* Only input damage can bypass pacing before the clock advances. */
         assert(repaint(d, buffer, pixels, 0xff0000) == 0);
         assert(!ftruncate(clock_fd, 0));
         close(clock_fd);
+        commit_frame(d, surface); /* Rebase the next pacing check on real time. */
         hold_copy = true;
         send_selection(d, device);
         assert(held_fd >= 0);
@@ -1318,7 +1336,8 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     if (!plugin) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         probe(counter, BIN_DIR "/probe-wl.so");
-        if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
+        if (!strcmp(mode, "shm") || !strcmp(mode, "software") ||
+            !strcmp(mode, "immed") || !strcmp(mode, "hidden-shm")) {
             int clock_fd = memfd_create("frame-clock", 0);
             assert(clock_fd >= 0);
             probe_fd("N2T_TEST_CLOCK", clock_fd);
@@ -1418,7 +1437,6 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
             assert(!n2t_client_surface_detach(viewer, id) && !n2t_client_flush(viewer, 1000));
             char signal;
             assert(read(sync[0], &signal, 1) == 1 && signal == 'H');
-            if (!i) usleep(1100000);
             if (eager) before += 3; /* Each commit must copy before wl_buffer_destroy. */
             assert(captures(counter) == before);
             int64_t start = milliseconds();
@@ -1429,7 +1447,9 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
             assert(!memcmp(tile.pixels.data, i ? "\xab\xcd\xee\xff" : "\xab\xcd\xef\xff", 4));
             next_message(N2T_OP_FRAME_COMMIT, true);
             if (!eager) before++;
-            assert(milliseconds() - start < 400 && captures(counter) == before);
+            /* Keep the end-to-end deadline independent of the frozen producer clock. */
+            assert(milliseconds() - start < 400);
+            assert(captures(counter) == before);
         }
     }
 #endif

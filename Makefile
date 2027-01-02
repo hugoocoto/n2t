@@ -242,7 +242,7 @@ VT_DEPS = -lghostty-vt $(PTY_LIBS) $(shell $(PKG_CONFIG) --libs libpng)
 VT_LIBS = -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib $(VT_DEPS)
 $(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing test_tui replay_zstd): $(SERVER_CORE)
 ifeq ($(SYSTEM),Linux)
-$(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt
+$(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt -Wl,--wrap=clock_gettime
 $(TEST_DIR)/test_gui: $(filter-out %/n2t_config.o %/n2t_server_entry.o,$(SERVER_CORE)) $(OBJ_DIR)/tests/gui_server_config.o
 $(TEST_DIR)/test_server_pressure: $(filter-out $(OBJ_DIR)/server/n2t_server.o,$(SERVER_CORE))
 $(TEST_DIR)/test_server_pressure: private DEP_LIBS += -Wl,--wrap=calloc
