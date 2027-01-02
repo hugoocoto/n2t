@@ -42,27 +42,61 @@ jobs:
 
   ghostty:
     runs-on: ubuntu-latest
+    env:
+      GHOSTTY_TARGETS: >-
+        linux-x86_64-gnu linux-aarch64-gnu linux-x86_64-musl linux-aarch64-musl
+        darwin-x86_64 freebsd-x86_64
     outputs:
       sha256: ${{ steps.archive.outputs.sha256 }}
     steps:
       - *checkout
       - name: Fetch the pinned libghostty-vt published by Release
-        id: archive
+        id: ghostty
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           read -r mode type revision _ < <(git ls-tree HEAD -- thirdparty/ghostty)
-          test "$mode $type" = "160000 commit"
-          test "$(grep '^revision=' tools/dist.sh)" = "revision=$revision"
+          [[ $mode == 160000 && $type == commit && $revision =~ ^[0-9a-f]{40}$ ]]
           tag=ghostty-vt-$revision
           cd "$RUNNER_TEMP"
-          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
-            --jq '.assets[] | select(.name == "ghostty-vt.tar.gz") | .digest')
+          fetch_release() {
+            status=$(curl -sS --retry 3 -o release.json -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          }
+          fetch_release
+          if [[ $status == 404 ]]; then
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+            jq -e 'type == "array"' <<< "$refs"
+            if jq -e '. == []' <<< "$refs"; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Release may have published the tag since the 404. Retry once.
+            fetch_release
+          fi
+          test "$status" = 200
+          digest=$(jq -er '.assets[] | select(.name == "ghostty-vt.tar.gz") | .digest' release.json)
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern ghostty-vt.tar.gz
           echo "${digest#sha256:}  ghostty-vt.tar.gz" | sha256sum -c
-          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+
+      - name: Cross-build unpublished libghostty-vt for Nightly
+        if: steps.ghostty.outputs.build == 'true'
+        run: |
+          git submodule update --init --depth 1 -- thirdparty/ghostty
+          git diff --exit-code --ignore-submodules=none HEAD -- thirdparty/ghostty
+          tools/fetch-ghostty-zig.sh "$RUNNER_TEMP/zig"
+          export PATH="$RUNNER_TEMP/zig:$PATH"
+          read -ra targets <<< "$GHOSTTY_TARGETS"
+          tools/build-ghostty.sh "$RUNNER_TEMP/payload" "${targets[@]}"
+          tar -czf "$RUNNER_TEMP/ghostty-vt.tar.gz" -C "$RUNNER_TEMP/payload" .
+
+      - id: archive
+        run: |
+          digest=$(sha256sum "$RUNNER_TEMP/ghostty-vt.tar.gz")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ghostty-${{ github.sha }}
@@ -150,14 +184,14 @@ jobs:
             -e XDG_STATE_HOME="$CONTAINER_LOGS" -v "$GITHUB_WORKSPACE:/src:ro" -w /work \
             "$IMAGE" sh -euc '
               if [ -f /etc/alpine-release ]; then
-                apk add --no-cache build-base pkgconf bash tar coreutils zip unzip jq python3 openssh-client-default \
+                apk add --no-cache build-base pkgconf bash tar coreutils git zip unzip jq python3 openssh-client-default \
                   lua5.4 lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev json-c sdl3-dev sdl3_ttf-dev \
                   libpng-dev poppler-dev cairo-dev fontconfig-dev wayland-dev wayland-protocols \
                   libxkbcommon-dev pixman-dev mesa-dev libdrm-dev libx11-dev libxdamage-dev \
                   libxtst-dev libxrandr-dev libxext-dev xvfb ffmpeg-dev ffmpeg
                 command -v lua >/dev/null || ln -s /usr/bin/lua5.4 /usr/bin/lua
               elif [ -f /etc/arch-release ]; then
-                pacman -Syu --noconfirm --needed base-devel pkgconf zip unzip jq python openssh lua lz4 zstd \
+                pacman -Syu --noconfirm --needed base-devel pkgconf git zip unzip jq python openssh lua lz4 zstd \
                   libsodium jsoncpp json-c sdl3 sdl3_ttf libpng poppler-glib cairo fontconfig wayland \
                   wayland-protocols libxkbcommon pixman mesa libglvnd libdrm libx11 libxdamage \
                   libxtst libxrandr libxext xorg-server-xvfb xorg-xkbcomp ffmpeg x264
@@ -167,7 +201,7 @@ jobs:
                 echo "178e9e0a2a263fda8f010ab830af728d4d48a70ef260852c0e38c76561687787  /tmp/free.rpm" | sha256sum -c
                 dnf install -y /tmp/free.rpm
                 dnf install -y --allowerasing gcc gcc-c++ make pkgconf-pkg-config tar findutils \
-                  diffutils zip unzip jq python3 openssh-clients lua lua-devel lz4-devel libzstd-devel libsodium-devel \
+                  diffutils git zip unzip jq python3 openssh-clients lua lua-devel lz4-devel libzstd-devel libsodium-devel \
                   jsoncpp-devel json-c SDL3-devel SDL3_ttf-devel libpng-devel poppler-glib-devel cairo-devel \
                   fontconfig-devel wayland-devel wayland-protocols-devel libxkbcommon-devel pixman-devel \
                   mesa-libgbm-devel libglvnd-devel libdrm-devel libX11-devel libXdamage-devel libXtst-devel \
@@ -175,7 +209,7 @@ jobs:
               else
                 apt-get update
                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                  build-essential pkg-config zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
+                  build-essential pkg-config git zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
                   libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
                   libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
                   libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \

@@ -19,12 +19,12 @@ make -j4 programs
 make -j4 test
 ```
 
-If you start from `n2t-source.zip` (which omits Ghostty, the roadmap, paper and PDFs), extract it and fetch `libghostty-vt` into `thirdparty/ghostty`:
+If you start from `n2t-source.zip` (which omits Ghostty, the roadmap, paper and PDFs), extract it and fetch the Ghostty commit recorded in `thirdparty/ghostty.revision`.
 
 ```sh
 unzip n2t-source.zip && cd n2t-source
 git init -q thirdparty/ghostty
-git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git ebb232093749521599599e4f9455b6cad84d7ac8
+git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git "$(cat thirdparty/ghostty.revision)"
 git -C thirdparty/ghostty checkout -q FETCH_HEAD
 make -j4 programs
 make -j4 test

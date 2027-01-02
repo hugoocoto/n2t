@@ -58,6 +58,10 @@ jobs:
 
   ghostty:
     runs-on: ubuntu-latest
+    env:
+      GHOSTTY_TARGETS: >-
+        linux-x86_64-gnu linux-aarch64-gnu linux-x86_64-musl linux-aarch64-musl
+        darwin-aarch64 darwin-x86_64 freebsd-x86_64
     outputs:
       sha256: ${{ steps.archive.outputs.sha256 }}
     steps:
@@ -74,43 +78,60 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           read -r mode type revision _ < <(git ls-tree HEAD -- thirdparty/ghostty)
-          test "$mode $type" = "160000 commit"
-          test "$(grep '^revision=' tools/dist.sh)" = "revision=$revision"
-          tag=ghostty-vt-$revision
-          status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/release.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
-          if [[ $status == 404 && $GITHUB_EVENT_NAME == pull_request ]]; then
-            # Confirm repository access and refuse to build over an existing tag.
-            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
-            jq -e '. == []' <<< "$refs"
+          [[ $mode == 160000 && $type == commit && $revision =~ ^[0-9a-f]{40}$ ]]
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             read -r mode type base _ < <(git ls-tree "$BASE_SHA" -- thirdparty/ghostty)
-            test "$mode $type" = "160000 commit"
-            test "$revision" != "$base"
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            [[ $mode == 160000 && $type == commit && $base =~ ^[0-9a-f]{40}$ ]]
+          fi
+          tag=ghostty-vt-$revision
+          cd "$RUNNER_TEMP"
+          fetch_release() {
+            status=$(curl -sS --retry 3 -o release.json -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          }
+          fetch_release
+          if [[ $status == 404 ]]; then
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+            jq -e 'type == "array"' <<< "$refs"
+            if jq -e '. == []' <<< "$refs"; then
+              [[ $GITHUB_EVENT_NAME == pull_request || $GITHUB_EVENT_NAME == push ]]
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Release may have published the tag since the 404. Retry once.
+            fetch_release
           fi
           test "$status" = 200
-          cd "$RUNNER_TEMP"
           digest=$(jq -er '.assets[] | select(.name == "ghostty-vt.tar.gz") | .digest' release.json)
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern ghostty-vt.tar.gz
           echo "${digest#sha256:}  ghostty-vt.tar.gz" | sha256sum -c
+          # Exercise the full release build even when the new pin is already published.
+          if [[ $GITHUB_EVENT_NAME == pull_request && $revision != "$base" ]]; then
+            echo "check=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Cross-build unpublished libghostty-vt revision
-        if: steps.ghostty.outputs.build == 'true'
+      - name: Cross-build libghostty-vt for all release targets
+        if: steps.ghostty.outputs.build == 'true' || steps.ghostty.outputs.check == 'true'
         run: |
           git submodule update --init --depth 1 -- thirdparty/ghostty
           git diff --exit-code --ignore-submodules=none HEAD -- thirdparty/ghostty
-          # Zig 0.17.1 from Ghostty's flatpak/dependencies.yml, as in release.yml.
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
-          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c
-          mkdir zig
-          tar -xJf zig.tar.xz --strip-components=1 -C zig
-          PATH="$RUNNER_TEMP/zig:$PATH" "$GITHUB_WORKSPACE/tools/build-ghostty.sh" "$RUNNER_TEMP/payload" \
-            linux-x86_64-gnu darwin-aarch64
-          tar -czf ghostty-vt.tar.gz -C payload .
+          tools/fetch-ghostty-zig.sh "$RUNNER_TEMP/zig"
+          export PATH="$RUNNER_TEMP/zig:$PATH"
+          read -ra targets <<< "$GHOSTTY_TARGETS"
+          payload="$RUNNER_TEMP/payload"
+          tools/build-ghostty.sh "$payload" "${targets[@]}"
+          python3 tools/ghostty-notices.py "$RUNNER_TEMP/zig" > "$payload/NOTICE-ghostty.txt"
+          test -s "$payload/NOTICE-ghostty.txt"
+          # tools/package-binaries.sh ships the versioned Linux library.
+          for target in "${targets[@]}"; do
+            [[ $target != linux-* ]] || test -s "$payload/$target/lib/libghostty-vt.so.1"
+          done
+
+      - name: Package unpublished libghostty-vt
+        if: steps.ghostty.outputs.build == 'true'
+        run: tar -czf "$RUNNER_TEMP/ghostty-vt.tar.gz" -C "$RUNNER_TEMP/payload" .
 
       - id: archive
         run: |
@@ -182,7 +203,7 @@ jobs:
               apt-get update
               export DEBIAN_FRONTEND=noninteractive
               apt-get install -y --no-install-recommends \
-                build-essential pkg-config zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
+                build-essential pkg-config git zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
                 libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
                 libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
                 libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
@@ -229,17 +250,18 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
+      # Install Git before checkout so make package can read the Ghostty gitlink.
       - name: Install software video and GUI dependencies
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential pkg-config zip unzip python3 liblua5.4-dev liblz4-dev \
+            build-essential pkg-config git ca-certificates zip unzip python3 liblua5.4-dev liblz4-dev \
             libzstd-dev libsodium-dev libjsoncpp-dev libsdl3-dev libsdl3-ttf-dev \
             libfontconfig-dev libavcodec-dev libavutil-dev libswscale-dev ffmpeg
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Test software video from the source ZIP
         shell: bash
@@ -248,7 +270,8 @@ jobs:
           mkdir -p ci-logs
           exec > >(tee ci-logs/test.log) 2>&1
           export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror" IROH=0
-          make package
+          # The runner owns the mounted workspace, while this container runs as root.
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" make package
           unzip -q n2t-source.zip -d /tmp
           cd /tmp/n2t-source
           tools/check-platform-ifdefs.sh

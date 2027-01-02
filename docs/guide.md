@@ -192,11 +192,11 @@ Run `make check-program-deps` to verify prerequisites before compiling from sour
 
 Manual builds use Zig 0.17.x to build Ghostty unless you [link a compatible installation](#private-installations). The full tarball and `git clone --recursive` include the pinned source in `thirdparty/ghostty`.
 
-For a manual build from `n2t-source.zip`, fetch Ghostty inside the extracted `n2t-source/` directory.
+For a manual build from `n2t-source.zip`, run these commands inside the extracted `n2t-source/` directory to fetch the recorded Ghostty commit.
 
 ```sh
 git init -q thirdparty/ghostty
-git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git ebb232093749521599599e4f9455b6cad84d7ac8
+git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git "$(cat thirdparty/ghostty.revision)"
 git -C thirdparty/ghostty checkout -q FETCH_HEAD
 ```
 
@@ -794,6 +794,10 @@ and [installation check](../tests/test_m7_3_install.sh) before packaging.
 Pause edits and generators, then inspect all selected paths for omissions and
 private files. Globs can include ignored and untracked files.
 
+Both source archives record the Ghostty commit from `HEAD:thirdparty/ghostty`
+in `thirdparty/ghostty.revision`. When you run `make package` from an extracted
+archive, it reads that file without requiring Git or a Ghostty checkout.
+
 - **Executable source ZIP (`n2t`) and plain source ZIP (`n2t-source.zip`).**
   With Info-ZIP installed, `make package` creates or replaces `n2t`,
   `n2t.sha256`, `n2t-source.zip`, and `n2t-source.zip.sha256` in Make's working
@@ -832,13 +836,16 @@ It publishes `ghostty-vt.tar.gz` under `ghostty-vt-<full-sha>`. Later runs verif
 the archive’s SHA-256 and reuse it for nightly and versioned launchers.
 
 Plain `make package` leaves the launcher source-only. To bundle one target in
-`build/candidate/`, start from a recursive checkout with the extracted Zig 0.17.1
-directory first on `PATH`. Run these commands with Bash, Python 3 and curl.
+`build/candidate/` on x86-64 Linux, run these commands from the root of a
+recursive checkout with Bash, Python 3 and curl. The helper downloads Zig and
+verifies its SHA-256 using Ghostty's `flatpak/dependencies.yml`.
 
 ```sh
-payload=$(mktemp -d) &&
-tools/build-ghostty.sh "$payload" linux-x86_64-gnu &&
-python3 tools/ghostty-notices.py "$(dirname "$(command -v zig)")" > "$payload/NOTICE-ghostty.txt" &&
+work=$(mktemp -d) &&
+payload="$work/payload" &&
+tools/fetch-ghostty-zig.sh "$work/zig" &&
+PATH="$work/zig:$PATH" tools/build-ghostty.sh "$payload" linux-x86_64-gnu &&
+python3 tools/ghostty-notices.py "$work/zig" > "$payload/NOTICE-ghostty.txt" &&
 N2T_GHOSTTY_BUNDLE="$payload" make package BUILD_DIR=build/candidate
 ```
 

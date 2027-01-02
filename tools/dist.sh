@@ -27,7 +27,7 @@ inputs=(
     protocol/n2t.json protocol/n2t_proto.{c,h,lua,zig}
     tests/*.{c,h,lua,qml,sh} tests/native/*.{cpp,hpp,mk,sh}
     tools/{dist.sh,binary-launch.sh,check-platform-ifdefs.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
-    tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
+    tools/{fetch-ghostty-zig.sh,build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
     tools/cli/n2t_config.lua tools/bench/*.{c,h,lua,md,mk,patch,sh}
     tools/bench/{playback.html,endurance-monitor.py,test-endurance-monitor.py}
     tools/bench/{calibrate-video,test-calibrate-video,game-codecs,game-transport,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
@@ -39,7 +39,25 @@ inputs=(
 shopt -s nullglob
 inputs+=(platform/*.[ch] platform/{posix,linux,darwin,bsd}/*.[ch])
 shopt -u nullglob
-revision=ebb232093749521599599e4f9455b6cad84d7ac8
+ghostty=thirdparty/ghostty
+if [[ ${1:-} == package && ! -e .git ]]; then
+    if [[ ! -f $ghostty.revision || -L $ghostty.revision ]]; then
+        echo "Missing or linked archive input: $ghostty.revision" >&2
+        exit 1
+    fi
+    revision=$(<"$ghostty.revision")
+else
+    entry=$(git ls-tree HEAD -- "$ghostty")
+    read -r mode type revision path <<< "$entry"
+    if [[ $mode != 160000 || $type != commit || $path != "$ghostty" ]]; then
+        echo "Expected a Ghostty submodule at HEAD:$ghostty" >&2
+        exit 1
+    fi
+fi
+if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Invalid Ghostty commit SHA" >&2
+    exit 1
+fi
 if [[ ${1:-} == package ]]; then
     name=n2t-source
     out=${2:?Missing build directory}
@@ -56,7 +74,6 @@ else
         docs/paper/{*.typ,refs.bib,n2t-paper.pdf}
         docs/paper/bench-results/{*.json,*.typ,p7.2-benchmark.pdf,p7.2-ssh-benchmark.pdf}
     )
-    ghostty=thirdparty/ghostty
     if [[ ! -e "$ghostty/.git" ]] ||
         ! head=$(git -C "$ghostty" rev-parse --verify HEAD) ||
         [[ "$head" != "$revision" ]] ||
@@ -85,6 +102,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/$name"
 mkdir -- "$root"
 tar --no-recursion --hard-dereference -cf - "${inputs[@]}" | tar -xf - -C "$root"
+printf '%s\n' "$revision" > "$root/$ghostty.revision"
 if [[ ${1:-} == package ]]; then
     (
         cd -- "$tmp"

@@ -19,86 +19,217 @@ env:
     darwin-aarch64 darwin-x86_64 freebsd-x86_64
 
 jobs:
-  ghostty:
+  build-ghostty:
+    if: &protected_main github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-    steps: &ghostty_steps
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      contents: read
+    steps: &build_ghostty_steps
+      - &checkout_ghostty
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ env.BUILD_SHA }}
           persist-credentials: false
 
-      - name: Fetch pinned libghostty-vt
-        id: ghostty
+      - &lookup_ghostty
+        name: Check the pinned libghostty-vt release
+        id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(git rev-parse HEAD)" = "$BUILD_SHA"
-          revision=$(git rev-parse HEAD:thirdparty/ghostty)
-          test "$(grep '^revision=' tools/dist.sh)" = "revision=$revision"
+          read -r mode type revision _ < <(git ls-tree HEAD -- thirdparty/ghostty)
+          [[ $mode == 160000 && $type == commit && $revision =~ ^[0-9a-f]{40}$ ]]
           tag=ghostty-vt-$revision
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          repo="repos/$GITHUB_REPOSITORY"
           cd "$RUNNER_TEMP"
           status=$(curl -sS --retry 3 -o release.json -w '%{http_code}' \
             -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+            "$GITHUB_API_URL/$repo/releases/tags/$tag")
           if [[ $status == 404 ]]; then
             # Confirm repository access and refuse to rebuild over an existing tag.
-            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+            refs=$(gh api "$repo/git/matching-refs/tags/$tag")
             jq -e '. == []' <<< "$refs"
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          else
+            test "$status" = 200
+            jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false' release.json
           fi
-          test "$status" = 200
-          digest=$(jq -er '.assets[] | select(.name == "ghostty-vt.tar.gz") | .digest' release.json)
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern ghostty-vt.tar.gz
-          echo "${digest#sha256:}  ghostty-vt.tar.gz" | sha256sum -c
-          mkdir payload
-          tar -xzf ghostty-vt.tar.gz -C payload
 
       - name: Build new libghostty-vt revision
-        if: steps.ghostty.outputs.build == 'true'
+        if: steps.pin.outputs.missing == 'true'
         run: |
           git submodule update --init --depth 1 -- thirdparty/ghostty
           git diff --exit-code --ignore-submodules=none HEAD -- thirdparty/ghostty
 
-          # Zig archive and checksum from Ghostty's flatpak/dependencies.yml.
-          pushd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
-          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c
-          mkdir zig
-          tar -xJf zig.tar.xz --strip-components=1 -C zig
-          popd
+          tools/fetch-ghostty-zig.sh "$RUNNER_TEMP/zig"
           export PATH="$RUNNER_TEMP/zig:$PATH"
 
           read -ra targets <<< "$GHOSTTY_TARGETS"
           tools/build-ghostty.sh "$RUNNER_TEMP/payload" "${targets[@]}"
           python3 tools/ghostty-notices.py "$RUNNER_TEMP/zig" > "$RUNNER_TEMP/payload/NOTICE-ghostty.txt"
+          tar -czf "$RUNNER_TEMP/ghostty-vt.tar.gz" -C "$RUNNER_TEMP/payload" .
 
-      - name: Verify pinned payload
-        run: |
-          payload="$RUNNER_TEMP/payload"
-          read -ra targets <<< "$GHOSTTY_TARGETS"
-          test -s "$payload/NOTICE-ghostty.txt"
-          for target in "${targets[@]}"; do
-            ext=so
-            [[ $target != darwin-* ]] || ext=dylib
-            test -s "$payload/$target/include/ghostty/vt.h"
-            test -s "$payload/$target/lib/libghostty-vt.$ext"
-          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.pin.outputs.missing == 'true'
+        with:
+          name: ghostty-build-${{ env.BUILD_SHA }}
+          path: ${{ runner.temp }}/ghostty-vt.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
-      - name: Publish pinned libghostty-vt
-        if: steps.ghostty.outputs.build == 'true'
+  ghostty:
+    needs: build-ghostty
+    if: *protected_main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps: &ghostty_steps
+      # Derive the tag and release state again on a fresh runner with draft access.
+      - *checkout_ghostty
+      - *lookup_ghostty
+      - name: Fetch pinned libghostty-vt
+        id: ghostty
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.ghostty.outputs.tag }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          MISSING: ${{ steps.pin.outputs.missing }}
         run: |
-          tar -czf "$RUNNER_TEMP/ghostty-vt.tar.gz" -C "$RUNNER_TEMP/payload" .
-          gh release create "$TAG" --target "$BUILD_SHA" --prerelease --latest=false \
-            --title "$TAG" --notes "libghostty-vt headers, shared libraries and notices." \
-            "$RUNNER_TEMP/ghostty-vt.tar.gz"
+          repo="repos/$GITHUB_REPOSITORY"
+          cd "$RUNNER_TEMP"
+          if [[ $MISSING == true ]]; then
+            # The by-tag endpoint omits drafts. Resume only our own interrupted upload.
+            gh api --paginate "$repo/releases?per_page=100" > pages.json
+            jq -se --arg tag "$TAG" '
+              select(length > 0 and all(.[]; type == "array")) |
+              [ .[][] | select(.tag_name == $tag) ] |
+              if length == 0 then {}
+              elif length == 1 then .[0] | select(.draft == true and .prerelease == true
+                and .name == $tag and .author.login == "github-actions[bot]" and
+                (.assets | type == "array" and length <= 1))
+              else error("ambiguous Ghostty release") end' pages.json > release.json
+            if jq -e '. == {}' release.json >/dev/null; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            id=$(jq -er '.id' release.json)
+            [[ $id =~ ^[1-9][0-9]*$ ]]
+            echo "draft=$id" >> "$GITHUB_OUTPUT"
+            if jq -e '.assets == [] or (.assets[0] | .name == "ghostty-vt.tar.gz" and
+                .state == "starter" and .size == 0)' release.json >/dev/null; then
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          digest=$(jq -er 'select((.assets | length) == 1) | .assets[0] |
+            select(.name == "ghostty-vt.tar.gz" and .state == "uploaded") | .digest' release.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          # Published archives predating draft verification have no hash in their notes.
+          jq -e --arg digest "$digest" '
+            (.draft == false and ((.body // "") | contains("sha256:") | not)) or
+            (.body | endswith($digest))' release.json
+          asset=$(jq -er '.assets[0].id' release.json)
+          [[ $asset =~ ^[1-9][0-9]*$ ]]
+          gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$asset" > ghostty-vt.tar.gz
+          echo "${digest#sha256:}  ghostty-vt.tar.gz" | sha256sum -c
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.ghostty.outputs.build == 'true'
+        with:
+          name: ghostty-build-${{ env.BUILD_SHA }}
+          path: ${{ runner.temp }}/candidate
+
+      - name: Verify pinned payload
+        env:
+          BUILD: ${{ steps.ghostty.outputs.build }}
+        run: |
+          cd "$RUNNER_TEMP"
+          if [[ $BUILD == true ]]; then
+            mv candidate/ghostty-vt.tar.gz .
+          fi
+          [[ -f ghostty-vt.tar.gz && ! -L ghostty-vt.tar.gz ]]
+          gzip -t ghostty-vt.tar.gz
+          # Follow library symlinks inside the archive without unpacking it on the writer.
+          python3 -I - <<'PY'
+          import os, tarfile
+
+          with tarfile.open("ghostty-vt.tar.gz", "r:gz") as archive:
+              def require(name):
+                  with archive.extractfile("./" + name) as file:
+                      if not file.read(1):
+                          raise SystemExit(f"Empty {name}")
+
+              require("NOTICE-ghostty.txt")
+              for target in os.environ["GHOSTTY_TARGETS"].split():
+                  require(f"{target}/include/ghostty/vt.h")
+                  ext = "dylib" if target.startswith("darwin-") else "so"
+                  require(f"{target}/lib/libghostty-vt.{ext}")
+                  if target.startswith("linux-"):
+                      require(f"{target}/lib/libghostty-vt.so.1")
+          PY
+
+      - name: Publish pinned libghostty-vt
+        if: steps.ghostty.outputs.build == 'true' || steps.ghostty.outputs.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pin.outputs.tag }}
+          DRAFT: ${{ steps.ghostty.outputs.draft }}
+          BUILD: ${{ steps.ghostty.outputs.build }}
+        run: |
+          cd "$RUNNER_TEMP"
+          repo="repos/$GITHUB_REPOSITORY"
+          hash=$(sha256sum < ghostty-vt.tar.gz)
+          digest=sha256:${hash%% *}
+          # Record the expected hash before upload so a lost response can be verified on rerun.
+          notes="libghostty-vt headers, shared libraries and notices. $digest"
+          if [[ -z $DRAFT ]]; then
+            draft=$(gh api --method POST "$repo/releases" -f tag_name="$TAG" -f name="$TAG" \
+              -f target_commitish="$BUILD_SHA" -F prerelease=true -F draft=true -f body="$notes")
+            DRAFT=$(jq -er '.id' <<< "$draft")
+          fi
+          [[ $DRAFT =~ ^[1-9][0-9]*$ ]]
+          endpoint="$repo/releases/$DRAFT"
+          check_release() {
+            jq -e --argjson id "$DRAFT" --arg tag "$TAG" --argjson draft "$1" '
+              .id == $id and .tag_name == $tag and .name == $tag and .draft == $draft and
+              .prerelease == true and .author.login == "github-actions[bot]"' <<< "$release"
+          }
+          if [[ $BUILD == true ]]; then
+            release=$(gh api "$endpoint")
+            check_release true
+            starter=$(jq -er '
+              if .assets == [] then "empty"
+              elif (.assets | length) == 1 and (.assets[0] | .name == "ghostty-vt.tar.gz"
+                and .state == "starter" and .size == 0) then .assets[0].id
+              else error("conflicting Ghostty draft assets") end' <<< "$release")
+            if [[ $starter != empty ]]; then
+              [[ $starter =~ ^[1-9][0-9]*$ ]]
+              gh api --method DELETE "$repo/releases/assets/$starter"
+            fi
+            if ! jq -e --arg notes "$notes" '.body == $notes' <<< "$release"; then
+              release=$(gh api --method PATCH "$endpoint" -f body="$notes")
+              check_release true
+            fi
+            curl --fail-with-body --silent --show-error --output /dev/null \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --request POST --upload-file ghostty-vt.tar.gz \
+              "https://uploads.github.com/$endpoint/assets?name=ghostty-vt.tar.gz"
+          fi
+          check_archive() {
+            check_release "$1"
+            jq -e --arg notes "$notes" --arg digest "$digest" '
+              .body == $notes and (.assets | length) == 1 and (.assets[0] |
+                .name == "ghostty-vt.tar.gz" and .state == "uploaded" and .digest == $digest)' <<< "$release"
+          }
+          release=$(gh api "$endpoint")
+          check_archive true
+          refs=$(gh api "$repo/git/matching-refs/tags/$TAG")
+          jq -e '. == []' <<< "$refs"
+          release=$(gh api --method PATCH "$endpoint" -F draft=false -f make_latest=false \
+            -f target_commitish="$BUILD_SHA")
+          check_archive false
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -420,9 +551,21 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "object=$object" >> "$GITHUB_OUTPUT"
 
-  tagged-ghostty:
+  tagged-build-ghostty:
     needs: release
-    if: needs.release.outputs.tag && needs.release.outputs.commit != github.sha
+    if: &protected_tagged >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected &&
+      needs.release.outputs.tag && needs.release.outputs.commit != github.sha
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      BUILD_SHA: ${{ needs.release.outputs.commit }}
+    steps: *build_ghostty_steps
+
+  tagged-ghostty:
+    needs: [release, tagged-build-ghostty]
+    if: *protected_tagged
     runs-on: ubuntu-latest
     permissions:
       contents: write
