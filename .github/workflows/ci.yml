@@ -182,7 +182,7 @@ jobs:
               apt-get update
               export DEBIAN_FRONTEND=noninteractive
               apt-get install -y --no-install-recommends \
-                build-essential pkg-config zip unzip jq python3 lua5.4 liblua5.4-dev liblz4-dev \
+                build-essential pkg-config zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
                 libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
                 libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
                 libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
@@ -196,6 +196,7 @@ jobs:
               cp -R /src/. .
               command -v wayland-scanner || { echo "Missing wayland-scanner" >&2; exit 1; }
               command -v Xvfb || { echo "Missing Xvfb" >&2; exit 1; }
+              command -v ssh-keygen || { echo "Missing ssh-keygen" >&2; exit 1; }
               export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror" IROH=0
               make print-ci-programs print-ci-tests check-ci-features check-program-deps CI_EXPECT_TESTS="$NATIVE_TESTS" \
                 REQUIRE_WL=1 REQUIRE_WL_DMABUF=1 REQUIRE_GUI_WAYLAND_SCROLL=1 \

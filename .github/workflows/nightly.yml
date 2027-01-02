@@ -150,14 +150,14 @@ jobs:
             -e XDG_STATE_HOME="$CONTAINER_LOGS" -v "$GITHUB_WORKSPACE:/src:ro" -w /work \
             "$IMAGE" sh -euc '
               if [ -f /etc/alpine-release ]; then
-                apk add --no-cache build-base pkgconf bash tar coreutils zip unzip jq python3 \
+                apk add --no-cache build-base pkgconf bash tar coreutils zip unzip jq python3 openssh-client-default \
                   lua5.4 lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev json-c sdl3-dev sdl3_ttf-dev \
                   libpng-dev poppler-dev cairo-dev fontconfig-dev wayland-dev wayland-protocols \
                   libxkbcommon-dev pixman-dev mesa-dev libdrm-dev libx11-dev libxdamage-dev \
                   libxtst-dev libxrandr-dev libxext-dev xvfb ffmpeg-dev ffmpeg
                 command -v lua >/dev/null || ln -s /usr/bin/lua5.4 /usr/bin/lua
               elif [ -f /etc/arch-release ]; then
-                pacman -Syu --noconfirm --needed base-devel pkgconf zip unzip jq python lua lz4 zstd \
+                pacman -Syu --noconfirm --needed base-devel pkgconf zip unzip jq python openssh lua lz4 zstd \
                   libsodium jsoncpp json-c sdl3 sdl3_ttf libpng poppler-glib cairo fontconfig wayland \
                   wayland-protocols libxkbcommon pixman mesa libglvnd libdrm libx11 libxdamage \
                   libxtst libxrandr libxext xorg-server-xvfb xorg-xkbcomp ffmpeg x264
@@ -167,7 +167,7 @@ jobs:
                 echo "178e9e0a2a263fda8f010ab830af728d4d48a70ef260852c0e38c76561687787  /tmp/free.rpm" | sha256sum -c
                 dnf install -y /tmp/free.rpm
                 dnf install -y --allowerasing gcc gcc-c++ make pkgconf-pkg-config tar findutils \
-                  diffutils zip unzip jq python3 lua lua-devel lz4-devel libzstd-devel libsodium-devel \
+                  diffutils zip unzip jq python3 openssh-clients lua lua-devel lz4-devel libzstd-devel libsodium-devel \
                   jsoncpp-devel json-c SDL3-devel SDL3_ttf-devel libpng-devel poppler-glib-devel cairo-devel \
                   fontconfig-devel wayland-devel wayland-protocols-devel libxkbcommon-devel pixman-devel \
                   mesa-libgbm-devel libglvnd-devel libdrm-devel libX11-devel libXdamage-devel libXtst-devel \
@@ -175,7 +175,7 @@ jobs:
               else
                 apt-get update
                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                  build-essential pkg-config zip unzip jq python3 lua5.4 liblua5.4-dev liblz4-dev \
+                  build-essential pkg-config zip unzip jq python3 openssh-client lua5.4 liblua5.4-dev liblz4-dev \
                   libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
                   libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
                   libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
@@ -187,6 +187,7 @@ jobs:
               cp -R /src/. .
               command -v wayland-scanner || { echo "Missing wayland-scanner" >&2; exit 1; }
               command -v Xvfb || { echo "Missing Xvfb" >&2; exit 1; }
+              command -v ssh-keygen || { echo "Missing ssh-keygen" >&2; exit 1; }
               # Pass warnings via CFLAGS and CXXFLAGS instead of the Makefile default including -Wpedantic.
               export CFLAGS="-O2 -g -Wall -Wextra" CXXFLAGS="-O2 -g -Wall -Wextra" MAKEFLAGS="WARNINGS="
               export IROH=0

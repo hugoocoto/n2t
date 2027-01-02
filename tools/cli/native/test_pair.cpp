@@ -1,3 +1,4 @@
+#include "n2t_transport.h"
 #include "qrcodegen.h"
 #include <cerrno>
 #include <cstdint>
@@ -66,7 +67,11 @@ struct Sandbox {
     fs::path root;
     Sandbox()
     {
-        auto pattern = (fs::temp_directory_path() / "n2t-test-pair-XXXXXX").string();
+        const auto name = "n2t-test-pair-XXXXXX";
+        auto pattern = (fs::canonical(fs::temp_directory_path()) / name).string();
+        // The Python fixture uses the physical cwd for Iroh's enrollment socket.
+        if (pattern.size() + sizeof("/n2t/enroll-4294967295.sock") > N2T_SOCKET_PATH_CAP)
+            pattern = (fs::canonical("/tmp") / name).string();
         REQUIRE(mkdtemp(pattern.data()));
         root = pattern;
     }

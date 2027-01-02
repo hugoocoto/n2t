@@ -53,8 +53,8 @@ typedef struct {
     uint32_t video_stream, decoder_stream;
     bool video_commit;
     uint64_t video_base, exact_sequence;
-    uint32_t exact_stream;
 #endif
+    uint32_t exact_stream;
     bool stats_key;
     n2t_gui_config cfg;
     n2t_origin origin;
@@ -178,9 +178,7 @@ static int present_size(app *a, int w, int h, uint32_t ack_stream)
     if (hidden) a->notice.shown = false;
     if (hidden || (frames_only && n2t_gui_renderer_frames_unchanged(a->renderer))) {
         a->stats.pending = false;
-#ifdef __linux__
         a->exact_stream = 0;
-#endif
         return 0;
     }
     const char *status = a->root || (a->desktop && a->revision) ? NULL :

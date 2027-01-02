@@ -61,14 +61,14 @@ gui/main.c | #ifndef __EMSCRIPTEN__ | if (!a->desktop && a->tab_fd >= 3) {
 gui/main.c | #ifdef __EMSCRIPTEN__ | if (!a->ready) {
 gui/main.c | #ifndef __EMSCRIPTEN__ | bool waited = false;
 gui/main.c | #ifdef __linux__ | if (a->video_stream) {
-gui/main.c | #ifndef __EMSCRIPTEN__ | if (!received && !waited && !a->dirty &&
+gui/main.c | #ifndef __EMSCRIPTEN__ | if (!received && !waited && !a->dirty && !a->frames_pending &&
 gui/main.c | #ifndef __EMSCRIPTEN__ | if (fd >= 0) close(fd);
 gui/main.c | #ifdef __linux__ | if (a->video_commit) break;
 gui/main.c | #ifdef __linux__ | bool retry_root = a->root && n2t_gui_renderer_upload_pending(a->renderer, a->root);
 gui/main.c | #ifdef __linux__ | if (retry_root && !n2t_gui_renderer_upload_pending(a->renderer, a->root))
 gui/main.c | #ifndef __EMSCRIPTEN__ | poll_upload(a);
 gui/main.c | #ifndef __EMSCRIPTEN__ | if (a->show_by && (a->root || (a->desktop_has_layers && a->input_epoch == 2) ||
-gui/main.c | #ifndef __EMSCRIPTEN__ | if (!received && !waited && !a->submitted_input && !n2t_client_want_write(c)) {
+gui/main.c | #ifndef __EMSCRIPTEN__ | if (received || a->submitted_input) a->active_until = SDL_GetTicks() + 100;
 gui/main.c | #ifdef __linux__ | if (a->video_stream && a->decoder && !a->video_pixels) {
 gui/main.c | #ifndef __EMSCRIPTEN__ | static void request_close(int fd)
 gui/main.c | #ifndef __EMSCRIPTEN__ | upload_close(&a->upload);
@@ -122,10 +122,6 @@ tests/test_gui.c | #ifdef __linux__ | CHECK(traced_exact == 31);
 tests/test_gui.c | #ifdef __linux__ | CHECK(!traced_exact);
 tests/test_gui.c | #ifdef __linux__ | a->decoder_stream = ROOT;
 tests/test_gui.c | #ifdef __linux__ | static void video_message(int fd, uint16_t op, uint32_t id, const void *data, int len)
-tests/test_gui.c | #ifdef __linux__ | if (!ref && frame == 1) fail_scaled = true;
-tests/test_gui.c | #ifdef __linux__ | CHECK(!fail_scaled);
-tests/test_gui.c | #ifdef __linux__ | if (!ref && !mode && frame == 9) fail_scaled = true;
-tests/test_gui.c | #ifdef __linux__ | CHECK(!fail_scaled);
 tests/test_gui.c | #ifdef __linux__ | if (argc == 3 && !strcmp(argv[1], "video-yuv")) {
 tests/test_server.c | #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE) | static const bool snapshots = true;
 tests/test_server.c | #ifdef __linux__ | enum peer_fault { PEER_OK, WRONG_UID, CRED_ERROR, SHORT_CRED };

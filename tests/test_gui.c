@@ -4379,7 +4379,7 @@ static void test_video(SDL_Renderer *gpu)
 }
 #endif
 
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
 static void test_terminal_presents(SDL_Renderer *out)
 {
     n2t_transport *viewer, *server;
@@ -4476,7 +4476,7 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
         if (frame == 20) reset_event(r[0], SDL_EVENT_RENDER_DEVICE_RESET);
         SDL_Surface *images[2];
         for (int ref = 0; ref < 2; ref++) {
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
             fail_atlas = ref;
             if (!ref && frame == 1) fail_scaled = true;
             unsigned before = target_creations;
@@ -4485,7 +4485,7 @@ static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out
                 CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, W, H));
             else
                 CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, W, H));
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
             fail_atlas = false;
             CHECK(!fail_scaled);
             /* Frame 10 has one target. The net +3 shift needs a second for the copy. */
@@ -4537,18 +4537,18 @@ static void test_terminal_cache_eviction(n2t_gui_renderer *r, n2t_gui_renderer *
     SDL_Texture *target = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, W, H);
     CHECK(target && SDL_SetRenderTarget(out, target));
     reset_event(r, SDL_EVENT_RENDER_DEVICE_RESET);
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
     unsigned before = atlas_creations;
 #endif
     CHECK(!n2t_gui_renderer_render_only(r, ROOT, W, H));
     SDL_Surface *image = SDL_RenderReadPixels(out, NULL);
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
     CHECK(atlas_creations >= before + 2);
     fail_atlas = true;
 #endif
     CHECK(!n2t_gui_renderer_render_only(ref, ROOT, W, H));
     SDL_Surface *generic = SDL_RenderReadPixels(out, NULL);
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
     fail_atlas = false;
 #endif
     CHECK(image && generic && SDL_SetRenderTarget(out, NULL));
@@ -4629,14 +4629,14 @@ static void test_terminal_damage_replay(SDL_Renderer *out)
         for (int mode = 0; mode < 3; mode++) {
             SDL_Surface *images[2];
             for (int ref = 0; ref < 2; ref++) {
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
                 fail_atlas = ref;
                 if (!ref && !mode && frame == 9) fail_scaled = true;
 #endif
                 if (mode == 0) CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, w, h));
                 if (mode == 1) CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, w, h));
                 if (mode == 2) CHECK(!n2t_gui_renderer_desktop(r[ref]));
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
                 fail_atlas = false;
                 CHECK(!fail_scaled);
 #endif
@@ -4652,7 +4652,7 @@ static void test_terminal_damage_replay(SDL_Renderer *out)
     }
     test_terminal_shift_replay(r, out);
     test_terminal_cache_eviction(r[0], r[1], out);
-#ifdef __linux__
+#ifdef HAVE_VIDEO_TESTS
     test_terminal_presents(out);
 #endif
     n2t_draw_builder_free(&b);
