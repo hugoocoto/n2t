@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy policy | n2t</title>
+  <meta name="description" content="Privacy policy for the n2t Android client (org.n2t.android).">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #171619; color: #f0e9e1; }
+    body { margin: 0; }
+    main { max-width: 46rem; margin: auto; padding: 3rem 1.25rem 5rem; line-height: 1.65; }
+    h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.1; }
+    h2 { font-size: 1.25rem; margin-top: 2rem; }
+    a { color: #f3b4b8; overflow-wrap: anywhere; }
+    .date { color: #c8c0bd; }
+  </style>
+</head>
+<body>
+<main>
+  <a href="./">n2t home</a>
+  <h1>Privacy policy</h1>
+  <p class="date">Effective January 2, 2027</p>
+  <p>This policy applies to the n2t Android app (org.n2t.android), an open-source client developed by Hugo Coto Flórez for connecting to persistent graphical workspaces on compatible hosts.</p>
+
+  <h2>Data handled by the app</h2>
+  <p>n2t does not require a developer-operated account, contain ads, or automatically send analytics or crash reports to the developer. It handles connection settings such as host names and addresses, ports, SSH usernames, host fingerprints, pairing secrets and peer endpoint identifiers as needed to connect. Saved host profiles are encrypted on the device using Android Keystore-backed encryption. Camera access is used to scan pairing QR codes; camera images are not uploaded to the developer.</p>
+
+  <h2>Remote connections and third-party services</h2>
+  <p>When you connect, the app sends your input and authentication information as needed to the host you choose and receives the remote workspace's display and session data. The connection is encrypted. The host operator and applications running on that host control their own handling and retention of session data. Only connect to hosts you trust.</p>
+  <p>When Iroh peer-to-peer connectivity is used, Iroh's discovery and relay infrastructure may receive network addresses, peer endpoint identifiers and connection metadata to establish or relay connections. This is separate from developer analytics. Session traffic uses encrypted transport; Iroh providers may handle connection metadata independently of n2t. Direct SSH connections do not need the Iroh route. See the <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-pairing-and-iroh">connection guide</a> for network privacy details.</p>
+
+  <h2>Diagnostics and support</h2>
+  <p>The app can prepare diagnostic information such as version, device and display characteristics and timing estimates for troubleshooting. These reports are not automatically submitted. If you choose to share a report, send an email or file a public GitHub issue, the receiving service and developer can receive the information you provide. Avoid including private host details, credentials or sensitive content in support requests. Support information is used to respond to requests and investigate problems and is retained as needed for those purposes.</p>
+
+  <h2>Data retention and deletion</h2>
+  <p>Saved connection profiles remain on your device until removed or app data is cleared. You can remove profiles in the app, clear its storage using Android settings or uninstall it. n2t does not maintain a developer-operated user account or cloud profile database. To request deletion of support information held by the developer, contact the address below. For data held by a remote host or third-party service, contact the relevant operator; clearing the app does not erase their records.</p>
+
+  <h2>Children</h2>
+  <p>n2t is a general-purpose technical tool and is not specifically directed to children. Remote content is controlled by the chosen host.</p>
+
+  <h2>Contact and changes</h2>
+  <p>For privacy questions or requests, email <a href="mailto:hugocotoflorez100305@gmail.com">hugocotoflorez100305@gmail.com</a>. Updates to this policy will be posted here with a revised effective date. The app's source is available at <a href="https://github.com/hugoocoto/n2t">github.com/hugoocoto/n2t</a>.</p>
+</main>
+</body>
+</html>
